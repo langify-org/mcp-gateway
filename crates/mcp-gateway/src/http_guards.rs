@@ -4,13 +4,14 @@
 use std::time::Duration;
 
 use axum::Json;
-use axum::body::{Body, to_bytes};
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use serde_json::json;
 
 /// Strict zero-JS CSP for HTTPS origins (only inline `<style>`, no script/frames/external loads).
@@ -243,14 +244,34 @@ pub fn is_prefetch_request(headers: &HeaderMap) -> bool {
     false
 }
 
-/// Reads a request body up to `max_bytes` within [`BODY_READ_TIMEOUT`], returning `413` on
-/// overflow and `408` on timeout.
+fn is_length_limit_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    if err.is::<LengthLimitError>() {
+        return true;
+    }
+    let mut source = err.source();
+    while let Some(cause) = source {
+        if cause.is::<LengthLimitError>() {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
+/// Reads a request body up to `max_bytes` within [`BODY_READ_TIMEOUT`], returning:
+/// - `413 Payload Too Large` when the body exceeds `max_bytes`,
+/// - `408 Request Timeout` on timeout,
+/// - `400 Bad Request` on client I/O or framing errors.
 pub async fn read_bounded_body(body: Body, max_bytes: usize) -> Result<Bytes, Response> {
-    match tokio::time::timeout(BODY_READ_TIMEOUT, to_bytes(body, max_bytes)).await {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(_)) => Err(plain_err(
+    match tokio::time::timeout(BODY_READ_TIMEOUT, Limited::new(body, max_bytes).collect()).await {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(err)) if is_length_limit_error(err.as_ref()) => Err(plain_err(
             StatusCode::PAYLOAD_TOO_LARGE,
             "request body too large",
+        )),
+        Ok(Err(_)) => Err(plain_err(
+            StatusCode::BAD_REQUEST,
+            "failed to read request body",
         )),
         Err(_) => Err(plain_err(
             StatusCode::REQUEST_TIMEOUT,
@@ -513,5 +534,61 @@ mod tests {
             .unwrap();
         let resp = app.call(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_bounded_body_distinguishes_413_400_and_408() {
+        struct ErrorBody;
+        impl http_body::Body for ErrorBody {
+            type Data = Bytes;
+            type Error = std::io::Error;
+
+            fn poll_frame(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+            {
+                std::task::Poll::Ready(Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "client reset",
+                ))))
+            }
+        }
+
+        struct StallBody;
+        impl http_body::Body for StallBody {
+            type Data = Bytes;
+            type Error = std::io::Error;
+
+            fn poll_frame(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+            {
+                std::task::Poll::Pending
+            }
+        }
+
+        // Within limit -> Ok
+        let ok = read_bounded_body(Body::from("hello"), 5).await.unwrap();
+        assert_eq!(&ok[..], b"hello");
+
+        // Over limit -> 413 Payload Too Large
+        let over = read_bounded_body(Body::from("hello!"), 5)
+            .await
+            .unwrap_err();
+        assert_eq!(over.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Client I/O error -> 400 Bad Request (NOT 413!)
+        let io_err = read_bounded_body(Body::new(ErrorBody), 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(io_err.status(), StatusCode::BAD_REQUEST);
+
+        // Stalled body -> 408 Request Timeout
+        let timeout_err = read_bounded_body(Body::new(StallBody), 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(timeout_err.status(), StatusCode::REQUEST_TIMEOUT);
     }
 }

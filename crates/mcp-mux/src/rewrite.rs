@@ -41,6 +41,37 @@ fn rewrite_content_item(upstream: &UpstreamId, item: &mut Value) {
     }
 }
 
+/// Extracts newly created upstream-local `taskId` values from a raw (pre-rewrite)
+/// JSON-RPC `result` object (`SEC-M02`).
+///
+/// Recognizes both:
+/// - `ext-tasks` v2 (`resultType == "task"` with flat `result.taskId`)
+/// - `ext-tasks` v1 (`result.task.taskId`)
+#[must_use]
+pub fn extract_created_task_ids(result: &Value) -> Vec<String> {
+    let Some(obj) = result.as_object() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if obj.get("resultType").and_then(Value::as_str) == Some("task")
+        && let Some(tid) = obj.get("taskId").and_then(Value::as_str)
+        && !tid.is_empty()
+    {
+        out.push(tid.to_owned());
+    }
+    if let Some(tid) = obj
+        .get("task")
+        .and_then(Value::as_object)
+        .and_then(|t| t.get("taskId"))
+        .and_then(Value::as_str)
+        && !tid.is_empty()
+        && !out.iter().any(|existing| existing == tid)
+    {
+        out.push(tid.to_owned());
+    }
+    out
+}
+
 /// Recursively rewrites embedded URIs (`contents[]`, `content[]`, `messages[]`)
 /// and task IDs (`taskId`, `task.taskId`, `tasks[].taskId`, `result`) on a
 /// JSON-RPC `result` payload.
@@ -411,5 +442,18 @@ mod tests {
         rewrite_notification(&u, &mut task_notif, Some(&sub_id));
         assert_eq!(task_notif["params"]["taskId"], "cal__t-1");
         assert_eq!(task_notif["params"]["_meta"][META_SUBSCRIPTION_ID], "sub-7");
+    }
+
+    #[test]
+    fn extract_created_task_ids_handles_v2_v1_and_ignores_non_creation_results() {
+        let v2 = json!({ "resultType": "task", "taskId": "job-2", "status": "working" });
+        assert_eq!(extract_created_task_ids(&v2), vec!["job-2"]);
+
+        let v1 = json!({ "task": { "taskId": "job-1", "status": "working" } });
+        assert_eq!(extract_created_task_ids(&v1), vec!["job-1"]);
+
+        // tasks/get completion result has resultType == "complete", not "task".
+        let get_res = json!({ "resultType": "complete", "taskId": "job-2", "status": "completed" });
+        assert!(extract_created_task_ids(&get_res).is_empty());
     }
 }

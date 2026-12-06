@@ -143,8 +143,9 @@ pub use crate::metadata::{
 };
 pub use crate::server::{
     AuthConfigSnapshot, AuthRuntimeState, AuthServer, AuthorizeError, AuthorizeParams, BearerError,
-    OAuthErrorBody, OperatorAuthError, TokenError, TokenRequest, TokenResponse,
-    parse_bearer_header, session_cookie_name,
+    MAX_OP_AUTH_FAILURES, OAuthErrorBody, OP_AUTH_COOLDOWN_SECS, OP_AUTH_FAILURE_WINDOW_SECS,
+    OperatorAuthError, TokenError, TokenRequest, TokenResponse, parse_bearer_header,
+    session_cookie_name,
 };
 pub use crate::spec::{
     AuthSpec, ClientSpec, ConfigError, DEFAULT_ACCESS_TOKEN_TTL_SECS,
@@ -153,7 +154,7 @@ pub use crate::spec::{
 };
 pub use crate::token::SESSION_TTL_SECS;
 pub use crate::uri::{
-    AuthUriError, CanonicalResource, EndpointPath, EndpointPathPred, RedirectUrl,
+    AuthUriError, CanonicalResource, EndpointPath, EndpointPathPred, InboundRedirectUri,
     ValidatedRedirectUri, full_endpoint_path, well_known_authorization_server_path,
     well_known_protected_resource_path, well_known_protected_resource_url,
 };

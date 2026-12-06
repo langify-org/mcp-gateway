@@ -407,6 +407,8 @@ pub enum BearerError {
 pub enum OperatorAuthError {
     #[error("invalid operator token")]
     InvalidToken,
+    #[error("too many failed operator authentication attempts; retry after {retry_after_secs}s")]
+    RateLimited { retry_after_secs: u64 },
     #[error("invalid operator session cookie")]
     InvalidSession,
     #[error("operator session has expired")]

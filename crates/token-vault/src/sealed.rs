@@ -19,6 +19,9 @@ const AAD: &[u8] = b"oauth-broker/vault/v2";
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 const MAX_VAULT_BYTES: u64 = 16 * 1024 * 1024;
+/// Minimum pre-allocated plaintext JSON buffer capacity for `SealedFile::save` (`SEC-I05`),
+/// preventing `Vec` growth reallocations from leaving unzeroized heap fragments of secrets.
+const MIN_PLAINTEXT_BUF_CAPACITY: usize = 8192;
 const LOCK_FILE: &str = "vault.lock";
 const STATE_FILE: &str = "state.sealed";
 const TMP_FILE: &str = "state.sealed.tmp";
@@ -225,9 +228,7 @@ impl<T> SealedFile<T> {
         T: Serialize,
     {
         ensure_dir_0700(&self.dir)?;
-        let pt = Zeroizing::new(
-            serde_json::to_vec(value).map_err(|e| SealedError::Json(e.to_string()))?,
-        );
+        let pt = serialize_json_zeroizing(value)?;
         let nonce = random_bytes::<NONCE_LEN>()?;
         let xnonce = XNonce::from(nonce);
         let ct = self
@@ -267,6 +268,31 @@ impl<T> SealedFile<T> {
             .and_then(|d| d.sync_all())
             .map_err(io_err(&self.dir))
     }
+}
+
+struct CountingWriter(usize);
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serializes `value` into a single pre-allocated [`Zeroizing<Vec<u8>>`] (`>= 8192` bytes,
+/// sized to the exact serialized byte length via a zero-copy counting pass when larger) so
+/// `serde_json` never reallocates and leaves unzeroized heap fragments of secret material.
+fn serialize_json_zeroizing<T: Serialize>(value: &T) -> Result<Zeroizing<Vec<u8>>, SealedError> {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, value).map_err(|e| SealedError::Json(e.to_string()))?;
+    let cap = counter.0.max(MIN_PLAINTEXT_BUF_CAPACITY);
+    let mut buf = Zeroizing::new(Vec::with_capacity(cap));
+    serde_json::to_writer(&mut *buf, value).map_err(|e| SealedError::Json(e.to_string()))?;
+    Ok(buf)
 }
 
 fn decrypt_json<T: DeserializeOwned>(
@@ -479,6 +505,36 @@ mod tests {
                 epoch: 42,
                 note: "migrated-from-oauth-broker".into(),
             })
+        );
+    }
+
+    #[test]
+    fn serialize_json_zeroizing_preallocates_without_reallocation_for_small_and_large_snapshots() {
+        let small = DummyState {
+            epoch: 1,
+            note: "short-token".into(),
+        };
+        let small_buf = serialize_json_zeroizing(&small).unwrap();
+        assert!(
+            small_buf.capacity() >= MIN_PLAINTEXT_BUF_CAPACITY,
+            "small snapshot buffer must pre-allocate at least {MIN_PLAINTEXT_BUF_CAPACITY} bytes"
+        );
+        assert_eq!(
+            serde_json::from_slice::<DummyState>(&small_buf).unwrap(),
+            small
+        );
+
+        let large = DummyState {
+            epoch: 2,
+            note: "x".repeat(20_000),
+        };
+        let large_buf = serialize_json_zeroizing(&large).unwrap();
+        assert!(large_buf.len() > 20_000);
+        // Exact pre-sizing via CountingWriter avoids Vec doubling/reallocation.
+        assert_eq!(large_buf.capacity(), large_buf.len());
+        assert_eq!(
+            serde_json::from_slice::<DummyState>(&large_buf).unwrap(),
+            large
         );
     }
 }

@@ -24,13 +24,28 @@ let
       )
     );
 
-  # Strict runtime directory path check: absolute, outside /nix/store, and restricted to
-  # safe path characters (no whitespace, newlines, quotes, backslashes, or control chars).
+  # Strict runtime directory path check: absolute, outside /nix/store, no `..` path
+  # segments, and restricted to safe path characters (no whitespace, newlines, quotes,
+  # backslashes, or control chars).
   isSafeRuntimePath =
     p:
     builtins.isString p
     && !(isStorePath p)
+    && !(lib.hasInfix "/.." p)
+    && !(lib.hasSuffix "/.." p)
+    && p != ".."
     && builtins.match "/[A-Za-z0-9._@+-]+(/[A-Za-z0-9._@+-]+)*" p != null;
+
+  # Systemd LoadCredential=ID:PATH forbids ':', '/', '..', and whitespace in credential IDs.
+  isSafeCredentialName =
+    n:
+    builtins.isString n
+    && n != ""
+    && n != "."
+    && n != ".."
+    && !(lib.hasInfix ":" n)
+    && !(lib.hasInfix "/" n)
+    && builtins.match "[^ \t\r\n]+" n != null;
 
   normAbsPath =
     p:
@@ -103,6 +118,16 @@ let
       ''
     else
       rawConfigFile;
+
+  credentialNameAssertions =
+    lib.mapAttrsToList (
+      n: _:
+      assertThat (isSafeCredentialName n) "services.mcp-gateway.credentials.${n}: credential name must be non-empty and must not contain ':', '/', '..', or whitespace"
+    ) cfg.credentials
+    ++ lib.mapAttrsToList (
+      n: _:
+      assertThat (isSafeCredentialName n) "services.mcp-gateway.encryptedCredentials.${n}: credential name must be non-empty and must not contain ':', '/', '..', or whitespace"
+    ) cfg.encryptedCredentials;
 
   secretFileAssertions =
     lib.mapAttrsToList (n: p: assertNotStore "services.mcp-gateway.credentials.${n}" p) cfg.credentials
@@ -182,8 +207,8 @@ in
     services.mcp-gateway.settings.storage.dir = lib.mkDefault "${cfg.stateDir}/vault";
 
     assertions = [
-      (assertThat (isSafeRuntimePath cfg.stateDir) "services.mcp-gateway.stateDir must be an absolute runtime path outside /nix/store containing only safe path characters (no whitespace, newlines, or control characters)")
-      (assertThat (isSafeRuntimePath storageDir) "services.mcp-gateway.settings.storage.dir must be an absolute runtime path outside /nix/store containing only safe path characters (no whitespace, newlines, or control characters)")
+      (assertThat (isSafeRuntimePath cfg.stateDir) "services.mcp-gateway.stateDir must be an absolute runtime path outside /nix/store with no '..' segments and only safe path characters (no whitespace, newlines, or control characters)")
+      (assertThat (isSafeRuntimePath storageDir) "services.mcp-gateway.settings.storage.dir must be an absolute runtime path outside /nix/store with no '..' segments and only safe path characters (no whitespace, newlines, or control characters)")
       (assertThat (
         cfg.uid == null || cfg.user == "mcp-gateway"
       ) "services.mcp-gateway.uid only applies when user is \"mcp-gateway\"")
@@ -194,6 +219,7 @@ in
         "services.mcp-gateway.settings.storage.vault_key_file must not be located inside settings.storage.dir"
       )
     ]
+    ++ credentialNameAssertions
     ++ secretFileAssertions;
 
     environment.systemPackages = [ cfg.package ];
@@ -248,6 +274,7 @@ in
         UMask = "0077";
         Restart = "on-failure";
         RestartSec = 3;
+        TimeoutStopSec = 30;
         # Core security hardening (not mkDefault so overrides require explicit intent).
         ProtectSystem = "strict";
         ProtectHome = true;

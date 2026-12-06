@@ -1,22 +1,33 @@
 //! Long-lived mutable runtime state ([`MuxRuntimeState`]), separated from immutable
 //! configuration snapshots ([`crate::MuxConfigSnapshot`]) (§3, M-4).
 //!
-//! Keeping probe/session slots, active subscription quotas, in-flight cancellation entries,
-//! monotonic upstream IDs, and graceful shutdown channels inside [`MuxRuntimeState`] ensures
-//! future `ArcSwap<MuxConfigSnapshot>` hot reloads never reset active subscriptions, drop
-//! `Compat2025` sessions, or corrupt concurrency counters.
+//! Keeping probe/session slots, active subscription quotas, in-flight concurrency &
+//! cancellation registries, per-grant task ownership tables, and graceful shutdown
+//! channels inside [`MuxRuntimeState`] ensures future `ArcSwap<MuxConfigSnapshot>`
+//! hot reloads never reset active subscriptions, drop `Compat2025` sessions, lose
+//! task ownership, or corrupt concurrency counters.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gateway_core::{GrantId, UpstreamId};
 use tokio::sync::{RwLock, watch};
 
-use crate::compat2025::{
+use crate::compat2025::UpstreamProbeSlot;
+use crate::in_flight::{
     DEFAULT_MAX_IN_FLIGHT_GLOBAL, DEFAULT_MAX_IN_FLIGHT_PER_GRANT, InFlightRegistry,
-    UpstreamProbeSlot,
 };
+
+/// Process-global monotonic JSON-RPC request `id` counter for outbound upstream calls (`SEC-L05`).
+///
+/// Using a process-global counter guarantees that two endpoints sharing an upstream
+/// NEVER emit colliding upstream JSON-RPC `id`s.
+static NEXT_UPSTREAM_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Default maximum number of `(UpstreamId, inner_task_id) -> GrantId` task ownership
+/// records retained in memory per endpoint runtime before FIFO eviction (`SEC-M02`).
+pub const DEFAULT_MAX_OWNED_TASKS: usize = 4096;
 
 /// Error returned when admitting a new `subscriptions/listen` stream would exceed configured limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -141,6 +152,68 @@ impl SharedPermitSlot {
     }
 }
 
+struct TaskOwnershipInner {
+    owners: HashMap<(UpstreamId, String), GrantId>,
+    order: VecDeque<(UpstreamId, String)>,
+}
+
+/// Bounded FIFO table binding `(UpstreamId, inner_task_id)` to the creating [`GrantId`] (`SEC-M02`).
+pub(crate) struct TaskOwnershipTable {
+    max_entries: usize,
+    inner: Mutex<TaskOwnershipInner>,
+}
+
+impl TaskOwnershipTable {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            inner: Mutex::new(TaskOwnershipInner {
+                owners: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn record(&self, upstream: UpstreamId, inner_task_id: String, owner: &GrantId) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (upstream, inner_task_id);
+        if let Some(existing) = guard.owners.get_mut(&key) {
+            *existing = owner.clone();
+            return;
+        }
+        while guard.owners.len() >= self.max_entries {
+            if let Some(oldest) = guard.order.pop_front() {
+                guard.owners.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        guard.order.push_back(key.clone());
+        guard.owners.insert(key, owner.clone());
+    }
+
+    pub(crate) fn is_owner(
+        &self,
+        upstream: &UpstreamId,
+        inner_task_id: &str,
+        grant_id: &GrantId,
+    ) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .owners
+            .get(&(upstream.clone(), inner_task_id.to_owned()))
+            .is_some_and(|owner| owner == grant_id)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .owners
+            .len()
+    }
+}
+
 /// Cloneable receiver notified when graceful server shutdown begins.
 #[derive(Clone)]
 pub struct ShutdownSignal {
@@ -170,16 +243,16 @@ impl ShutdownSignal {
 
 /// Long-lived mutable runtime state shared across [`crate::MuxConfigSnapshot`] instances (§3).
 pub struct MuxRuntimeState {
-    next_upstream_id: AtomicU64,
     upstream_slots: RwLock<HashMap<UpstreamId, Arc<UpstreamProbeSlot>>>,
     in_flight: Arc<InFlightRegistry>,
     subscriptions: Arc<SubscriptionTracker>,
+    task_owners: TaskOwnershipTable,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
 impl MuxRuntimeState {
-    /// Creates a fresh [`MuxRuntimeState`] with default in-flight cancellation bounds.
+    /// Creates a fresh [`MuxRuntimeState`] with default in-flight and task-ownership bounds.
     #[must_use]
     pub fn new() -> Arc<Self> {
         Self::with_in_flight_limits(
@@ -189,7 +262,7 @@ impl MuxRuntimeState {
     }
 
     /// Creates a fresh [`MuxRuntimeState`] with explicit per-grant and global in-flight
-    /// cancellation multimap limits.
+    /// concurrency limits.
     #[must_use]
     pub fn with_in_flight_limits(
         max_in_flight_per_grant: usize,
@@ -197,19 +270,20 @@ impl MuxRuntimeState {
     ) -> Arc<Self> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Arc::new(Self {
-            next_upstream_id: AtomicU64::new(1),
             upstream_slots: RwLock::new(HashMap::new()),
             in_flight: InFlightRegistry::new(max_in_flight_per_grant, max_in_flight_global),
             subscriptions: SubscriptionTracker::new(),
+            task_owners: TaskOwnershipTable::new(DEFAULT_MAX_OWNED_TASKS),
             shutdown_tx,
             shutdown_rx,
         })
     }
 
-    /// Allocates a gateway-unique monotonic `u64` JSON-RPC `id` for an outbound upstream call (`MED-01`).
+    /// Allocates a process-global monotonic `u64` JSON-RPC `id` for an outbound upstream call
+    /// (`MED-01`, `SEC-L05`).
     #[must_use]
     pub(crate) fn allocate_upstream_id(&self) -> u64 {
-        self.next_upstream_id.fetch_add(1, Ordering::Relaxed)
+        NEXT_UPSTREAM_ID.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Returns (or lazily initializes) the per-upstream probe/session slot.
@@ -233,8 +307,36 @@ impl MuxRuntimeState {
         &self.subscriptions
     }
 
-    /// Signals graceful shutdown to all active `subscriptions/listen` streams, causing them
-    /// to emit `SubscriptionsListenResult { resultType: "complete" }` and close cleanly.
+    /// Records that `owner` created `(upstream, inner_task_id)` (`SEC-M02`).
+    pub fn record_task_owner(
+        &self,
+        upstream: UpstreamId,
+        inner_task_id: impl Into<String>,
+        owner: &GrantId,
+    ) {
+        self.task_owners
+            .record(upstream, inner_task_id.into(), owner);
+    }
+
+    /// Returns `true` iff `(upstream, inner_task_id)` is recorded as owned by `grant_id` (`SEC-M02`).
+    #[must_use]
+    pub fn is_task_owner(
+        &self,
+        upstream: &UpstreamId,
+        inner_task_id: &str,
+        grant_id: &GrantId,
+    ) -> bool {
+        self.task_owners.is_owner(upstream, inner_task_id, grant_id)
+    }
+
+    /// Returns the number of currently tracked task ownership entries.
+    #[must_use]
+    pub fn owned_task_count(&self) -> usize {
+        self.task_owners.len()
+    }
+
+    /// Signals graceful shutdown to all active `subscriptions/listen` and `dispatch_one` SSE
+    /// streams so they terminate cleanly.
     pub fn trigger_shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
     }
@@ -259,7 +361,7 @@ impl MuxRuntimeState {
         self.subscriptions.active_for_grant(grant_id)
     }
 
-    /// Returns the number of currently tracked in-flight single-upstream calls.
+    /// Returns the number of currently tracked in-flight requests and reserved fan-out/discover slots.
     #[must_use]
     pub fn active_in_flight(&self) -> usize {
         self.in_flight.len()
@@ -270,15 +372,57 @@ impl Default for MuxRuntimeState {
     fn default() -> Self {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Self {
-            next_upstream_id: AtomicU64::new(1),
             upstream_slots: RwLock::new(HashMap::new()),
             in_flight: InFlightRegistry::new(
                 DEFAULT_MAX_IN_FLIGHT_PER_GRANT,
                 DEFAULT_MAX_IN_FLIGHT_GLOBAL,
             ),
             subscriptions: SubscriptionTracker::new(),
+            task_owners: TaskOwnershipTable::new(DEFAULT_MAX_OWNED_TASKS),
             shutdown_tx,
             shutdown_rx,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_ids_are_process_global_across_independent_runtimes() {
+        let rt1 = MuxRuntimeState::new();
+        let rt2 = MuxRuntimeState::new();
+        let a = rt1.allocate_upstream_id();
+        let b = rt2.allocate_upstream_id();
+        let c = rt1.allocate_upstream_id();
+        assert!(a < b);
+        assert!(b < c);
+    }
+
+    #[test]
+    fn task_ownership_table_isolates_grants_and_evicts_fifo() {
+        let table = TaskOwnershipTable::new(2);
+        let u = UpstreamId::parse("jobs").unwrap();
+        let g1 = GrantId::from_bytes([1u8; 16]);
+        let g2 = GrantId::from_bytes([2u8; 16]);
+
+        table.record(u.clone(), "t1".to_owned(), &g1);
+        table.record(u.clone(), "t2".to_owned(), &g2);
+        assert_eq!(table.len(), 2);
+        assert!(table.is_owner(&u, "t1", &g1));
+        assert!(!table.is_owner(&u, "t1", &g2));
+        assert!(table.is_owner(&u, "t2", &g2));
+
+        // Updating existing entry does not grow or evict.
+        table.record(u.clone(), "t1".to_owned(), &g1);
+        assert_eq!(table.len(), 2);
+
+        // Recording a 3rd entry evicts oldest FIFO ("t1").
+        table.record(u.clone(), "t3".to_owned(), &g1);
+        assert_eq!(table.len(), 2);
+        assert!(!table.is_owner(&u, "t1", &g1));
+        assert!(table.is_owner(&u, "t2", &g2));
+        assert!(table.is_owner(&u, "t3", &g1));
     }
 }

@@ -16,7 +16,8 @@ use crate::token::SESSION_TTL_SECS;
 
 use super::{
     AuthConfigSnapshot, AuthRuntimeState, AuthServer, AuthorizeError, AuthorizeParams, BearerError,
-    OperatorAuthError, TokenError, TokenRequest, session_cookie_name,
+    MAX_OP_AUTH_FAILURES, OP_AUTH_COOLDOWN_SECS, OP_AUTH_FAILURE_WINDOW_SECS, OperatorAuthError,
+    TokenError, TokenRequest, session_cookie_name,
 };
 
 const TEST_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -1609,5 +1610,182 @@ fn authorize_direct_vs_redirect_errors_enforce_rfc9207_iss() {
             .get("iss")
             .map(String::as_str),
         Some("https://mcp.example.com")
+    );
+}
+
+#[test]
+fn operator_token_failure_throttling_locks_out_cools_down_and_resets_deterministically() {
+    let (tmp, srv) = fixture_server();
+    let t0 = UnixSecs::new(1_750_000_000);
+
+    // 1. Five consecutive failures within the 60s window return InvalidToken, then trigger RateLimited
+    for i in 0..MAX_OP_AUTH_FAILURES {
+        let err = srv
+            .verify_operator_token("wrong-operator-token-guess", t0.saturating_add(i as u64))
+            .unwrap_err();
+        assert_eq!(err, OperatorAuthError::InvalidToken);
+        assert!(!err.to_string().contains(OP_SECRET_1));
+    }
+
+    // Lockout starts at t_lock = t0 + 4 for OP_AUTH_COOLDOWN_SECS (30s):
+    // even the valid operator token is rejected until cooldown elapses.
+    let t_lock = t0.saturating_add((MAX_OP_AUTH_FAILURES - 1) as u64);
+    let err_at_0 = srv.verify_operator_token(OP_SECRET_1, t_lock).unwrap_err();
+    assert_eq!(
+        err_at_0,
+        OperatorAuthError::RateLimited {
+            retry_after_secs: OP_AUTH_COOLDOWN_SECS,
+        }
+    );
+    assert!(!err_at_0.to_string().contains(OP_SECRET_1));
+
+    // Countdown decreases deterministically as `now` advances
+    assert_eq!(
+        srv.verify_operator_token("another-wrong-guess", t_lock.saturating_add(10))
+            .unwrap_err(),
+        OperatorAuthError::RateLimited {
+            retry_after_secs: OP_AUTH_COOLDOWN_SECS - 10,
+        }
+    );
+    assert_eq!(
+        srv.verify_operator_token(
+            OP_SECRET_1,
+            t_lock.saturating_add(OP_AUTH_COOLDOWN_SECS - 1)
+        )
+        .unwrap_err(),
+        OperatorAuthError::RateLimited {
+            retry_after_secs: 1,
+        }
+    );
+
+    // Config reload preserves active lockout (owned by AuthRuntimeState)
+    let spec2: AuthSpec<Parsed> = toml::from_str(&fixture_toml(&FixtureOpts {
+        signing_key: "signing_2.key",
+        prev_signing_key: Some("signing_1.key"),
+        ..FixtureOpts::default()
+    }))
+    .unwrap();
+    let srv_reloaded = srv.with_config(Arc::new(
+        AuthConfigSnapshot::open(spec2, Some(tmp.path())).unwrap(),
+    ));
+    assert_eq!(
+        srv_reloaded
+            .verify_operator_token(
+                OP_SECRET_1,
+                t_lock.saturating_add(OP_AUTH_COOLDOWN_SECS - 1)
+            )
+            .unwrap_err(),
+        OperatorAuthError::RateLimited {
+            retry_after_secs: 1,
+        }
+    );
+
+    // 2. Once cooldown elapses, valid token succeeds AND resets the failure counter
+    let t_after = t_lock.saturating_add(OP_AUTH_COOLDOWN_SECS);
+    let (_proof, cookie) = srv_reloaded
+        .verify_operator_token(OP_SECRET_1, t_after)
+        .unwrap();
+    assert!(
+        srv_reloaded
+            .verify_operator_session(cookie.as_str(), t_after)
+            .is_ok()
+    );
+
+    // 4 failures after reset do NOT trigger RateLimited; a valid login resets again
+    for i in 0..(MAX_OP_AUTH_FAILURES - 1) {
+        assert_eq!(
+            srv_reloaded
+                .verify_operator_token("bad", t_after.saturating_add(1 + i as u64))
+                .unwrap_err(),
+            OperatorAuthError::InvalidToken
+        );
+    }
+    assert!(
+        srv_reloaded
+            .verify_operator_token(OP_SECRET_1, t_after.saturating_add(10))
+            .is_ok()
+    );
+
+    // After that successful reset, another 4 failures still do NOT lock out
+    let t_mid = t_after.saturating_add(11);
+    for i in 0..(MAX_OP_AUTH_FAILURES - 1) {
+        assert_eq!(
+            srv_reloaded
+                .verify_operator_token("bad", t_mid.saturating_add(i as u64))
+                .unwrap_err(),
+            OperatorAuthError::InvalidToken
+        );
+    }
+    // 5th failure triggers lockout again
+    assert_eq!(
+        srv_reloaded
+            .verify_operator_token("bad", t_mid.saturating_add(4))
+            .unwrap_err(),
+        OperatorAuthError::InvalidToken
+    );
+    assert_eq!(
+        srv_reloaded
+            .verify_operator_token(OP_SECRET_1, t_mid.saturating_add(4))
+            .unwrap_err(),
+        OperatorAuthError::RateLimited {
+            retry_after_secs: OP_AUTH_COOLDOWN_SECS,
+        }
+    );
+
+    // Backward clock jump during lockout stays bounded by OP_AUTH_COOLDOWN_SECS
+    assert_eq!(
+        srv_reloaded
+            .verify_operator_token(OP_SECRET_1, t_mid.saturating_sub(3_600))
+            .unwrap_err(),
+        OperatorAuthError::RateLimited {
+            retry_after_secs: OP_AUTH_COOLDOWN_SECS,
+        }
+    );
+}
+
+#[test]
+fn operator_token_throttle_uses_sliding_window_across_boundaries() {
+    let (_tmp, srv) = fixture_server();
+    let t0 = UnixSecs::new(1_750_000_000);
+
+    // 1. Spread-out failures (1 every 20s) prune stale timestamps and never lock out
+    for step in 0..8u64 {
+        assert_eq!(
+            srv.verify_operator_token("bad", t0.saturating_add(step * 20))
+                .unwrap_err(),
+            OperatorAuthError::InvalidToken
+        );
+    }
+    assert!(
+        srv.verify_operator_token(OP_SECRET_1, t0.saturating_add(161))
+            .is_ok()
+    );
+
+    // 2. Boundary-straddling burst: 1 at t_b, 3 at t_b+55..57, 2 at t_b+61..62
+    //    (5 failures within 7s -> MUST trigger RateLimited!)
+    let t_b = t0.saturating_add(500);
+    for off in [
+        0u64,
+        OP_AUTH_FAILURE_WINDOW_SECS - 5,
+        OP_AUTH_FAILURE_WINDOW_SECS - 4,
+        OP_AUTH_FAILURE_WINDOW_SECS - 3,
+        OP_AUTH_FAILURE_WINDOW_SECS + 1,
+        OP_AUTH_FAILURE_WINDOW_SECS + 2,
+    ] {
+        assert_eq!(
+            srv.verify_operator_token("bad", t_b.saturating_add(off))
+                .unwrap_err(),
+            OperatorAuthError::InvalidToken
+        );
+    }
+    assert_eq!(
+        srv.verify_operator_token(
+            OP_SECRET_1,
+            t_b.saturating_add(OP_AUTH_FAILURE_WINDOW_SECS + 2)
+        )
+        .unwrap_err(),
+        OperatorAuthError::RateLimited {
+            retry_after_secs: OP_AUTH_COOLDOWN_SECS,
+        }
     );
 }

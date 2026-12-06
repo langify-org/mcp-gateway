@@ -4,11 +4,17 @@
 //! 1. Strict 5-crate 3-layer workspace DAG (`gateway-core` at Layer 0; horizontally isolated
 //!    `gateway-auth`, `mcp-mux`, `token-vault` at Layer 1; `mcp-gateway` at Layer 2).
 //! 2. `gateway-core` has zero internal deps and zero I/O, async, crypto, or HTTP crates.
-//! 3. `mcp-mux` (normal transitive deps) and `mcp-gateway` (all direct deps) have zero
-//!    keyed-crypto, TLS, or outbound HTTP-client crates.
+//! 3. `mcp-mux` (direct normal deps) and `mcp-gateway` (all direct deps) enforce strict
+//!    allowlists (matching `gateway-core`) plus transitive blocklists so no unlisted
+//!    keyed-crypto, TLS, or outbound HTTP-client crate can sneak in (`MIN-10`).
 //! 4. `gateway-auth` has zero HTTP/TLS/HTML crates; `token-vault` has zero HTTP-server/HTML/`reqwest`.
 //! 5. ZERO test-forging (or any) Cargo features across all 5 workspace crates.
 //! 6. Every workspace crate root declares `#![forbid(unsafe_code)]`.
+//! 7. Source-level invariants (`MIN-08` + `MAJ-05`): `state.rs` wires `token_vault::open::<OperatorProof>`
+//!    (never `open::<()>`), and zero code in `gateway-core` / `gateway-auth` / `token-vault` uses
+//!    `find("://")` for URL scheme parsing.
+//! 8. Cross-crate URL differential corpus across `PublicBaseUrl`, `InboundRedirectUri`,
+//!    `OutboundUrl`, and `UpstreamCallbackUrl`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -288,11 +294,34 @@ fn layer1_crates_have_zero_horizontal_or_upward_workspace_deps() {
 }
 
 #[test]
-fn mcp_mux_and_mcp_gateway_have_zero_keyed_crypto_tls_or_http_client_deps() {
+fn mcp_mux_and_mcp_gateway_enforce_strict_dependency_allowlists() {
     let meta = load_cargo_metadata();
     let graph = MetadataGraph::from_metadata(meta);
 
-    // mcp-mux: inspect ALL transitive normal deps (non-keyed `sha2` is permitted per §1).
+    // MIN-10: Strict direct normal dependency allowlist for `mcp-mux` (matching `gateway-core`).
+    let mux_direct_normal = graph.direct_dep_names("mcp-mux", true);
+    let allowed_mux_direct: BTreeSet<String> = [
+        "base64",
+        "bytes",
+        "gateway-core",
+        "http",
+        "http-body",
+        "http-body-util",
+        "serde",
+        "serde_json",
+        "thiserror",
+        "tokio",
+        "tracing",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert!(
+        mux_direct_normal.is_subset(&allowed_mux_direct),
+        "mcp-mux direct normal deps must be subset of strict allowlist {allowed_mux_direct:?}, got: {mux_direct_normal:?}"
+    );
+
+    // Defense-in-depth: inspect ALL transitive normal deps of `mcp-mux`.
     let mux_normal = graph.transitive_names("mcp-mux", true);
     let forbidden_for_mux = [
         "chacha20poly1305",
@@ -305,11 +334,19 @@ fn mcp_mux_and_mcp_gateway_have_zero_keyed_crypto_tls_or_http_client_deps() {
         "tokio-rustls",
         "webpki-roots",
         "rustls-platform-verifier",
+        "openssl",
+        "native-tls",
+        "hyper-tls",
         "reqwest",
+        "ureq",
         "hmac",
         "hkdf",
         "aes",
         "aead",
+        "ed25519-dalek",
+        "p256",
+        "rsa",
+        "blake3",
         "axum",
         "hyper",
         "hyper-util",
@@ -331,7 +368,10 @@ fn mcp_mux_and_mcp_gateway_have_zero_keyed_crypto_tls_or_http_client_deps() {
         "rustls",
         "hyper-rustls",
         "tokio-rustls",
+        "openssl",
+        "native-tls",
         "reqwest",
+        "ureq",
         "maud",
     ] {
         assert!(
@@ -342,41 +382,53 @@ fn mcp_mux_and_mcp_gateway_have_zero_keyed_crypto_tls_or_http_client_deps() {
 
     // token-vault: zero HTTP server, HTML, or reqwest crates.
     let vault_normal = graph.transitive_names("token-vault", true);
-    for bad in ["axum", "maud", "reqwest"] {
+    for bad in ["axum", "maud", "reqwest", "ureq"] {
         assert!(
             !vault_normal.contains(bad),
             "token-vault normal deps must not include `{bad}`"
         );
     }
 
-    // mcp-gateway: ZERO direct keyed-crypto, crypto, TLS, or HTTP-client crates (normal, dev, or build).
+    // MIN-10: Strict direct dependency allowlist for `mcp-gateway` (normal AND dev/build deps).
+    let gw_direct_normal = graph.direct_dep_names("mcp-gateway", true);
+    let allowed_gw_direct_normal: BTreeSet<String> = [
+        "axum",
+        "bytes",
+        "clap",
+        "gateway-auth",
+        "gateway-core",
+        "http",
+        "http-body",
+        "http-body-util",
+        "hyper",
+        "hyper-util",
+        "maud",
+        "mcp-mux",
+        "serde",
+        "serde_json",
+        "thiserror",
+        "token-vault",
+        "tokio",
+        "toml",
+        "tracing",
+        "tracing-subscriber",
+        "url",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert!(
+        gw_direct_normal.is_subset(&allowed_gw_direct_normal),
+        "mcp-gateway direct normal deps must be subset of strict allowlist {allowed_gw_direct_normal:?}, got: {gw_direct_normal:?}"
+    );
+
     let gw_direct_all = graph.direct_dep_names("mcp-gateway", false);
-    let forbidden_direct_gw = [
-        "chacha20poly1305",
-        "ring",
-        "aws-lc-rs",
-        "aws-lc-sys",
-        "subtle",
-        "rustls",
-        "hyper-rustls",
-        "tokio-rustls",
-        "webpki-roots",
-        "rustls-platform-verifier",
-        "reqwest",
-        "hmac",
-        "hkdf",
-        "aes",
-        "aead",
-        "sha2",
-        "zeroize",
-        "getrandom",
-    ];
-    for bad in forbidden_direct_gw {
-        assert!(
-            !gw_direct_all.contains(bad),
-            "mcp-gateway must not directly depend on `{bad}` (found in direct deps: {gw_direct_all:?})"
-        );
-    }
+    let mut allowed_gw_direct_all = allowed_gw_direct_normal;
+    allowed_gw_direct_all.insert("tempfile".to_owned());
+    assert!(
+        gw_direct_all.is_subset(&allowed_gw_direct_all),
+        "mcp-gateway direct deps (all kinds) must be subset of strict allowlist {allowed_gw_direct_all:?}, got: {gw_direct_all:?}"
+    );
 }
 
 #[test]
@@ -416,4 +468,184 @@ fn every_workspace_crate_root_forbids_unsafe_code() {
             "{rel} must begin with `#![forbid(unsafe_code)]`"
         );
     }
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in
+        std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
+    {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn state_wires_operator_proof_and_url_parsers_forbid_scheme_substring_find() {
+    let root = workspace_root();
+
+    // MIN-08: Verify Layer 2 wires `token_vault::open::<OperatorProof>` (never `open::<()>`).
+    let state_path = root.join("crates/mcp-gateway/src/state.rs");
+    let state_src = std::fs::read_to_string(&state_path).expect("read state.rs");
+    assert!(
+        state_src.contains("token_vault::open::<OperatorProof>("),
+        "crates/mcp-gateway/src/state.rs must call `token_vault::open::<OperatorProof>(`"
+    );
+
+    let mut gw_src_files = Vec::new();
+    collect_rs_files(&root.join("crates/mcp-gateway/src"), &mut gw_src_files);
+    for file in gw_src_files {
+        let src = std::fs::read_to_string(&file).expect("read mcp-gateway src file");
+        for (idx, line) in src.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            assert!(
+                !code.contains("open::<()>") && !code.contains("open::< () >"),
+                "{}:{} must never instantiate `token_vault::open::<()>`",
+                file.display(),
+                idx + 1
+            );
+        }
+    }
+
+    // MAJ-05: Zero `find("://")` in code across gateway-core, gateway-auth, and token-vault.
+    for crate_src in [
+        "crates/gateway-core/src",
+        "crates/gateway-auth/src",
+        "crates/token-vault/src",
+    ] {
+        let mut files = Vec::new();
+        collect_rs_files(&root.join(crate_src), &mut files);
+        assert!(!files.is_empty(), "expected .rs files under {crate_src}");
+        for file in files {
+            let src = std::fs::read_to_string(&file).expect("read crate src file");
+            for (idx, line) in src.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                assert!(
+                    !code.contains(r#"find("://")"#),
+                    "{}:{} must not use `find(\"://\")` (use gateway_core::parse_http_url)",
+                    file.display(),
+                    idx + 1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cross_crate_url_differential_corpus_agrees_on_adversarial_inputs() {
+    use gateway_auth::InboundRedirectUri;
+    use gateway_core::PublicBaseUrl;
+    use token_vault::{OutboundUrl, UpstreamCallbackUrl};
+
+    // Corpus 1: Universally rejected adversarial URLs across ALL 4 URL value types.
+    let universally_rejected = [
+        "https:evil.com/a://b",
+        "foo:https://example.com/cb",
+        "http://127.1/cb",
+        "http://0177.0.0.1/cb",
+        "http://2130706433/cb",
+        "http://127.0.0.2/cb",
+        "http://localhost./cb",
+        "https://localhost./cb",
+        "http://[::1]/a%5Cb",
+        "http://[::1]/a%5cb",
+        "http://[::1]/a\\b",
+        "https://ex.com/%%32e%%32e",
+        "https://ex.com/%2e%2e/admin",
+        "https://ex.com/a/..;/b",
+        "https://ex.com/a//b",
+        "https://ex.com/a%2Fb",
+        "https://ex.com/a%00b",
+        "https://user@ex.com/cb",
+        "https://user:pass@ex.com/cb",
+        "https://ex.com:0/cb",
+        "https://ex.com/cb#frag",
+        "http://example.com/cb",
+        "javascript://example.com/%0aalert(1)",
+        " https://example.com/cb",
+        "https://example.com/cb\n",
+        "https://example.com/cb?code=1",
+    ];
+    for raw in universally_rejected {
+        assert!(
+            PublicBaseUrl::parse(raw).is_err(),
+            "PublicBaseUrl must reject adversarial URL {raw:?}"
+        );
+        assert!(
+            InboundRedirectUri::parse(raw).is_err(),
+            "InboundRedirectUri must reject adversarial URL {raw:?}"
+        );
+        assert!(
+            OutboundUrl::parse(raw).is_err(),
+            "OutboundUrl must reject adversarial URL {raw:?}"
+        );
+        assert!(
+            UpstreamCallbackUrl::parse(raw).is_err(),
+            "UpstreamCallbackUrl must reject adversarial URL {raw:?}"
+        );
+    }
+
+    // Corpus 2: Canonical IPv6 loopback & percent-encoding normalization must agree identically.
+    let canonical_pairs = [
+        ("http://[0:0:0:0:0:0:0:1]/cb", "http://[::1]/cb"),
+        ("http://[0::1]:8080/cb", "http://[::1]:8080/cb"),
+        ("HTTPS://EXAMPLE.COM:443/a/%7eb", "https://example.com/a/~b"),
+        (
+            "https://example.com/a/%c3%a9",
+            "https://example.com/a/%C3%A9",
+        ),
+    ];
+    for (raw, expected) in canonical_pairs {
+        assert_eq!(
+            PublicBaseUrl::parse(raw).expect("PublicBaseUrl").as_str(),
+            expected,
+            "PublicBaseUrl canonicalization for {raw:?}"
+        );
+        assert_eq!(
+            InboundRedirectUri::parse(raw)
+                .expect("InboundRedirectUri")
+                .as_str(),
+            expected,
+            "InboundRedirectUri canonicalization for {raw:?}"
+        );
+        assert_eq!(
+            OutboundUrl::parse(raw).expect("OutboundUrl").as_str(),
+            expected,
+            "OutboundUrl canonicalization for {raw:?}"
+        );
+        assert_eq!(
+            UpstreamCallbackUrl::parse(raw)
+                .expect("UpstreamCallbackUrl")
+                .as_str(),
+            expected,
+            "UpstreamCallbackUrl canonicalization for {raw:?}"
+        );
+    }
+
+    // Corpus 3: Explicit policy boundaries across the 4 URL types.
+    // `http://localhost:8080/cb`: allowed ONLY for RFC 8252 redirect/callback URLs.
+    let http_localhost = "http://localhost:8080/cb";
+    assert!(PublicBaseUrl::parse(http_localhost).is_err());
+    assert!(OutboundUrl::parse(http_localhost).is_err());
+    assert_eq!(
+        InboundRedirectUri::parse(http_localhost).unwrap().as_str(),
+        http_localhost
+    );
+    assert_eq!(
+        UpstreamCallbackUrl::parse(http_localhost).unwrap().as_str(),
+        http_localhost
+    );
+
+    // `https://example.com/cb?foo=bar`: allowed ONLY for InboundRedirectUri (non-reserved query).
+    let with_query = "https://example.com/cb?foo=bar";
+    assert!(PublicBaseUrl::parse(with_query).is_err());
+    assert!(OutboundUrl::parse(with_query).is_err());
+    assert!(UpstreamCallbackUrl::parse(with_query).is_err());
+    assert_eq!(
+        InboundRedirectUri::parse(with_query).unwrap().as_str(),
+        with_query
+    );
 }

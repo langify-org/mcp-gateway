@@ -18,7 +18,6 @@ pub(crate) const OP_SALT_PREFIX: &[u8] = b"mcpgw/v2/op-salt";
 const SHA256_BLOCK_LEN: usize = 64;
 const SHA256_HASH_LEN: usize = 32;
 const HKDF_MAX_OUTPUT_LEN: usize = 255 * SHA256_HASH_LEN;
-const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum CryptoError {
@@ -191,55 +190,48 @@ pub(crate) fn random_urlsafe(n_bytes: usize) -> Result<Zeroizing<String>, Crypto
     Ok(Zeroizing::new(URL_SAFE_NO_PAD.encode(&*buf)))
 }
 
-pub(crate) fn encode_lower_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(LOWER_HEX[usize::from(b >> 4)] as char);
-        out.push(LOWER_HEX[usize::from(b & 0x0f)] as char);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
+    use gateway_core::hex_encode_lower;
+
     use super::*;
 
     #[test]
     fn hmac_sha256_matches_all_rfc4231_vectors() {
         // Test Case 1
         assert_eq!(
-            encode_lower_hex(&hmac_sha256(&[0x0bu8; 20], b"Hi There")),
+            hex_encode_lower(&hmac_sha256(&[0x0bu8; 20], b"Hi There")),
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
         );
         // Test Case 2
         assert_eq!(
-            encode_lower_hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            hex_encode_lower(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
         // Test Case 3
         assert_eq!(
-            encode_lower_hex(&hmac_sha256(&[0xaau8; 20], &[0xddu8; 50])),
+            hex_encode_lower(&hmac_sha256(&[0xaau8; 20], &[0xddu8; 50])),
             "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
         );
         // Test Case 4
         let k4: [u8; 25] = core::array::from_fn(|i| (i + 1) as u8);
         assert_eq!(
-            encode_lower_hex(&hmac_sha256(&k4, &[0xcdu8; 50])),
+            hex_encode_lower(&hmac_sha256(&k4, &[0xcdu8; 50])),
             "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
         );
         // Test Case 5 (128-bit truncated prefix matches official RFC 4231 §4.6)
         let mac5 = hmac_sha256(&[0x0cu8; 20], b"Test With Truncation");
         assert_eq!(
-            encode_lower_hex(&mac5),
+            hex_encode_lower(&mac5),
             "a3b6167473100ee06e0c796c2955552bfa6f7c0a6a8aef8b93f860aab0cd20c5"
         );
         assert_eq!(
-            encode_lower_hex(&mac5[..16]),
+            hex_encode_lower(&mac5[..16]),
             "a3b6167473100ee06e0c796c2955552b"
         );
         // Test Case 6 (key > 64-byte SHA-256 block size)
         assert_eq!(
-            encode_lower_hex(&hmac_sha256(
+            hex_encode_lower(&hmac_sha256(
                 &[0xaau8; 131],
                 b"Test Using Larger Than Block-Size Key - Hash Key First"
             )),
@@ -249,11 +241,11 @@ mod tests {
         let msg7 = b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.";
         let expected7 = "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2";
         assert_eq!(
-            encode_lower_hex(&hmac_sha256(&[0xaau8; 131], msg7)),
+            hex_encode_lower(&hmac_sha256(&[0xaau8; 131], msg7)),
             expected7
         );
         assert_eq!(
-            encode_lower_hex(&hmac_sha256_chunks(
+            hex_encode_lower(&hmac_sha256_chunks(
                 &[0xaau8; 131],
                 &[&msg7[..17], &msg7[17..80], &msg7[80..]]
             )),
@@ -269,13 +261,13 @@ mod tests {
         let info1: [u8; 10] = core::array::from_fn(|i| (0xf0 + i) as u8);
         let prk1 = hkdf_extract_sha256(&salt1, &ikm1);
         assert_eq!(
-            encode_lower_hex(prk1.as_slice()),
+            hex_encode_lower(prk1.as_slice()),
             "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
         );
         let mut okm1 = [0u8; 42];
         hkdf_expand_sha256(&prk1, &info1, &mut okm1).unwrap();
         assert_eq!(
-            encode_lower_hex(&okm1),
+            hex_encode_lower(&okm1),
             "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
         );
 
@@ -285,13 +277,13 @@ mod tests {
         let info2: [u8; 80] = core::array::from_fn(|i| (0xb0 + i) as u8);
         let prk2 = hkdf_extract_sha256(&salt2, &ikm2);
         assert_eq!(
-            encode_lower_hex(prk2.as_slice()),
+            hex_encode_lower(prk2.as_slice()),
             "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244"
         );
         let mut okm2 = [0u8; 82];
         hkdf_expand_sha256(&prk2, &info2, &mut okm2).unwrap();
         assert_eq!(
-            encode_lower_hex(&okm2),
+            hex_encode_lower(&okm2),
             "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c\
              59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71\
              cc30c58179ec3e87c14c01d5c1f3434f1d87"
@@ -301,13 +293,13 @@ mod tests {
         let ikm3 = [0x0bu8; 22];
         let prk3 = hkdf_extract_sha256(b"", &ikm3);
         assert_eq!(
-            encode_lower_hex(prk3.as_slice()),
+            hex_encode_lower(prk3.as_slice()),
             "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04"
         );
         let mut okm3 = [0u8; 42];
         hkdf_expand_sha256(&prk3, b"", &mut okm3).unwrap();
         assert_eq!(
-            encode_lower_hex(&okm3),
+            hex_encode_lower(&okm3),
             "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
         );
 

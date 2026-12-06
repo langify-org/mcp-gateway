@@ -19,7 +19,7 @@ use gateway_auth::{
 };
 use gateway_core::{EndpointName, Guarded, UnixSecs};
 use mcp_mux::{McpMux, MuxConfigSnapshot, MuxRuntimeState};
-use token_vault::{ShutdownHandle, VaultAdmin, VaultClient};
+use token_vault::{ShutdownHandle, VaultAdmin, VaultClient, VaultConfigSnapshot, VaultRuntime};
 
 use crate::config::{CliError, DomainParts, McpHttpSettings, ServerConfig, UiPublicSettings};
 use crate::transport::VaultTransport;
@@ -37,24 +37,28 @@ pub fn unix_now() -> UnixSecs {
 
 /// Immutable gateway configuration snapshot (v0.2 `ArcSwap` replacement unit, §3, M-4).
 ///
-/// Owns routing/ACL/key snapshots and the capability-gated [`EndpointTable`] holding all
-/// per-endpoint `McpMux<VaultTransport>` instances (Invariant `C1`).
+/// Owns immutable config snapshots across all three Layer 1 pillars (`AuthConfigSnapshot`,
+/// `VaultConfigSnapshot`, and per-endpoint `MuxConfigSnapshot` inside the capability-gated
+/// [`EndpointTable`], enforcing Invariant `C1`).
 pub struct GatewayConfigSnapshot {
     pub server: ServerConfig,
     pub ui: UiPublicSettings,
     pub mcp_http: McpHttpSettings,
     pub auth_config: Arc<AuthConfigSnapshot>,
+    pub vault_config: Arc<VaultConfigSnapshot>,
     pub endpoint_table: Arc<EndpointTable<Arc<McpMux<VaultTransport>>>>,
 }
 
 /// Long-lived mutable runtime state preserved across future config reloads (§3, M-4).
 ///
-/// Owns RAM-only auth tables (`ApprovedTable`, `CodeTable`, monotonic `admin_epoch`),
-/// `VaultClient`, `Guarded<VaultAdmin, OperatorProof>` (Invariant `C2`), and per-endpoint
-/// `MuxRuntimeState` (probe/session slots, active subscription counters, cancel multimap).
+/// Owns RAM-only auth tables (`ApprovedTable`, `CodeTable`, operator login throttle, monotonic
+/// `admin_epoch`), long-lived `VaultRuntime` (sealed OBV1 lock, OAuth slots, permit pools,
+/// outbound HTTP client), `Guarded<VaultAdmin, OperatorProof>` (Invariant `C2`), and
+/// per-endpoint `MuxRuntimeState` (probe/session slots, active subscription counters,
+/// `TaskOwnershipTable`, cancel multimap).
 pub struct GatewayRuntimeState {
     pub auth_runtime: Arc<AuthRuntimeState>,
-    pub vault_client: VaultClient,
+    pub vault_runtime: Arc<VaultRuntime>,
     pub vault_admin: Arc<Guarded<VaultAdmin, OperatorProof>>,
     pub mux_runtimes: BTreeMap<EndpointName, Arc<MuxRuntimeState>>,
 }
@@ -79,6 +83,18 @@ pub fn auth_server(snapshot: &GatewayConfigSnapshot, runtime: &GatewayRuntimeSta
     )
 }
 
+/// Constructs a [`VaultClient`] view composing `snapshot.vault_config` and `runtime.vault_runtime`.
+#[must_use]
+pub fn vault_client(
+    snapshot: &GatewayConfigSnapshot,
+    runtime: &GatewayRuntimeState,
+) -> VaultClient {
+    VaultClient::from_parts(
+        Arc::clone(&snapshot.vault_config),
+        Arc::clone(&runtime.vault_runtime),
+    )
+}
+
 /// Opens `token-vault`, `gateway-auth`, and all capability-gated `McpMux<VaultTransport>`
 /// endpoints into cleanly separated [`GatewayConfigSnapshot`] and [`GatewayRuntimeState`].
 pub fn open_gateway(
@@ -94,9 +110,11 @@ pub fn open_gateway(
     CliError,
 > {
     // C2: Bare `VaultAdmin` never exists outside `Guarded<VaultAdmin, OperatorProof>`.
-    let (vault_client, guarded_vault_admin, shutdown_handle) =
+    let (opened_vault_client, guarded_vault_admin, shutdown_handle) =
         token_vault::open::<OperatorProof>(parts.vault, creds_dir, now)?;
-    let initial_admin_epoch = vault_client.current_admin_epoch();
+    let vault_config = Arc::clone(opened_vault_client.config());
+    let vault_runtime = Arc::clone(opened_vault_client.runtime());
+    let initial_admin_epoch = vault_runtime.current_admin_epoch();
 
     let auth_config = Arc::new(AuthConfigSnapshot::open(parts.auth, creds_dir)?);
     let auth_runtime = Arc::new(AuthRuntimeState::new(initial_admin_epoch)?);
@@ -107,10 +125,9 @@ pub fn open_gateway(
     for (ep_name, plan) in parts.endpoints {
         let mux_runtime = MuxRuntimeState::new();
         let mux_snapshot = Arc::new(MuxConfigSnapshot::new(plan.upstreams, plan.mux_config));
-        let transport = Arc::new(VaultTransport::new(
-            vault_client.clone(),
-            plan.allowed_upstreams,
-        ));
+        let composed_vault =
+            VaultClient::from_parts(Arc::clone(&vault_config), Arc::clone(&vault_runtime));
+        let transport = Arc::new(VaultTransport::new(composed_vault, plan.allowed_upstreams));
         let mux = Arc::new(McpMux::from_parts(
             mux_snapshot,
             Arc::clone(&mux_runtime),
@@ -128,11 +145,12 @@ pub fn open_gateway(
         ui: parts.ui,
         mcp_http: parts.mcp_http,
         auth_config,
+        vault_config,
         endpoint_table,
     });
     let runtime = Arc::new(GatewayRuntimeState {
         auth_runtime,
-        vault_client,
+        vault_runtime,
         vault_admin: Arc::new(guarded_vault_admin),
         mux_runtimes,
     });

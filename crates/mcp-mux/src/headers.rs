@@ -6,6 +6,8 @@
 //! - Duplicate rejection for `Mcp-Method`, `Mcp-Name`, and `MCP-Protocol-Version`
 //! - Extraction of unrecognized `Mcp-Param-*` headers for single-upstream dispatch ONLY
 
+use std::collections::HashSet;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
@@ -22,6 +24,11 @@ pub const MCP_PARAM_PREFIX: &str = "mcp-param-";
 pub const MCP_SESSION_ID: &str = "mcp-session-id";
 /// Reverse-proxy buffering disable header for SSE responses.
 pub const X_ACCEL_BUFFERING: &str = "x-accel-buffering";
+
+/// Maximum number of `Mcp-Param-*` headers permitted on a single request (`SEC-L04`).
+pub const MAX_MCP_PARAM_HEADERS: usize = 16;
+/// Maximum byte length permitted for each `Mcp-Param-*` header value (`SEC-L04`).
+pub const MAX_MCP_PARAM_VALUE_BYTES: usize = 4096;
 
 const SENTINEL_PREFIX: &str = "=?base64?";
 const SENTINEL_SUFFIX: &str = "?=";
@@ -40,6 +47,12 @@ pub enum HeaderCodecError {
     InvalidUtf8,
     #[error("duplicate {0} header is forbidden")]
     DuplicateHeader(&'static str),
+    #[error("duplicate {0} header is forbidden")]
+    DuplicateParamHeader(String),
+    #[error("too many Mcp-Param-* headers (maximum {0})")]
+    TooManyParamHeaders(usize),
+    #[error("header {name} exceeds maximum length of {max_bytes} bytes")]
+    ParamValueTooLarge { name: String, max_bytes: usize },
 }
 
 /// Returns `true` if `s` has the exact lowercase case-sensitive `=?base64?...?=` envelope.
@@ -134,6 +147,44 @@ pub fn get_single_header<'a>(
         return Err(HeaderCodecError::DuplicateHeader(name));
     }
     Ok(Some(first))
+}
+
+/// Validates and extracts all `Mcp-Param-*` headers verbatim (`SEC-L04`).
+///
+/// Enforces:
+/// - No duplicate `Mcp-Param-*` header names
+/// - At most [`MAX_MCP_PARAM_HEADERS`] (16) `Mcp-Param-*` headers
+/// - Each header value at most [`MAX_MCP_PARAM_VALUE_BYTES`] (4096) bytes
+/// - Valid ASCII / canonical Base64 sentinel encoding when `=?base64?...?=` is used
+///
+/// Per §4.2, these MUST be forwarded ONLY on single-upstream dispatch (`dispatch_one`)
+/// and NEVER broadcast on `fan_out`, `server/discover`, or `subscriptions/listen`.
+pub fn validate_and_extract_mcp_param_headers(
+    headers: &HeaderMap,
+) -> Result<Vec<(HeaderName, HeaderValue)>, HeaderCodecError> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out = Vec::new();
+    for (name, val) in headers {
+        let name_str = name.as_str();
+        if !name_str.starts_with(MCP_PARAM_PREFIX) {
+            continue;
+        }
+        if !seen.insert(name_str) {
+            return Err(HeaderCodecError::DuplicateParamHeader(name_str.to_owned()));
+        }
+        if out.len() >= MAX_MCP_PARAM_HEADERS {
+            return Err(HeaderCodecError::TooManyParamHeaders(MAX_MCP_PARAM_HEADERS));
+        }
+        if val.as_bytes().len() > MAX_MCP_PARAM_VALUE_BYTES {
+            return Err(HeaderCodecError::ParamValueTooLarge {
+                name: name_str.to_owned(),
+                max_bytes: MAX_MCP_PARAM_VALUE_BYTES,
+            });
+        }
+        let _ = decode_http_header_value(val)?;
+        out.push((name.clone(), val.clone()));
+    }
+    Ok(out)
 }
 
 /// Extracts all `Mcp-Param-*` headers verbatim.
@@ -316,5 +367,73 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "mcp-param-locale" && v == "=?base64?amEtSlA=?=")
         );
+    }
+
+    #[test]
+    fn validate_mcp_param_headers_enforces_duplicates_count_length_and_canonical_base64() {
+        // Duplicate header name rejected
+        let mut dup = HeaderMap::new();
+        dup.append("mcp-param-tenant", HeaderValue::from_static("a"));
+        dup.append("mcp-param-tenant", HeaderValue::from_static("b"));
+        assert_eq!(
+            validate_and_extract_mcp_param_headers(&dup),
+            Err(HeaderCodecError::DuplicateParamHeader(
+                "mcp-param-tenant".to_owned()
+            ))
+        );
+
+        // Count limit: 16 allowed, 17th rejected
+        let mut exact_max = HeaderMap::new();
+        for i in 0..MAX_MCP_PARAM_HEADERS {
+            let name = HeaderName::from_bytes(format!("mcp-param-k{i}").as_bytes()).unwrap();
+            exact_max.insert(name, HeaderValue::from_static("v"));
+        }
+        assert_eq!(
+            validate_and_extract_mcp_param_headers(&exact_max)
+                .unwrap()
+                .len(),
+            MAX_MCP_PARAM_HEADERS
+        );
+
+        let mut too_many = exact_max.clone();
+        too_many.insert("mcp-param-overflow", HeaderValue::from_static("v"));
+        assert_eq!(
+            validate_and_extract_mcp_param_headers(&too_many),
+            Err(HeaderCodecError::TooManyParamHeaders(MAX_MCP_PARAM_HEADERS))
+        );
+
+        // Value byte length limit: 4096 allowed, 4097 rejected
+        let mut exact_len = HeaderMap::new();
+        exact_len.insert(
+            "mcp-param-big",
+            HeaderValue::from_str(&"a".repeat(MAX_MCP_PARAM_VALUE_BYTES)).unwrap(),
+        );
+        assert_eq!(
+            validate_and_extract_mcp_param_headers(&exact_len)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let mut too_long = HeaderMap::new();
+        too_long.insert(
+            "mcp-param-big",
+            HeaderValue::from_str(&"a".repeat(MAX_MCP_PARAM_VALUE_BYTES + 1)).unwrap(),
+        );
+        assert_eq!(
+            validate_and_extract_mcp_param_headers(&too_long),
+            Err(HeaderCodecError::ParamValueTooLarge {
+                name: "mcp-param-big".to_owned(),
+                max_bytes: MAX_MCP_PARAM_VALUE_BYTES,
+            })
+        );
+
+        // Non-canonical base64 inside Mcp-Param-* rejected
+        let mut bad_b64 = HeaderMap::new();
+        bad_b64.insert(
+            "mcp-param-bad",
+            HeaderValue::from_static("=?base64?dGVzdA?="),
+        );
+        assert!(validate_and_extract_mcp_param_headers(&bad_b64).is_err());
     }
 }

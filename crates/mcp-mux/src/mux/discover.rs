@@ -10,11 +10,13 @@ use tracing::warn;
 
 use crate::cache::CacheHint;
 use crate::compat2025::build_initialize_2025_response;
+use crate::in_flight::InFlightLimitError;
 use crate::protocol::{
-    META_FAILED_UPSTREAMS, META_SERVER_INFO, MuxBody, jsonrpc_result_response, merge_capabilities,
+    ERR_UPSTREAM_OVERLOADED, META_FAILED_UPSTREAMS, META_SERVER_INFO, MuxBody,
+    jsonrpc_error_response_with_headers, jsonrpc_result_response, merge_capabilities,
     supported_versions,
 };
-use crate::transport::UpstreamTransport;
+use crate::transport::{CallContext, UpstreamTransport};
 use crate::upstream::DiscoverOutcome;
 
 use super::McpMux;
@@ -30,6 +32,7 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
     /// Aggregates `server/discover` across all configured upstreams in parallel (§4.3).
     pub(super) async fn handle_discover(
         &self,
+        ctx: &CallContext,
         req_id: Value,
         params: Option<&Value>,
     ) -> Response<MuxBody> {
@@ -40,7 +43,19 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
             .cloned()
             .unwrap_or_default();
 
-        let agg = self.aggregate_discover(&client_meta).await;
+        let agg = match self.aggregate_discover(ctx, &client_meta).await {
+            Ok(a) => a,
+            Err(e) => {
+                return jsonrpc_error_response_with_headers(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    req_id,
+                    ERR_UPSTREAM_OVERLOADED,
+                    e.to_string(),
+                    None,
+                    Some(1),
+                );
+            }
+        };
         let cfg = &self.inner.snapshot.config;
 
         let mut result = Map::new();
@@ -90,12 +105,25 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
     /// Delegates downstream `2025-xx` stateless `initialize` to `compat2025::downstream` (§4.4).
     pub(super) async fn handle_initialize_2025(
         &self,
+        ctx: &CallContext,
         req_id: Value,
         params: Option<&Value>,
     ) -> Response<MuxBody> {
         // Discover upstreams with fixed empty meta (caller-independent; Compat2025 sessions
         // always initialize with `{}` capabilities regardless of downstream caller).
-        let agg = self.aggregate_discover(&Map::new()).await;
+        let agg = match self.aggregate_discover(ctx, &Map::new()).await {
+            Ok(a) => a,
+            Err(e) => {
+                return jsonrpc_error_response_with_headers(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    req_id,
+                    ERR_UPSTREAM_OVERLOADED,
+                    e.to_string(),
+                    None,
+                    Some(1),
+                );
+            }
+        };
         build_initialize_2025_response(
             &req_id,
             params,
@@ -105,10 +133,23 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
         )
     }
 
-    async fn aggregate_discover(&self, client_meta: &Map<String, Value>) -> DiscoverAggregate {
+    async fn aggregate_discover(
+        &self,
+        ctx: &CallContext,
+        client_meta: &Map<String, Value>,
+    ) -> Result<DiscoverAggregate, InFlightLimitError> {
+        let upstreams = self.inner.snapshot.upstreams();
+
+        // SEC-M01: Enforce per-grant & global concurrency quotas on server/discover too.
+        let mut slots_guard = self
+            .inner
+            .runtime
+            .in_flight()
+            .acquire_slots(&ctx.grant_id, upstreams.len())?;
+
         // JoinSet aborts all remaining upstream probes immediately if this request is dropped.
         let mut tasks = JoinSet::new();
-        for u in self.inner.snapshot.upstreams() {
+        for u in upstreams {
             let cli = self.inner.client.clone();
             let upstream = u.clone();
             let meta = client_meta.clone();
@@ -118,16 +159,18 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
             });
         }
 
-        let mut results = Vec::with_capacity(self.inner.snapshot.upstreams().len());
+        let mut results = Vec::with_capacity(upstreams.len());
         let mut failed_upstreams: BTreeSet<UpstreamId> = BTreeSet::new();
         let mut had_task_failure = false;
 
         while let Some(res) = tasks.join_next().await {
+            slots_guard.release_one();
             match res {
                 Ok(item) => results.push(item),
                 Err(_) => had_task_failure = true,
             }
         }
+        drop(slots_guard);
         // Sort by UpstreamId so merged capabilities and instructions are deterministic.
         results.sort_by(|(a, _), (b, _)| a.cmp(b));
 
@@ -174,11 +217,11 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
             Some(instr_parts.join("\n\n"))
         };
 
-        DiscoverAggregate {
+        Ok(DiscoverAggregate {
             capabilities: merged_caps,
             instructions,
             hint: merged_hint,
             failed_upstreams,
-        }
+        })
     }
 }

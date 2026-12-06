@@ -1,12 +1,17 @@
-//! Bounded grant-scoped in-flight cancellation multimap (`M-10`, `MED-01`).
+//! Bounded grant-scoped in-flight request registry and cancellation multimap (`M-10`, `MED-01`, `SEC-M01`, `MIN-01`).
 //!
-//! Indexes in-flight requests as a **bounded multimap** `(GrantId, JsonRpcIdKey) -> Vec<InFlightEntry>`
-//! with per-grant and global entry caps:
-//! - Concurrent stateless requests from the same `GrantId` carrying the same downstream
-//!   JSON-RPC `id` BOTH succeed, each with its own gateway-allocated monotonic `u64`
-//!   upstream JSON-RPC `id` (`MED-01`).
+//! Tracks concurrency across single-upstream calls (`dispatch_one`), list aggregations
+//! (`fan_out`), and discovery probes (`server/discover`), enforcing both per-grant and
+//! global limits:
+//! - Single-upstream calls are indexed in a **bounded multimap**
+//!   `(GrantId, JsonRpcIdKey) -> Vec<InFlightEntry>` so concurrent stateless requests
+//!   from the same `GrantId` carrying the same downstream JSON-RPC `id` BOTH succeed,
+//!   each with its own gateway-allocated monotonic `u64` upstream JSON-RPC `id` (`MED-01`).
 //! - `notifications/cancelled` cancels ALL matching in-flight entries belonging to that
 //!   `(GrantId, requestId)` and NEVER touches entries belonging to any other `GrantId`.
+//! - Multi-upstream operations (`fan_out`, `server/discover`) reserve per-grant/global
+//!   slots via `InFlightRegistry::acquire_slots` so a single authenticated grant cannot
+//!   saturate shared upstream RPC pools.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,7 +27,8 @@ pub const DEFAULT_MAX_IN_FLIGHT_PER_GRANT: usize = 64;
 /// Default maximum total in-flight tracked requests across the endpoint.
 pub const DEFAULT_MAX_IN_FLIGHT_GLOBAL: usize = 1024;
 
-/// Error returned when registering an in-flight call would exceed bounded multimap limits.
+/// Error returned when registering an in-flight call or reserving concurrency slots
+/// would exceed bounded limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum InFlightLimitError {
     #[error("invalid JSON-RPC request id")]
@@ -75,10 +81,11 @@ struct RegistryInner {
     total: usize,
 }
 
-/// Bounded in-memory multimap of currently executing requests, keyed by `(GrantId, JsonRpcIdKey)`.
+/// Bounded in-memory concurrency tracker and cancellation multimap, keyed by `(GrantId, JsonRpcIdKey)`.
 ///
-/// Entries live strictly for the duration of an in-flight call and are removed
-/// synchronously on completion, error, or stream drop via [`InFlightGuard`].
+/// Entries and slot reservations live strictly for the duration of an in-flight call
+/// and are removed synchronously on completion, error, or stream drop via [`InFlightGuard`]
+/// or [`InFlightSlotsGuard`].
 pub(crate) struct InFlightRegistry {
     next_token: AtomicU64,
     max_per_grant: usize,
@@ -132,6 +139,42 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// RAII guard reserving per-grant & global concurrency slots for multi-upstream RPC
+/// operations (`fan_out`, `server/discover`).
+///
+/// Individual slots may be released early via [`Self::release_one`] as each upstream
+/// task finishes; any remaining slots are released synchronously on [`Drop`].
+pub(crate) struct InFlightSlotsGuard {
+    registry: Arc<InFlightRegistry>,
+    grant_id: GrantId,
+    remaining: usize,
+}
+
+impl InFlightSlotsGuard {
+    pub(crate) fn release_one(&mut self) {
+        if self.remaining == 0 {
+            return;
+        }
+        self.remaining -= 1;
+        self.registry.release_slots(&self.grant_id, 1);
+    }
+
+    pub(crate) fn release_all(&mut self) {
+        if self.remaining == 0 {
+            return;
+        }
+        let n = self.remaining;
+        self.remaining = 0;
+        self.registry.release_slots(&self.grant_id, n);
+    }
+}
+
+impl Drop for InFlightSlotsGuard {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
 impl InFlightRegistry {
     pub(crate) fn new(max_per_grant: usize, max_global: usize) -> Arc<Self> {
         Arc::new(Self {
@@ -144,6 +187,20 @@ impl InFlightRegistry {
                 total: 0,
             }),
         })
+    }
+
+    fn release_slots(&self, grant_id: &GrantId, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.total = guard.total.saturating_sub(count);
+        if let Some(cnt) = guard.per_grant.get_mut(grant_id) {
+            *cnt = cnt.saturating_sub(count);
+            if *cnt == 0 {
+                guard.per_grant.remove(grant_id);
+            }
+        }
     }
 
     fn remove_entry(&self, key: &(GrantId, JsonRpcIdKey), token: u64) {
@@ -172,6 +229,46 @@ impl InFlightRegistry {
                 }
             }
         }
+    }
+
+    /// Atomically reserves `count` per-grant & global concurrency slots for multi-upstream
+    /// operations (`fan_out`, `server/discover`) without registering cancellation entries.
+    pub(crate) fn acquire_slots(
+        self: &Arc<Self>,
+        grant_id: &GrantId,
+        count: usize,
+    ) -> Result<InFlightSlotsGuard, InFlightLimitError> {
+        if count == 0 {
+            return Ok(InFlightSlotsGuard {
+                registry: Arc::clone(self),
+                grant_id: grant_id.clone(),
+                remaining: 0,
+            });
+        }
+
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .total
+            .checked_add(count)
+            .is_none_or(|t| t > self.max_global)
+        {
+            return Err(InFlightLimitError::GlobalLimitExceeded);
+        }
+        let grant_count = guard.per_grant.get(grant_id).copied().unwrap_or(0);
+        if grant_count
+            .checked_add(count)
+            .is_none_or(|c| c > self.max_per_grant)
+        {
+            return Err(InFlightLimitError::PerGrantLimitExceeded);
+        }
+        guard.total += count;
+        *guard.per_grant.entry(grant_id.clone()).or_insert(0) += count;
+
+        Ok(InFlightSlotsGuard {
+            registry: Arc::clone(self),
+            grant_id: grant_id.clone(),
+            remaining: count,
+        })
     }
 
     /// Registers an in-flight request for `(grant_id, req_id)` with its gateway-allocated
@@ -259,7 +356,7 @@ impl InFlightRegistry {
         targets
     }
 
-    /// Returns total active in-flight entries across all grants.
+    /// Returns total active in-flight entries and reserved slots across all grants.
     #[must_use]
     pub(crate) fn len(&self) -> usize {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).total
@@ -280,23 +377,17 @@ mod tests {
         let grant_c = GrantId::from_bytes([0x0c; 16]);
         let u = UpstreamId::parse("svc").unwrap();
 
-        // Same grant_a sends TWO concurrent stateless requests with identical client id=42
-        // but distinct gateway-allocated upstream IDs (101, 102).
         let (guard_a1, cancel_a1) = reg.register(&grant_a, &json!(42), u.clone(), 101).unwrap();
         let (guard_a2, cancel_a2) = reg.register(&grant_a, &json!(42), u.clone(), 102).unwrap();
-        // Grant B also has an in-flight request with client id=42 (upstream ID 103).
         let (guard_b, cancel_b) = reg.register(&grant_b, &json!(42), u.clone(), 103).unwrap();
         assert_eq!(reg.len(), 3);
 
-        // Grant C cannot cancel anything.
         assert!(reg.cancel(&grant_c, &json!(42)).is_empty());
         assert_eq!(reg.len(), 3);
 
-        // String "42" does not collide with integer 42.
         assert!(reg.cancel(&grant_a, &json!("42")).is_empty());
         assert_eq!(reg.len(), 3);
 
-        // Grant B cancels only its own entry (103); both of Grant A's entries stay alive.
         assert_eq!(reg.cancel(&grant_b, &json!(42)), vec![(u.clone(), 103)]);
         cancel_b.cancelled().await;
         drop(guard_b);
@@ -307,11 +398,9 @@ mod tests {
                 .is_err()
         );
 
-        // Dropping guard_a1 removes ONLY token 101, leaving 102 intact.
         drop(guard_a1);
         assert_eq!(reg.len(), 1);
 
-        // Re-register another duplicate id=42 (upstream ID 104), then cancel both via Grant A!
         let (guard_a3, cancel_a3) = reg.register(&grant_a, &json!(42), u.clone(), 104).unwrap();
         assert_eq!(reg.len(), 2);
 
@@ -344,5 +433,33 @@ mod tests {
             Some(InFlightLimitError::GlobalLimitExceeded)
         );
         assert_eq!(reg.len(), 3);
+    }
+
+    #[test]
+    fn acquire_slots_shares_limits_releases_incrementally_and_on_drop() {
+        let reg = InFlightRegistry::new(3, 4);
+        let g1 = GrantId::from_bytes([0x11; 16]);
+        let g2 = GrantId::from_bytes([0x22; 16]);
+
+        let mut s1 = reg.acquire_slots(&g1, 3).unwrap();
+        assert_eq!(reg.len(), 3);
+        assert_eq!(
+            reg.acquire_slots(&g1, 1).err(),
+            Some(InFlightLimitError::PerGrantLimitExceeded)
+        );
+        assert_eq!(
+            reg.acquire_slots(&g2, 2).err(),
+            Some(InFlightLimitError::GlobalLimitExceeded)
+        );
+
+        s1.release_one();
+        assert_eq!(reg.len(), 2);
+        let s2 = reg.acquire_slots(&g2, 2).unwrap();
+        assert_eq!(reg.len(), 4);
+
+        drop(s1);
+        assert_eq!(reg.len(), 2);
+        drop(s2);
+        assert_eq!(reg.len(), 0);
     }
 }

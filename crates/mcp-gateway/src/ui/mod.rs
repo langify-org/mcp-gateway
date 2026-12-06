@@ -88,11 +88,11 @@ impl UiState {
         session_cookie_name(self.is_https())
     }
 
-    fn oauth_flow_cookie_name(&self) -> &'static str {
+    fn oauth_flow_cookie_name(&self, cred_id: &CredentialId) -> String {
         if self.is_https() {
-            "__Host-mcpgw_oauth_flow"
+            format!("__Host-mcpgw_oauth_flow.{}", cred_id.as_str())
         } else {
-            "mcpgw_oauth_flow"
+            format!("mcpgw_oauth_flow.{}", cred_id.as_str())
         }
     }
 
@@ -181,8 +181,9 @@ pub fn router(snapshot: Arc<GatewayConfigSnapshot>, runtime: Arc<GatewayRuntimeS
         .layer(middleware::from_fn_with_state(sec_cfg, security_headers))
 }
 
-async fn try_flow_cookies<F, Fut>(
+async fn try_credential_flow_cookies<F, Fut>(
     state: &UiState,
+    cred_id: &CredentialId,
     headers: &HeaderMap,
     mut attempt: F,
 ) -> Result<Result<(), VaultAdminError>, Response>
@@ -190,7 +191,8 @@ where
     F: FnMut(FlowNonce) -> Fut,
     Fut: Future<Output = Result<(), VaultAdminError>>,
 {
-    let cookies: Vec<&str> = matching_cookies(headers, state.oauth_flow_cookie_name()).collect();
+    let cookie_name = state.oauth_flow_cookie_name(cred_id);
+    let cookies: Vec<&str> = matching_cookies(headers, &cookie_name).collect();
     if cookies.is_empty() {
         return Err(state.err_page(
             StatusCode::BAD_REQUEST,
@@ -231,11 +233,28 @@ async fn api_status(State(state): State<UiState>, headers: HeaderMap) -> Respons
         let report = state.vault_admin.access(&proof).status();
         return Json(report).into_response();
     }
-    if let Some(tok) = bearer_token(&headers)
-        && let Ok((proof, _)) = state.auth.verify_operator_token(tok, now)
-    {
-        let report = state.vault_admin.access(&proof).status();
-        return Json(report).into_response();
+    if let Some(tok) = bearer_token(&headers) {
+        match state.auth.verify_operator_token(tok, now) {
+            Ok((proof, _)) => {
+                let report = state.vault_admin.access(&proof).status();
+                return Json(report).into_response();
+            }
+            Err(OperatorAuthError::RateLimited { retry_after_secs }) => {
+                let mut resp = (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({
+                        "error": "rate_limited",
+                        "retry_after_secs": retry_after_secs,
+                    })),
+                )
+                    .into_response();
+                if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+                return resp;
+            }
+            Err(_) => {}
+        }
     }
     json_resp(
         StatusCode::UNAUTHORIZED,
@@ -271,6 +290,19 @@ async fn login_post(State(state): State<UiState>, Form(form): Form<LoginForm>) -
             StatusCode::UNAUTHORIZED,
             views::render_login(&state, Some("Invalid operator token.")),
         ),
+        Err(OperatorAuthError::RateLimited { retry_after_secs }) => {
+            let msg = format!(
+                "Too many failed login attempts. Please wait {retry_after_secs} seconds and try again."
+            );
+            let mut resp = html_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                views::render_login(&state, Some(&msg)),
+            );
+            if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            resp
+        }
         Err(OperatorAuthError::TokenAuthDisabled) => see_other(&state.path("/")),
         Err(_) => html_resp(
             StatusCode::UNAUTHORIZED,
@@ -285,14 +317,34 @@ async fn logout_post(State(state): State<UiState>, headers: HeaderMap) -> Respon
     }
     let now = unix_now();
     if let Some(proof) = state.session_cookie_proof(&headers, now) {
-        match state.vault_admin.access(&proof).bump_admin_epoch().await {
-            Ok(new_epoch) => {
-                // Synchronize gateway-auth's monotonic admin_epoch lower bound immediately (M-3).
-                state.auth.set_admin_epoch(new_epoch);
-            }
-            Err(err) => {
+        // MAJ-04: Run OBV1 `admin_epoch` disk persistence AND in-memory `AuthServer` sync in a
+        // detached task so a client disconnect mid-`fsync` cannot cancel `set_admin_epoch`.
+        let vault_admin = Arc::clone(&state.vault_admin);
+        let auth = state.auth.clone();
+        let sync_res = tokio::spawn(async move {
+            let new_epoch = vault_admin.access(&proof).bump_admin_epoch().await?;
+            // Synchronize gateway-auth's monotonic admin_epoch lower bound immediately (M-3).
+            auth.set_admin_epoch(new_epoch);
+            Ok::<u64, VaultAdminError>(new_epoch)
+        })
+        .await;
+        match sync_res {
+            Ok(Ok(_new_epoch)) => {}
+            Ok(Err(err)) => {
                 tracing::warn!(error = %err, "failed to persist logout admin_epoch");
                 return state.with_cookie(state.vault_err(err), state.session_cookie_name(), "", 0);
+            }
+            Err(join_err) => {
+                tracing::error!(error = %join_err, "logout admin_epoch sync task failed");
+                return state.with_cookie(
+                    state.err_page(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Failed to complete logout.",
+                    ),
+                    state.session_cookie_name(),
+                    "",
+                    0,
+                );
             }
         }
     }
@@ -440,9 +492,10 @@ async fn auth_start(
             manual_paste_redirect_uri: None,
         } => {
             let encoded = flow_nonce.encode();
+            let cookie_name = state.oauth_flow_cookie_name(&cred_id);
             Ok(state.with_cookie(
                 see_other(&authorize_url),
-                state.oauth_flow_cookie_name(),
+                &cookie_name,
                 &encoded,
                 state.ui_cfg.upstream_oauth_ttl_secs,
             ))
@@ -453,13 +506,14 @@ async fn auth_start(
             manual_paste_redirect_uri: Some(redir),
         } => {
             let encoded = flow_nonce.encode();
+            let cookie_name = state.oauth_flow_cookie_name(&cred_id);
             let resp = html_resp(
                 StatusCode::OK,
                 views::render_manual_paste(&state, &cred_id, Some((&authorize_url, &redir)), None),
             );
             Ok(state.with_cookie(
                 resp,
-                state.oauth_flow_cookie_name(),
+                &cookie_name,
                 &encoded,
                 state.ui_cfg.upstream_oauth_ttl_secs,
             ))
@@ -498,7 +552,7 @@ async fn auth_callback(
         ));
     };
     let iss = q.iss.as_deref();
-    try_flow_cookies(&state, &headers, |nonce| {
+    try_credential_flow_cookies(&state, &cred_id, &headers, |nonce| {
         let admin = state.vault_admin.access(&proof);
         let (id, c, st) = (&cred_id, &code, &oauth_state);
         async move { admin.finish_connect(id, c, st, iss, &nonce).await }
@@ -506,13 +560,9 @@ async fn auth_callback(
     .await?
     .map_err(|e| state.vault_err(e))?;
 
-    // Clear flow cookie ONLY on verified completion!
-    Ok(state.with_cookie(
-        state.notice(Notice::Connected),
-        state.oauth_flow_cookie_name(),
-        "",
-        0,
-    ))
+    // Clear ONLY this credential's flow cookie on verified completion!
+    let cookie_name = state.oauth_flow_cookie_name(&cred_id);
+    Ok(state.with_cookie(state.notice(Notice::Connected), &cookie_name, "", 0))
 }
 
 #[derive(Deserialize)]
@@ -527,19 +577,17 @@ async fn auth_paste(
     Form(form): Form<PasteForm>,
 ) -> Result<Response, Response> {
     let (proof, cred_id) = state.require_cred(&headers, &raw_id, unix_now())?;
-    let res = try_flow_cookies(&state, &headers, |nonce| {
+    let res = try_credential_flow_cookies(&state, &cred_id, &headers, |nonce| {
         let admin = state.vault_admin.access(&proof);
         let (id, url) = (&cred_id, &form.callback_url);
         async move { admin.finish_connect_from_url(id, url, &nonce).await }
     })
     .await?;
     match res {
-        Ok(()) => Ok(state.with_cookie(
-            state.notice(Notice::Connected),
-            state.oauth_flow_cookie_name(),
-            "",
-            0,
-        )),
+        Ok(()) => {
+            let cookie_name = state.oauth_flow_cookie_name(&cred_id);
+            Ok(state.with_cookie(state.notice(Notice::Connected), &cookie_name, "", 0))
+        }
         Err(err) if is_retryable_paste_error(&err) => Ok(html_resp(
             StatusCode::BAD_REQUEST,
             views::render_manual_paste(&state, &cred_id, None, Some(&err.to_string())),

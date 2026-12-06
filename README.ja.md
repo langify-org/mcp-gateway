@@ -34,11 +34,11 @@ MCP Clients (HTTPS via Reverse Proxy)              Operator Browser
 
 | 層 | クレート | 責務 | 境界・制約 |
 |---|---|---|---|
-| 0 | [`gateway-core`](crates/gateway-core/README.md) | 2 クレート以上が共有する純粋値カーネル（`Refined`・`CleanPath`・`PublicBaseUrl`・`UpstreamId`・`EndpointName`・`ClientId`・`GrantId`・`Parsed`・`SecretPath`・`UnixSecs`・`Guarded<T, P>`・`TransportError`） | ワークスペース依存ゼロ、非同期・暗号・HTTP ゼロ。I/O・`std::env`・壁時計は `clippy.toml` で禁止 |
-| 1 | [`gateway-auth`](crates/gateway-auth/README.md) | 下流・管理者 TCB：OAuth 2.1 AS、Token v2（HKDF-SHA256＋`previous_signing_key_file`）、無状態 TV-Login と `ApprovedTable`、統一 `OperatorProof`、`EndpointTable<T>` | Layer 1 横依存ゼロ、上流・MCP・HTTP・HTML 概念ゼロ、ディスク永続化ゼロ、秘密モジュールと `Loaded` は `pub(crate)` |
-| 1 | [`mcp-mux`](crates/mcp-mux/README.md) | 純粋 MCP プロトコル：ステートレス `2026-07-28` 主系、隔離 `compat2025/` ドライバ、`ToolPolicy` ポート、網羅的 `TransportError` 写像 | Layer 1 横依存ゼロ、秘密ゼロ、鍵付き暗号クレート非依存、TLS/HTTP クライアント・サーバ非依存 |
-| 1 | [`token-vault`](crates/token-vault/README.md) | 上流 TCB：上流 OAuth 2.1（不透明 `FlowNonce`）＆静的／無認証上流、`OBV1` AEAD Vault（`admin_epoch`）、`hyper-util`+`hyper-rustls`、二重許可証プール（`rpc_permits` / `stream_permits`）、`Guarded<VaultAdmin, P>` | Layer 1 横依存ゼロ、UI・クッキー・下流認証・MCP 概念ゼロ、HTTP サーバ・HTML・`reqwest` 非依存、`!Clone VaultAdmin` |
-| 2 | [`mcp-gateway`](crates/mcp-gateway/README.md) | CLI（`check --offline` / `check` / `serve`）、統合設定＆トポロジ検証、`GatewayConfigSnapshot` / `GatewayRuntimeState` 分離、Maud ゼロ JS UI、リスナー別接続セマフォ、`nix/module.nix` | 秘密直接読取ゼロ、鍵付き暗号・TLS/HTTP クライアントへの直接依存ゼロ |
+| 0 | [`gateway-core`](crates/gateway-core/README.md) | 2 クレート以上が共有する純粋値カーネル（`Refined`・`CleanPath`・`parse_http_url` / `PublicBaseUrl`・`hex_encode_lower` / `hex_nibble`・`UpstreamId`・`EndpointName`・`ClientId`・`GrantId`・`Parsed`・`SecretPath`・`UnixSecs`・`Guarded<T, P>`・`TransportError`） | ワークスペース依存ゼロ、非同期・暗号・HTTP ゼロ。I/O・`Path` FS 参照・`std::env`・`std::thread`・壁時計は `clippy.toml` で禁止 |
+| 1 | [`gateway-auth`](crates/gateway-auth/README.md) | 下流・管理者 TCB：OAuth 2.1 AS、`InboundRedirectUri`、Token v2（HKDF-SHA256＋`previous_signing_key_file`）、無状態 TV-Login と `ApprovedTable`、統一 `OperatorProof`（失敗スロットリング付）、`EndpointTable<T>`、`AuthConfigSnapshot` / `AuthRuntimeState` | Layer 1 横依存ゼロ、上流・MCP・HTTP・HTML 概念ゼロ、ディスク永続化ゼロ、秘密モジュールと `Loaded` は `pub(crate)` |
+| 1 | [`mcp-mux`](crates/mcp-mux/README.md) | 純粋 MCP プロトコル：ステートレス `2026-07-28` 主系、`TaskOwnershipTable`（`GrantId` 別タスク分離）、隔離 `compat2025/` ドライバ、`ToolPolicy` ポート、`MuxConfigSnapshot` / `MuxRuntimeState`、網羅的 `TransportError` 写像 | Layer 1 横依存ゼロ、秘密ゼロ、厳格直接通常依存 allowlist、鍵付き暗号クレート非依存、TLS/HTTP クライアント・サーバ非依存 |
+| 1 | [`token-vault`](crates/token-vault/README.md) | 上流 TCB：`UpstreamCallbackUrl`、上流 OAuth 2.1（不透明 `FlowNonce`）＆静的／無認証上流、`OBV1` AEAD Vault（`admin_epoch`）、`hyper-util`+`hyper-rustls`、二重許可証プール、`VaultConfigSnapshot` / `VaultRuntime` 分離、`Guarded<VaultAdmin, P>` | Layer 1 横依存ゼロ、UI・クッキー・下流認証・MCP 概念ゼロ、HTTP サーバ・HTML・`reqwest` 非依存、`!Clone VaultAdmin` |
+| 2 | [`mcp-gateway`](crates/mcp-gateway/README.md) | CLI（`check --offline` / `check` / `serve`）、統合設定＆トポロジ検証、3 本柱 `GatewayConfigSnapshot` / `GatewayRuntimeState` 分離、Maud ゼロ JS UI、リスナー別接続セマフォ、`nix/module.nix` | 秘密直接読取ゼロ、厳格直接依存 allowlist（鍵付き暗号・TLS/HTTP クライアント非依存）、`open::<OperatorProof>` 自動検査 |
 
 ## MCP 集約
 
@@ -51,18 +51,18 @@ MCP Clients (HTTPS via Reverse Proxy)              Operator Browser
 
 プロトコル世代ごとの扱い：
 
-- **`2026-07-28`（主系）**：`server/discover`、上限付き `fan_out`（最大 16 ページ・4,096 件 / 8 MiB フェイルクローズ）、`dispatch_one`（MRTR `input_required`・SSE 進捗検証・グラント単位キャンセル）、`subscriptions/listen`（呼出元／エンドポイント上限・有界再接続＋`list_changed` 合成・`grant_exp` ＆正常シャットダウン終了）をステートレスに合成する。
-- **`2025-xx` 上流（`compat2025/`）**：二段階 `AutoProbe` ラッチ、空 `{}` capability での共有セッション `initialize`、ゲートウェイ採番単調増加 `u64` ID、有界 `(GrantId, ClientReqId)` キャンセル多重マップ、`404` 時 1 回自動再 `initialize` を提供する。
+- **`2026-07-28`（主系）**：`server/discover`、上限付き `fan_out`（最大 16 ページ・4,096 件 / 8 MiB フェイルクローズ）、`dispatch_one`（MRTR `input_required`・有界 SSE＆プライミング処理・`TaskOwnershipTable` による `GrantId` 別タスク分離・グラント単位キャンセル）、`subscriptions/listen`（呼出元／エンドポイント上限・60s 安定窓＋累積 20 回上限の有界再接続＋`list_changed` 合成・`grant_exp` ＆正常シャットダウン終了）をステートレスに合成する。
+- **`2025-xx` 上流（`compat2025/`）**：二段階 `AutoProbe` ラッチ、空 `{}` capability での `(endpoint, upstream)` 分離セッション `initialize`、プロセスグローバル単調増加 `u64` ID、有界 `(GrantId, ClientReqId)` キャンセル多重マップ（`in_flight`）、`404` 時 1 回自動再 `initialize` を提供する。
 - **`2025-xx` 下流**：`allow_legacy_2025 = true` 時にステートレス互換（`Mcp-Session-Id` 非発行、`subscribe: false`・`listChanged: false`、`GET 405`）で応答する。
 
 ## セキュリティと検証
 
-- **無状態 TV-Login**：`GET /authorize` はサーバ RAM を一切消費せず、フロー別クッキー（`__Host-mcpgw_flow.<flow_id>`）と 50-bit Crockford Base32 確認コード（`XXXXX-XXXXX`）を発行する。オペレータは専用管理 UI（要 `&OperatorProof`）で設定由来の `(client_id, endpoint)` と確認コードを入力して承認する。プリフェッチ（`Sec-Purpose: prefetch`）は読取専用 `peek_flow` のみを実行する。
-- **ケイパビリティ配線**：`/mcp` は `EndpointTable::enter(&EndpointGrant)` 経由でのみ `McpMux` へ到達し、管理 UI は `Guarded<VaultAdmin, OperatorProof>` 経由でのみ `VaultAdmin` を操作する。`POST /logout` は `OBV1` Vault の `admin_epoch` を永続インクリメントし、窃取された UI セッションクッキーを再起動跨ぎで即時失効させる。
+- **無状態 TV-Login と POST 限定消費**：`GET /authorize` はサーバ RAM を一切消費せず、フロー別クッキー（`__Host-mcpgw_flow.<flow_id>`、ブラウザあたり最大 4 個へ自動プルーニング）と 50-bit Crockford Base32 確認コード（`XXXXX-XXXXX`、`HMAC(k_flow, "mcpgw/v2/user-code\0" || flow_token || "\0" || flow_nonce)`）を発行する。オペレータは専用管理 UI（要 `&OperatorProof`、ログイン失敗時は `429` + `Retry-After` スロットリング）で設定由来の `(client_id, endpoint)` と確認コードを入力して承認する。`GET /authorize/poll` は厳密に読取専用（`peek_flow` のみ）とし、承認消費は CSRF 保護済み `POST /authorize/poll`（`[Complete Authorization]`）でのみ実行する。上流 OAuth フローはクレデンシャル単位のクッキー（`__Host-mcpgw_oauth_flow.<cred_id>`）で並行衝突を防止する。
+- **ケイパビリティ配線**：`/mcp` は `EndpointTable::enter(&EndpointGrant)` 経由でのみ `McpMux` へ到達し、管理 UI は `Guarded<VaultAdmin, OperatorProof>` 経由でのみ `VaultAdmin` を操作する（`open::<OperatorProof>` 配線は `arch_constraints.rs` で自動検査）。`POST /logout` はデタッチ済みタスク内で `OBV1` Vault の `admin_epoch` 永続化と `AuthServer` 同期を完遂し、窃取された UI セッションクッキーを即時かつ再起動跨ぎで失効させる（古い `state.sealed` バックアップ復元時は `admin_epoch` 巻き戻りに備え `operator_token_file` または `signing_key_file` をローテーションすること）。
 - **3 層検証**：
   - **(A) 定理群**：`#![forbid(unsafe_code)]`、エラーコード固定 `compile_fail` doctest、網羅的 `match` 証明、代数的法則、本番遷移関数を直接駆動する BFS モデル検査（`token-vault` `Slot::step`・`gateway-auth` TV-Login）。
-  - **(B) アーキテクチャ制約**：`cargo metadata` による DAG・禁止クレート・feature 不在検査（`arch_constraints.rs`）および `crates/gateway-core/clippy.toml`。
-  - **(C) プロトコル適合・E2E**：ベンダー済み公式 MCP `2026-07-28` JSON Schema 検証、OAuth 2.1 各 RFC テスト、`OBV1` ゴールデン互換、URL パーサ行列、クレート横断 E2E テスト。
+  - **(B) アーキテクチャ制約**：`cargo metadata` による DAG・厳格依存 allowlist・feature 不在・`open::<OperatorProof>`・`find("://")` 禁止・クレート横断 URL 差分コーパス検査（`arch_constraints.rs`）、`crates/gateway-core/clippy.toml`、および `flake.nix` の自動 `checks.{fmt,lint}`（`cargo fmt`・`nixfmt`・`clippy -D warnings`・`cargo doc -D warnings`）。
+  - **(C) プロトコル適合・E2E**：SHA-256 固定ベンダー済み公式 MCP `2026-07-28` JSON Schema 検証、OAuth 2.1 各 RFC テスト、`OBV1` ゴールデン互換、URL パーサ行列、クレート横断 E2E テスト。
 
 ## 設定例（`config.toml`）
 
@@ -136,8 +136,8 @@ mcp-gateway serve --config /etc/mcp-gateway/config.toml
 ## ロードマップ
 
 - **v0.1**：5 クレート純粋 MCP ゲートウェイ、MCP `2026-07-28`＋隔離 `2025-xx` 互換、無状態 TV-Login＋Token v2、`admin_epoch` 付き `OBV1` AEAD Vault、ハードニング済み NixOS モジュール。
-- **v0.2**：`ArcSwap<GatewayConfigSnapshot>` による無停止設定ホットリロード。
-- **v0.3**：`mcp_mux::ToolPolicy` によるツール単位 allowlist および SHA-256 定義ピン留め。
+- **v0.2**：全 3 本柱（`AuthConfigSnapshot`・`VaultConfigSnapshot`・`MuxConfigSnapshot`）を含む `ArcSwap<GatewayConfigSnapshot>` による無停止設定ホットリロード。
+- **v0.3**：拡張版 `mcp_mux::ToolPolicy` / `PolicyContext` によるツール単位 allowlist および SHA-256 定義ピン留め。
 - **v1.0**：移行ウィンドウ限定の `OBV1` 旧互換フィールド（`session_key` / `oauth-broker` `binding_hash`）の廃止。
 
 ## ドキュメント

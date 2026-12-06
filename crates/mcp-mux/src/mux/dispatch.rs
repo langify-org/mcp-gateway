@@ -6,34 +6,42 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use gateway_core::UpstreamId;
+use gateway_core::{GrantId, UpstreamId};
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Response, StatusCode};
 use http_body::Frame;
 use http_body_util::BodyExt;
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tracing::warn;
 
 use crate::cache::is_mrtr_retry_request;
 use crate::codec::{decode_name, decode_uri};
-use crate::compat2025::{CancelHandle, InFlightGuard, InFlightLimitError};
 use crate::headers::X_ACCEL_BUFFERING;
+use crate::in_flight::{CancelHandle, InFlightGuard, InFlightLimitError};
 use crate::policy::PolicyContext;
 use crate::protocol::{
     ClientProtocol, ERR_INTERNAL_ERROR, ERR_POLICY_DENIED, ERR_REQUEST_CANCELLED,
-    ERR_UPSTREAM_OVERLOADED, ERR_UPSTREAM_TIMEOUT, META_LOG_LEVEL, MuxBody, err_invalid_params,
-    jsonrpc_error_response, jsonrpc_error_response_with_headers, jsonrpc_error_value,
-    jsonrpc_result_response, status_for_jsonrpc_error_code,
+    ERR_UPSTREAM_OVERLOADED, ERR_UPSTREAM_RETRYABLE, ERR_UPSTREAM_TIMEOUT, META_LOG_LEVEL, MuxBody,
+    err_invalid_params, jsonrpc_error_response, jsonrpc_error_response_with_headers,
+    jsonrpc_error_value, jsonrpc_result_response, status_for_jsonrpc_error_code,
 };
-use crate::rewrite::{rewrite_notification, rewrite_single_response_result};
-use crate::sse::{AbortOnDrop, DropCallback, SseParser, channel_body, format_sse_json};
+use crate::rewrite::{
+    extract_created_task_ids, rewrite_notification, rewrite_single_response_result,
+};
+use crate::runtime::MuxRuntimeState;
+use crate::sse::{
+    AbortOnDrop, DropCallback, SseJsonRpcEvent, SseParser, channel_body, classify_sse_jsonrpc,
+    format_sse_json,
+};
 use crate::transport::{CallContext, UpstreamTransport};
 use crate::upstream::{StreamableOutcome, UpstreamRpcSpec, jsonrpc_id_matches};
 
 use super::McpMux;
 
 struct DispatchContext {
+    grant_id: GrantId,
     upstream: UpstreamId,
     method: String,
     req_id: Value,
@@ -70,6 +78,11 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
         extra_headers: Vec<(HeaderName, HeaderValue)>,
         client_proto: ClientProtocol,
     ) -> Response<MuxBody> {
+        let sse_lifetime = ctx
+            .remaining_lifetime()
+            .min(self.inner.snapshot.config.max_rpc_sse_duration);
+        let sse_deadline = Instant::now() + sse_lifetime;
+
         let is_mrtr_retry = is_mrtr_retry_request(params);
         let client_allows_log_messages = params
             .and_then(Value::as_object)
@@ -82,6 +95,7 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
             params: unwrapped_params,
             mcp_name,
             tool_name,
+            task_id,
         } = match unwrap_single_target(method, params) {
             Ok(x) => x,
             Err(msg) => return err_invalid_params(req_id, msg),
@@ -89,6 +103,17 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
 
         if !self.inner.snapshot.has_upstream(&upstream) {
             return err_invalid_params(req_id, format!("unknown upstream: {upstream}"));
+        }
+
+        // SEC-M02: Enforce per-grant task ownership on tasks/get|result|update|cancel
+        // BEFORE contacting upstream!
+        if let Some(ref inner_task_id) = task_id
+            && !self
+                .inner
+                .runtime
+                .is_task_owner(&upstream, inner_task_id, &ctx.grant_id)
+        {
+            return err_invalid_params(req_id, "unknown or unauthorized taskId");
         }
 
         // Enforce ToolPolicy::authorize_call on tools/call BEFORE contacting upstream (§4.5).
@@ -111,10 +136,11 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
             }
         }
 
-        // Allocate a gateway-unique monotonic u64 JSON-RPC id for this outbound call (MED-01).
+        // Allocate a process-global monotonic u64 JSON-RPC id for this outbound call (MED-01, SEC-L05).
         let upstream_id = self.inner.client.allocate_id();
 
         let dispatch_ctx = DispatchContext {
+            grant_id: ctx.grant_id.clone(),
             upstream,
             method: method.to_owned(),
             req_id,
@@ -173,12 +199,16 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
         };
 
         match call_outcome {
-            Ok(StreamableOutcome::Sse { response }) => {
-                self.stream_upstream_sse(dispatch_ctx, response, in_flight_guard, cancel_handle)
-            }
+            Ok(StreamableOutcome::Sse { response }) => self.stream_upstream_sse(
+                dispatch_ctx,
+                response,
+                in_flight_guard,
+                cancel_handle,
+                sse_deadline,
+            ),
             Ok(StreamableOutcome::Buffered { status, body }) => {
                 drop(in_flight_guard);
-                rewrite_buffered_single_response(&dispatch_ctx, status, &body)
+                rewrite_buffered_single_response(&dispatch_ctx, &self.inner.runtime, status, &body)
             }
             Err(e) => {
                 drop(in_flight_guard);
@@ -193,9 +223,12 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
         upstream_resp: Response<MuxBody>,
         in_flight_guard: InFlightGuard,
         cancel_handle: CancelHandle,
+        sse_deadline: Instant,
     ) -> Response<MuxBody> {
         let max_event_bytes = self.inner.snapshot.config.max_upstream_response_bytes;
         let write_timeout = self.inner.snapshot.config.downstream_sse_write_timeout;
+        let runtime = Arc::clone(&self.inner.runtime);
+        let mut shutdown = runtime.shutdown_signal();
         let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(32);
         let shared_guard = SharedInFlightGuard::new(in_flight_guard);
         let task_guard = shared_guard.clone();
@@ -224,9 +257,32 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
                 }
             };
 
+            let expiry = tokio::time::sleep_until(sse_deadline);
+            tokio::pin!(expiry);
+
             loop {
                 let frame_opt = tokio::select! {
-                    f = body.frame() => f,
+                    biased;
+                    () = shutdown.wait() => {
+                        emit_terminal_error(
+                            &tx,
+                            ctx.req_id.clone(),
+                            ERR_UPSTREAM_RETRYABLE,
+                            "gateway shutting down before RPC SSE stream completed".to_owned(),
+                        )
+                        .await;
+                        return;
+                    }
+                    () = &mut expiry => {
+                        emit_terminal_error(
+                            &tx,
+                            ctx.req_id.clone(),
+                            ERR_UPSTREAM_TIMEOUT,
+                            "RPC SSE stream exceeded grant lifetime or maximum duration".to_owned(),
+                        )
+                        .await;
+                        return;
+                    }
                     () = cancel_handle.cancelled() => {
                         emit_terminal_error(
                             &tx,
@@ -237,6 +293,7 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
                         .await;
                         return;
                     }
+                    f = body.frame() => f,
                 };
 
                 let Some(frame_res) = frame_opt else {
@@ -289,137 +346,125 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
                 };
 
                 for ev in events {
-                    let Ok(mut msg) = serde_json::from_str::<Value>(&ev.data) else {
-                        emit_terminal_error(
-                            &tx,
-                            ctx.req_id.clone(),
-                            ERR_INTERNAL_ERROR,
-                            "upstream SSE frame contained invalid JSON".to_owned(),
-                        )
-                        .await;
-                        return;
-                    };
-
-                    if !msg.is_object() {
-                        emit_terminal_error(
-                            &tx,
-                            ctx.req_id.clone(),
-                            ERR_INTERNAL_ERROR,
-                            "upstream SSE JSON-RPC frame must be an object".to_owned(),
-                        )
-                        .await;
-                        return;
-                    }
-
-                    let has_method = msg.get("method").and_then(Value::as_str).is_some();
-                    let has_id = msg.get("id").is_some();
-
-                    // M-6: Drop + log any frame having BOTH method and id (server-initiated request).
-                    if has_method && has_id {
-                        warn!(
-                            upstream = %ctx.upstream,
-                            method = ?msg.get("method"),
-                            "dropping server-initiated request on dispatch_one SSE stream"
-                        );
-                        continue;
-                    }
-
-                    if let Some(notif_method) = msg.get("method").and_then(Value::as_str) {
-                        // M-6: Drop + log forged notifications/subscriptions/acknowledged.
-                        if notif_method == "notifications/subscriptions/acknowledged" {
+                    match classify_sse_jsonrpc(&ev) {
+                        // MAJ-01: Skip empty `data:` priming events cleanly (e.g. `id: 1\ndata:\n\n`).
+                        SseJsonRpcEvent::Priming => continue,
+                        SseJsonRpcEvent::Malformed(reason) => {
+                            emit_terminal_error(
+                                &tx,
+                                ctx.req_id.clone(),
+                                ERR_INTERNAL_ERROR,
+                                reason.to_owned(),
+                            )
+                            .await;
+                            return;
+                        }
+                        // M-6: Drop + log any frame having BOTH method and id (server-initiated request).
+                        SseJsonRpcEvent::ServerRequest { method } => {
                             warn!(
                                 upstream = %ctx.upstream,
-                                "dropping forged notifications/subscriptions/acknowledged on dispatch_one SSE"
+                                method = %method,
+                                "dropping server-initiated request on dispatch_one SSE stream"
                             );
                             continue;
                         }
-
-                        // M-6: Strict notification allowlist: ONLY notifications/progress and notifications/message!
-                        match notif_method {
-                            "notifications/progress" => {}
-                            "notifications/message" => {
-                                // MCP 2026-07-28: MUST NOT emit notifications/message if client omitted logLevel.
-                                if ctx.client_proto.is_2026() && !ctx.client_allows_log_messages {
-                                    continue;
-                                }
-                            }
-                            other => {
+                        SseJsonRpcEvent::Notification {
+                            method: notif_method,
+                            mut message,
+                        } => {
+                            // M-6: Drop + log forged notifications/subscriptions/acknowledged.
+                            if notif_method == "notifications/subscriptions/acknowledged" {
                                 warn!(
                                     upstream = %ctx.upstream,
-                                    method = other,
-                                    "dropping disallowed notification on dispatch_one SSE stream"
+                                    "dropping forged notifications/subscriptions/acknowledged on dispatch_one SSE"
                                 );
                                 continue;
                             }
-                        }
 
-                        rewrite_notification(&ctx.upstream, &mut msg, None);
-                        if !send_sse_with_timeout(&tx, format_sse_json(&msg), write_timeout).await {
-                            warn!(upstream = %ctx.upstream, "downstream SSE reader stalled on dispatch_one");
-                            return;
-                        }
-                    } else if has_id {
-                        let is_result = msg.get("result").is_some();
-                        let is_error = msg.get("error").is_some_and(Value::is_object);
-                        if !is_result && !is_error {
-                            emit_terminal_error(
-                                &tx,
-                                ctx.req_id.clone(),
-                                ERR_INTERNAL_ERROR,
-                                "upstream SSE response frame contained neither result nor error"
-                                    .to_owned(),
-                            )
-                            .await;
-                            return;
-                        }
+                            // M-6: Strict notification allowlist: ONLY notifications/progress and notifications/message!
+                            match notif_method.as_str() {
+                                "notifications/progress" => {}
+                                "notifications/message" => {
+                                    // MCP 2026-07-28: MUST NOT emit notifications/message if client omitted logLevel.
+                                    if ctx.client_proto.is_2026() && !ctx.client_allows_log_messages
+                                    {
+                                        continue;
+                                    }
+                                }
+                                other => {
+                                    warn!(
+                                        upstream = %ctx.upstream,
+                                        method = other,
+                                        "dropping disallowed notification on dispatch_one SSE stream"
+                                    );
+                                    continue;
+                                }
+                            }
 
-                        // M-6: Verify final JSON-RPC response id matches gateway-allocated upstream id!
-                        let id_ok = if is_error && msg.get("id").is_some_and(Value::is_null) {
-                            true
-                        } else {
-                            jsonrpc_id_matches(msg.get("id"), ctx.upstream_id)
-                        };
-                        if !id_ok {
-                            warn!(
-                                upstream = %ctx.upstream,
-                                expected = ctx.upstream_id,
-                                got = ?msg.get("id"),
-                                "upstream SSE response id mismatch"
-                            );
-                            emit_terminal_error(
-                                &tx,
-                                ctx.req_id.clone(),
-                                ERR_INTERNAL_ERROR,
-                                "upstream JSON-RPC response id mismatch".to_owned(),
-                            )
-                            .await;
-                            return;
-                        }
-
-                        if let Some(obj) = msg.as_object_mut() {
-                            obj.insert("id".to_owned(), ctx.req_id.clone());
-                            if let Some(result) = obj.get_mut("result") {
-                                rewrite_single_response_result(
-                                    &ctx.upstream,
-                                    &ctx.method,
-                                    ctx.is_mrtr_retry,
-                                    ctx.client_proto,
-                                    result,
-                                );
+                            rewrite_notification(&ctx.upstream, &mut message, None);
+                            if !send_sse_with_timeout(&tx, format_sse_json(&message), write_timeout)
+                                .await
+                            {
+                                warn!(upstream = %ctx.upstream, "downstream SSE reader stalled on dispatch_one");
+                                return;
                             }
                         }
-                        let _ =
-                            send_sse_with_timeout(&tx, format_sse_json(&msg), write_timeout).await;
-                        return;
-                    } else {
-                        emit_terminal_error(
-                            &tx,
-                            ctx.req_id.clone(),
-                            ERR_INTERNAL_ERROR,
-                            "upstream SSE frame missing both method and id".to_owned(),
-                        )
-                        .await;
-                        return;
+                        SseJsonRpcEvent::Response {
+                            mut message,
+                            is_error,
+                            ..
+                        } => {
+                            // M-6: Verify final JSON-RPC response id matches gateway-allocated upstream id!
+                            let id_ok = if is_error && message.get("id").is_some_and(Value::is_null)
+                            {
+                                true
+                            } else {
+                                jsonrpc_id_matches(message.get("id"), ctx.upstream_id)
+                            };
+                            if !id_ok {
+                                warn!(
+                                    upstream = %ctx.upstream,
+                                    expected = ctx.upstream_id,
+                                    got = ?message.get("id"),
+                                    "upstream SSE response id mismatch"
+                                );
+                                emit_terminal_error(
+                                    &tx,
+                                    ctx.req_id.clone(),
+                                    ERR_INTERNAL_ERROR,
+                                    "upstream JSON-RPC response id mismatch".to_owned(),
+                                )
+                                .await;
+                                return;
+                            }
+
+                            if let Some(obj) = message.as_object_mut() {
+                                obj.insert("id".to_owned(), ctx.req_id.clone());
+                                if let Some(result) = obj.get_mut("result") {
+                                    for inner_tid in extract_created_task_ids(result) {
+                                        runtime.record_task_owner(
+                                            ctx.upstream.clone(),
+                                            inner_tid,
+                                            &ctx.grant_id,
+                                        );
+                                    }
+                                    rewrite_single_response_result(
+                                        &ctx.upstream,
+                                        &ctx.method,
+                                        ctx.is_mrtr_retry,
+                                        ctx.client_proto,
+                                        result,
+                                    );
+                                }
+                            }
+                            let _ = send_sse_with_timeout(
+                                &tx,
+                                format_sse_json(&message),
+                                write_timeout,
+                            )
+                            .await;
+                            return;
+                        }
                     }
                 }
             }
@@ -453,6 +498,7 @@ async fn send_sse_with_timeout(
 
 fn rewrite_buffered_single_response(
     ctx: &DispatchContext,
+    runtime: &MuxRuntimeState,
     upstream_status: StatusCode,
     body: &[u8],
 ) -> Response<MuxBody> {
@@ -510,6 +556,9 @@ fn rewrite_buffered_single_response(
             );
         }
         let result = val.get_mut("result").expect("checked is_some");
+        for inner_tid in extract_created_task_ids(result) {
+            runtime.record_task_owner(ctx.upstream.clone(), inner_tid, &ctx.grant_id);
+        }
         let no_store = rewrite_single_response_result(
             &ctx.upstream,
             &ctx.method,
@@ -537,6 +586,8 @@ struct SingleTarget {
     mcp_name: Option<String>,
     /// Upstream-local tool name when `method == "tools/call"` (for `ToolPolicy::authorize_call`).
     tool_name: Option<String>,
+    /// Upstream-local task ID when `method` is `tasks/get|update|cancel|result` (`SEC-M02`).
+    task_id: Option<String>,
 }
 
 /// Decodes the qualified routing key for a single-upstream RPC and returns [`SingleTarget`].
@@ -564,6 +615,7 @@ fn unwrap_single_target(method: &str, params: Option<&Value>) -> Result<SingleTa
                 params: map,
                 mcp_name: Some(inner_owned.clone()),
                 tool_name: Some(inner_owned),
+                task_id: None,
             })
         }
         "prompts/get" => {
@@ -583,6 +635,7 @@ fn unwrap_single_target(method: &str, params: Option<&Value>) -> Result<SingleTa
                 params: map,
                 mcp_name: Some(inner_owned),
                 tool_name: None,
+                task_id: None,
             })
         }
         "resources/read" => {
@@ -603,6 +656,7 @@ fn unwrap_single_target(method: &str, params: Option<&Value>) -> Result<SingleTa
                 params: map,
                 mcp_name: Some(inner_owned),
                 tool_name: None,
+                task_id: None,
             })
         }
         "completion/complete" => {
@@ -633,6 +687,7 @@ fn unwrap_single_target(method: &str, params: Option<&Value>) -> Result<SingleTa
                         params: map,
                         mcp_name: None,
                         tool_name: None,
+                        task_id: None,
                     })
                 }
                 "ref/resource" => {
@@ -652,6 +707,7 @@ fn unwrap_single_target(method: &str, params: Option<&Value>) -> Result<SingleTa
                         params: map,
                         mcp_name: None,
                         tool_name: None,
+                        task_id: None,
                     })
                 }
                 other => Err(format!("unsupported completion ref.type: {other}")),
@@ -666,12 +722,13 @@ fn unwrap_single_target(method: &str, params: Option<&Value>) -> Result<SingleTa
                 format!("invalid qualified taskId {qualified:?}: expected '<upstream>__<task_id>'")
             })?;
             let inner_owned = inner.to_owned();
-            map.insert("taskId".to_owned(), Value::String(inner_owned));
+            map.insert("taskId".to_owned(), Value::String(inner_owned.clone()));
             Ok(SingleTarget {
                 upstream: u,
                 params: map,
                 mcp_name: None,
                 tool_name: None,
+                task_id: Some(inner_owned),
             })
         }
         _ => Err(format!("unsupported single-target method: {method}")),

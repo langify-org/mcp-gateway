@@ -15,7 +15,7 @@ use crate::secret::{
     OAuthClient, OperatorToken, Secret, SecretError, SigningKey, read_secret_text_min,
     read_signing_key,
 };
-use crate::uri::{EndpointPath, RedirectUrl};
+use crate::uri::{EndpointPath, InboundRedirectUri};
 
 /// Default stateless TV-Login `flow_token` lifetime in seconds (5 minutes, §2.2).
 pub const DEFAULT_TV_LOGIN_TTL_SECS: u64 = 300;
@@ -167,7 +167,7 @@ pub struct AuthSpec<P: Phase> {
 )]
 pub struct ClientSpec<P: Phase> {
     pub client_secret_file: P::ClientSecret,
-    pub redirect_uris: Vec<RedirectUrl>,
+    pub redirect_uris: Vec<InboundRedirectUri>,
     #[serde(default)]
     pub revocation_epoch: u64,
 }

@@ -26,7 +26,7 @@ use crate::secret::{ExposeWitness, SingleVerifier};
 use crate::spec::{AuthSpec, LoadedAuthSpec, LoadedOperatorAuth, OpenError};
 use crate::token::{self as wire_token, AccessTokenKind, SessionVerifyError};
 use crate::uri::{
-    CanonicalResource, EndpointPath, RedirectUrl, full_endpoint_path,
+    CanonicalResource, EndpointPath, InboundRedirectUri, full_endpoint_path,
     well_known_authorization_server_path, well_known_protected_resource_path,
     well_known_protected_resource_url,
 };
@@ -35,6 +35,14 @@ pub use self::types::{
     AuthorizeError, AuthorizeParams, BearerError, OAuthErrorBody, OperatorAuthError, TokenError,
     TokenRequest, TokenResponse,
 };
+
+/// Maximum consecutive failed operator token verification attempts within
+/// [`OP_AUTH_FAILURE_WINDOW_SECS`] before enforcing a bounded cooldown lockout (`SEC-L09`).
+pub const MAX_OP_AUTH_FAILURES: usize = 5;
+/// Rolling window in seconds during which failed operator token attempts accumulate (`SEC-L09`).
+pub const OP_AUTH_FAILURE_WINDOW_SECS: u64 = 60;
+/// Bounded lockout cooldown duration in seconds after [`MAX_OP_AUTH_FAILURES`] failures (`SEC-L09`).
+pub const OP_AUTH_COOLDOWN_SECS: u64 = 30;
 
 /// Returns the operator UI session cookie name per RFC 6265bis (§5.3):
 /// `"__Host-mcpgw_session"` for HTTPS origins, or `"mcpgw_session"` for loopback HTTP dev mode.
@@ -50,7 +58,7 @@ pub const fn session_cookie_name(is_https: bool) -> &'static str {
 pub(super) struct RegisteredClient {
     pub(super) client_id: ClientId,
     pub(super) secret_verifier: SingleVerifier,
-    pub(super) redirect_uris: Vec<RedirectUrl>,
+    pub(super) redirect_uris: Vec<InboundRedirectUri>,
     pub(super) revocation_epoch: u64,
 }
 
@@ -429,15 +437,65 @@ impl fmt::Debug for AuthConfigSnapshot {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct OpAuthThrottle {
+    recent_failures: [UnixSecs; MAX_OP_AUTH_FAILURES],
+    failure_len: usize,
+    locked_until: Option<UnixSecs>,
+}
+
+impl OpAuthThrottle {
+    fn check_lockout(&mut self, now: UnixSecs) -> Option<u64> {
+        let until = self.locked_until?;
+        if now < until {
+            let remaining = until.elapsed_since(now);
+            if remaining > OP_AUTH_COOLDOWN_SECS {
+                // Defensive bound against backward wall-clock jumps.
+                self.locked_until = Some(now.saturating_add(OP_AUTH_COOLDOWN_SECS));
+                return Some(OP_AUTH_COOLDOWN_SECS);
+            }
+            return Some(remaining);
+        }
+        self.reset();
+        None
+    }
+
+    fn record_failure(&mut self, now: UnixSecs) {
+        let mut kept = 0usize;
+        for i in 0..self.failure_len {
+            let ts = self.recent_failures[i];
+            if ts <= now && now.elapsed_since(ts) < OP_AUTH_FAILURE_WINDOW_SECS {
+                self.recent_failures[kept] = ts;
+                kept += 1;
+            }
+        }
+        self.failure_len = kept;
+
+        if self.failure_len < MAX_OP_AUTH_FAILURES {
+            self.recent_failures[self.failure_len] = now;
+            self.failure_len += 1;
+        }
+        if self.failure_len >= MAX_OP_AUTH_FAILURES {
+            self.locked_until = Some(now.saturating_add(OP_AUTH_COOLDOWN_SECS));
+        }
+    }
+
+    fn reset(&mut self) {
+        self.failure_len = 0;
+        self.locked_until = None;
+    }
+}
+
 /// Long-lived mutable runtime state owned by `gateway-auth` (M-4, §3).
 ///
 /// Separate from [`AuthConfigSnapshot`] so future config reloads preserve in-flight
 /// approvals (`ApprovedTable`), authorization codes (`CodeTable`), startup table key,
-/// and the monotonic `admin_epoch` lower bound.
+/// operator login failure throttling, and the monotonic `admin_epoch` lower bound.
 pub struct AuthRuntimeState {
     pub(super) boot_table_key: Zeroizing<[u8; 32]>,
     pub(super) approved: Mutex<ApprovedTable>,
     pub(super) codes: Mutex<CodeTable>,
+    pub(super) op_auth_throttle: Mutex<OpAuthThrottle>,
     pub(super) admin_epoch: AtomicU64,
 }
 
@@ -449,6 +507,7 @@ impl AuthRuntimeState {
             boot_table_key: Zeroizing::new(random_bytes::<32>()?),
             approved: Mutex::new(ApprovedTable::new()),
             codes: Mutex::new(CodeTable::new()),
+            op_auth_throttle: Mutex::new(OpAuthThrottle::default()),
             admin_epoch: AtomicU64::new(initial_admin_epoch),
         })
     }
@@ -671,6 +730,11 @@ impl AuthServer {
 
     /// Constant-time verification of `operator_token`, returning an unforgeable [`OperatorProof`]
     /// and a freshly signed 12-hour UI session cookie (`v2.<admin_epoch>.<exp>.<sig>`).
+    ///
+    /// Enforces deterministic failure throttling (`SEC-L09`): after [`MAX_OP_AUTH_FAILURES`]
+    /// failed attempts within [`OP_AUTH_FAILURE_WINDOW_SECS`], subsequent attempts are rejected
+    /// with [`OperatorAuthError::RateLimited`] for [`OP_AUTH_COOLDOWN_SECS`]. A successful login
+    /// resets the failure counter.
     pub fn verify_operator_token(
         &self,
         candidate: &str,
@@ -686,8 +750,20 @@ impl AuthServer {
             }
         };
 
-        if !verifier.verify(candidate.as_bytes()) {
-            return Err(OperatorAuthError::InvalidToken);
+        {
+            let mut throttle = self
+                .runtime
+                .op_auth_throttle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(retry_after_secs) = throttle.check_lockout(now) {
+                return Err(OperatorAuthError::RateLimited { retry_after_secs });
+            }
+            if !verifier.verify(candidate.as_bytes()) {
+                throttle.record_failure(now);
+                return Err(OperatorAuthError::InvalidToken);
+            }
+            throttle.reset();
         }
 
         let epoch = self.runtime.admin_epoch();

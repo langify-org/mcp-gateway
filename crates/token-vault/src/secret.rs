@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-use gateway_core::SecretPath;
+use gateway_core::{SecretPath, hex_nibble};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -183,23 +183,8 @@ pub(crate) fn random_urlsafe(n_bytes: usize) -> Result<String, SecretError> {
     Ok(URL_SAFE_NO_PAD.encode(&*buf))
 }
 
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn hex_nibble(b: u8) -> Result<u8, SecretError> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(SecretError::InvalidVaultKey),
-    }
+fn decode_hex_nibble(b: u8) -> Result<u8, SecretError> {
+    hex_nibble(b).ok_or(SecretError::InvalidVaultKey)
 }
 
 /// Decodes 64 hex chars directly into a zeroizing 32-byte key buffer (no unzeroized stack copy).
@@ -209,7 +194,7 @@ pub(crate) fn hex_decode_32_zeroizing(s: &str) -> Result<Zeroizing<[u8; 32]>, Se
     }
     let mut out = Zeroizing::new([0u8; 32]);
     for (slot, pair) in out.iter_mut().zip(s.as_bytes().as_chunks::<2>().0) {
-        *slot = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
+        *slot = (decode_hex_nibble(pair[0])? << 4) | decode_hex_nibble(pair[1])?;
     }
     Ok(out)
 }
@@ -221,7 +206,7 @@ pub(crate) fn hex_decode_32(s: &str) -> Result<[u8; 32], SecretError> {
     }
     let mut out = [0u8; 32];
     for (slot, pair) in out.iter_mut().zip(s.as_bytes().as_chunks::<2>().0) {
-        *slot = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
+        *slot = (decode_hex_nibble(pair[0])? << 4) | decode_hex_nibble(pair[1])?;
     }
     Ok(out)
 }
@@ -256,6 +241,8 @@ pub(crate) fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use gateway_core::hex_encode_lower;
+
     use super::*;
 
     #[test]
@@ -272,7 +259,7 @@ mod tests {
             &raw
         );
         for encoded in [
-            format!("{}\n", hex_encode(&raw)),
+            format!("{}\n", hex_encode_lower(&raw)),
             format!("{}\r\n", URL_SAFE_NO_PAD.encode(raw)),
             STANDARD.encode(raw),
         ] {
@@ -290,7 +277,7 @@ mod tests {
     fn hmac_sha256_matches_rfc4231_test_vector_2() {
         let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
         assert_eq!(
-            hex_encode(&mac),
+            hex_encode_lower(&mac),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
     }

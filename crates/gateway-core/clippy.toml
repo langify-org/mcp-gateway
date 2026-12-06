@@ -1,6 +1,6 @@
 # Mechanically enforce Layer 0 purity for `gateway-core`:
-# zero filesystem I/O, zero process environment access, zero networking,
-# zero process spawning/exit, zero stdio, and zero wall-clock/monotonic time.
+# zero filesystem I/O, zero process environment access/mutation, zero networking,
+# zero threads, zero process spawning/exit, zero stdio, and zero wall-clock/monotonic time.
 
 disallowed-types = [
     # std::fs
@@ -28,6 +28,9 @@ disallowed-types = [
     # std::process
     { path = "std::process::Command", reason = "gateway-core must not spawn processes" },
     { path = "std::process::Child", reason = "gateway-core must not spawn processes" },
+    # std::thread
+    { path = "std::thread::Builder", reason = "gateway-core must not spawn or configure threads" },
+    { path = "std::thread::JoinHandle", reason = "gateway-core must not spawn or manage threads" },
     # std::time (clock values must be passed explicitly via UnixSecs)
     { path = "std::time::SystemTime", reason = "gateway-core must not read wall-clock time; pass UnixSecs explicitly" },
     { path = "std::time::Instant", reason = "gateway-core must not read monotonic clocks" },
@@ -53,11 +56,25 @@ disallowed-methods = [
     { path = "std::fs::read_link", reason = "gateway-core must perform zero filesystem I/O" },
     { path = "std::fs::set_permissions", reason = "gateway-core must perform zero filesystem I/O" },
     { path = "std::fs::exists", reason = "gateway-core must perform zero filesystem I/O" },
+    # std::path (filesystem-touching Path methods; pure lexical Path operations remain allowed)
+    { path = "std::path::Path::exists", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::path::Path::try_exists", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::path::Path::metadata", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::path::Path::symlink_metadata", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::path::Path::canonicalize", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::path::Path::read_dir", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::path::Path::read_link", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::path::Path::is_file", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::path::Path::is_dir", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::path::Path::is_symlink", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::path::absolute", reason = "gateway-core must not query current_dir or filesystem state" },
     # std::env
     { path = "std::env::var", reason = "gateway-core must not read process environment; pass config explicitly" },
     { path = "std::env::var_os", reason = "gateway-core must not read process environment; pass config explicitly" },
     { path = "std::env::vars", reason = "gateway-core must not read process environment; pass config explicitly" },
     { path = "std::env::vars_os", reason = "gateway-core must not read process environment; pass config explicitly" },
+    { path = "std::env::set_var", reason = "gateway-core must not mutate process environment" },
+    { path = "std::env::remove_var", reason = "gateway-core must not mutate process environment" },
     { path = "std::env::current_dir", reason = "gateway-core must not read process environment" },
     { path = "std::env::set_current_dir", reason = "gateway-core must not mutate process environment" },
     { path = "std::env::current_exe", reason = "gateway-core must not read process environment" },
@@ -75,6 +92,12 @@ disallowed-methods = [
     { path = "std::process::exit", reason = "gateway-core must not terminate the process" },
     { path = "std::process::abort", reason = "gateway-core must not abort the process" },
     { path = "std::process::id", reason = "gateway-core must not query process state" },
+    # std::thread
+    { path = "std::thread::sleep", reason = "gateway-core must not sleep or block threads" },
+    { path = "std::thread::spawn", reason = "gateway-core must not spawn threads" },
+    { path = "std::thread::scope", reason = "gateway-core must not spawn threads" },
+    { path = "std::thread::park", reason = "gateway-core must not park threads" },
+    { path = "std::thread::park_timeout", reason = "gateway-core must not park threads" },
     # std::time
     { path = "std::time::SystemTime::now", reason = "gateway-core must not read wall-clock time; pass UnixSecs explicitly" },
     { path = "std::time::Instant::now", reason = "gateway-core must not read monotonic clocks" },

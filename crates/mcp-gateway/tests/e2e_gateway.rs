@@ -884,7 +884,7 @@ fn mcp_2026_envelope(id: Value, method: &str, mut params: Value) -> Vec<u8> {
 
 // =============================================================================
 // E2E 1: Full TV-Login with 2 parallel flows + prefetch immunity + non-destructive
-//        unknown flow_id + Admin UI approval -> POST [Continue] -> /token -> /mcp
+//        unknown flow_id + Admin UI approval -> POST [Complete Authorization] (action=continue) -> /token -> /mcp
 // =============================================================================
 
 #[tokio::test]
@@ -1026,7 +1026,8 @@ async fn e2e_tv_login_parallel_flows_prefetch_immunity_and_full_mcp_flow() {
         "cookie mismatch must never emit Set-Cookie"
     );
 
-    // Legitimate GET /authorize/poll for Flow 1 shows waiting HTML + 50-bit confirmation code.
+    // Legitimate GET /authorize/poll for Flow 1 shows waiting HTML + 50-bit confirmation code
+    // AND includes explicit `?f=<flow_token>` in `<meta http-equiv="refresh">`.
     let wait1 = http_req(
         gw.mcp_addr,
         "GET",
@@ -1039,10 +1040,40 @@ async fn e2e_tv_login_parallel_flows_prefetch_immunity_and_full_mcp_flow() {
     assert_eq!(wait1.header("referrer-policy"), Some("no-referrer"));
     assert_eq!(wait1.header("x-frame-options"), Some("DENY"));
     assert_eq!(wait1.header("cache-control"), Some("no-store"));
-    assert!(wait1.body_str().contains("http-equiv=\"refresh\""));
+    let expected_meta = format!("content=\"3;url={poll1_loc}\"");
+    assert!(
+        wait1.body_str().contains("http-equiv=\"refresh\"")
+            && wait1.body_str().contains(&expected_meta),
+        "pending GET must refresh to exact poll URL with ?f=, got: {}",
+        wait1.body_str()
+    );
     let code1 = extract_confirmation_code(wait1.body_str());
     assert_eq!(code1.len(), 11);
     assert_eq!(&code1[5..6], "-");
+
+    // SEC-I10: Clicking POST [Complete Authorization] early (while still pending) MUST re-render
+    // the pending page WITH explicit `?f=<flow_token>` in `<meta http-equiv="refresh">`!
+    let early_body = form_encode(&[("f", &tok1), ("action", "continue")]);
+    let early_resp = http_req(
+        gw.mcp_addr,
+        "POST",
+        "/authorize/poll",
+        &[
+            ("Host", MCP_HOST),
+            ("Cookie", &both_cookies),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ],
+        early_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(early_resp.status, 200);
+    assert!(early_resp.all_headers("set-cookie").is_empty());
+    assert!(
+        early_resp.body_str().contains(&expected_meta),
+        "early POST pending re-render must include ?f= in meta-refresh, got: {}",
+        early_resp.body_str()
+    );
 
     // Admin UI login & verify zero freeform scope/state leakage.
     let admin_sess = gw.login_admin().await;
@@ -1081,7 +1112,32 @@ async fn e2e_tv_login_parallel_flows_prefetch_immunity_and_full_mcp_flow() {
     .await;
     assert_eq!(app_resp.status, 303);
 
-    // Verify Sec-Purpose: prefetch does NOT consume the approval!
+    // SEC-L03: Normal GET /authorize/poll after approval MUST be strictly read-only!
+    // It must NOT consume the approval, must NOT emit Set-Cookie, must NOT redirect,
+    // and must render the prominent POST [Complete Authorization] button (with no meta-refresh).
+    let approved_get = http_req(
+        gw.mcp_addr,
+        "GET",
+        &poll1_loc,
+        &[("Host", MCP_HOST), ("Cookie", &both_cookies)],
+        b"",
+    )
+    .await;
+    assert_eq!(
+        approved_get.status, 200,
+        "normal GET after approval must NOT consume or redirect"
+    );
+    assert!(approved_get.all_headers("set-cookie").is_empty());
+    assert!(
+        approved_get.body_str().contains("Complete Authorization"),
+        "approved GET must render Complete Authorization POST button"
+    );
+    assert!(
+        !approved_get.body_str().contains("http-equiv=\"refresh\""),
+        "approved GET page should stop meta-refresh while waiting for POST click"
+    );
+
+    // Verify Sec-Purpose: prefetch ALSO does NOT consume the approval!
     let prefetch_resp = http_req(
         gw.mcp_addr,
         "GET",
@@ -1100,8 +1156,8 @@ async fn e2e_tv_login_parallel_flows_prefetch_immunity_and_full_mcp_flow() {
     );
     assert!(prefetch_resp.all_headers("set-cookie").is_empty());
 
-    // Admin UI still sees Pending: 1 / 16 after prefetch!
-    let dash_after_prefetch = http_req(
+    // Admin UI still sees Pending: 1 / 16 after BOTH normal GET and prefetch GET!
+    let dash_after_gets = http_req(
         gw.ui_addr,
         "GET",
         "/",
@@ -1109,9 +1165,9 @@ async fn e2e_tv_login_parallel_flows_prefetch_immunity_and_full_mcp_flow() {
         b"",
     )
     .await;
-    assert!(dash_after_prefetch.body_str().contains("Pending: 1 / 16"));
+    assert!(dash_after_gets.body_str().contains("Pending: 1 / 16"));
 
-    // Redeem Flow 1 via POST /authorize/poll [Continue].
+    // Redeem Flow 1 exclusively via CSRF-protected POST /authorize/poll [Complete Authorization].
     let cont_body = form_encode(&[("f", &tok1), ("action", "continue")]);
     let cont_resp = http_req(
         gw.mcp_addr,
@@ -1409,6 +1465,53 @@ async fn e2e_logout_bumps_admin_epoch_and_revokes_stolen_session_across_restart(
     .await;
     assert_eq!(st2.status, 200);
     assert_eq!(st2.json()["admin_epoch"], json!(initial_epoch + 1));
+
+    // MAJ-04: Login again, send POST /logout and immediately drop the TCP connection before
+    // reading any response. The detached spawn MUST still persist the bumped admin_epoch AND
+    // synchronize AuthServer's in-memory admin_epoch lower bound!
+    let sess2 = gw2.login_admin().await;
+    let sess2_hdr = format!("__Host-mcpgw_session={sess2}");
+    {
+        let mut raw_stream = TcpStream::connect(gw2.ui_addr).await.unwrap();
+        let req = format!(
+            "POST /logout HTTP/1.1\r\nHost: {UI_HOST}\r\nCookie: {sess2_hdr}\r\n\
+             Sec-Fetch-Site: same-origin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        raw_stream.write_all(req.as_bytes()).await.unwrap();
+        raw_stream.flush().await.unwrap();
+        // Drop immediately without waiting for response!
+    }
+
+    let mut synced = false;
+    for _ in 0..80 {
+        let probe = http_req(
+            gw2.ui_addr,
+            "GET",
+            "/api/status",
+            &[("Host", UI_HOST), ("Cookie", &sess2_hdr)],
+            b"",
+        )
+        .await;
+        if probe.status == 401 {
+            synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        synced,
+        "abruptly disconnected POST /logout must still revoke session via detached admin_epoch sync"
+    );
+    let st3 = http_req(
+        gw2.ui_addr,
+        "GET",
+        "/api/status",
+        &[("Host", UI_HOST), ("Authorization", &op_bearer)],
+        b"",
+    )
+    .await;
+    assert_eq!(st3.status, 200);
+    assert_eq!(st3.json()["admin_epoch"], json!(initial_epoch + 2));
 
     gw2.stop().await;
 }
@@ -2567,5 +2670,484 @@ async fn e2e_http_security_guards_and_independent_listener_semaphores() {
 
     drop(s1);
     drop(s2);
+    gw.stop().await;
+}
+
+// =============================================================================
+// E2E 9: SEC-L02 Flow Cookie Pruning (cap at 4) + Expired Flow GET/Prefetch
+// =============================================================================
+
+#[tokio::test]
+async fn e2e_flow_cookie_pruning_caps_at_four_and_expired_flow_clears_only_self() {
+    let tmp = TempDir::new().unwrap();
+    let creds_dir = tmp.path().join("creds");
+    let vault_dir = tmp.path().join("vault");
+    write_creds(&creds_dir);
+
+    let (modern_addr, _m_tx) =
+        spawn_mock_router(Router::new().route("/mcp", post(modern_mcp_handler))).await;
+    let toml = base_gateway_toml(
+        &vault_dir,
+        &format!("http://{modern_addr}/mcp"),
+        &format!("http://{modern_addr}/mcp"),
+    )
+    .replace(
+        "access_token_ttl_secs = 3600",
+        "tv_login_ttl_secs = 2\naccess_token_ttl_secs = 3600",
+    );
+
+    let gw = RunningGateway::start(&toml, &creds_dir).await;
+    let mk_auth_path = |st: &str| {
+        let q = form_encode(&[
+            ("response_type", "code"),
+            ("client_id", "assistant"),
+            ("redirect_uri", REDIRECT_URI),
+            ("code_challenge", PKCE_CHALLENGE),
+            ("code_challenge_method", "S256"),
+            ("resource", "https://mcp.example.com/mcp"),
+            ("state", st),
+        ]);
+        format!("/authorize?{q}")
+    };
+
+    // Simulate a browser cookie jar across 6 consecutive GET /authorize calls.
+    let mut jar: Vec<(String, String)> = Vec::new();
+    let mut all_names: Vec<String> = Vec::new();
+    let mut last_poll_loc = String::new();
+
+    for i in 1..=6 {
+        let cookie_hdr = jar
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut req_headers = vec![("Host", MCP_HOST)];
+        if !cookie_hdr.is_empty() {
+            req_headers.push(("Cookie", cookie_hdr.as_str()));
+        }
+        let resp = http_req(
+            gw.mcp_addr,
+            "GET",
+            &mk_auth_path(&format!("st-{i}")),
+            &req_headers,
+            b"",
+        )
+        .await;
+        assert_eq!(resp.status, 303);
+        last_poll_loc = resp.header("location").unwrap().to_owned();
+
+        let set_cookies = resp.all_headers("set-cookie");
+        if i <= 4 {
+            assert_eq!(
+                set_cookies.len(),
+                1,
+                "flow {i} should only set its own cookie (no pruning yet): {set_cookies:?}"
+            );
+        } else {
+            // Flow 5 clears flow 1; flow 6 clears flow 2.
+            assert_eq!(
+                set_cookies.len(),
+                2,
+                "flow {i} should clear 1 oldest cookie and set 1 new cookie: {set_cookies:?}"
+            );
+            let evicted = &all_names[i - 5];
+            let clear_hdr = resp
+                .set_cookie_header(evicted)
+                .unwrap_or_else(|| panic!("expected {evicted} to be cleared on flow {i}"));
+            assert!(clear_hdr.contains("Max-Age=0"));
+            assert!(clear_hdr.contains("Path=/"));
+            jar.retain(|(k, _)| k != evicted);
+        }
+
+        // Record the newly set non-empty flow cookie in jar.
+        let (new_name, new_val) = set_cookies
+            .iter()
+            .find_map(|hdr| {
+                let (k, v) = hdr.split(';').next()?.split_once('=')?;
+                (!v.trim().is_empty()).then(|| (k.trim().to_owned(), v.trim().to_owned()))
+            })
+            .expect("new flow cookie");
+        assert!(new_name.starts_with("__Host-mcpgw_flow."));
+        all_names.push(new_name.clone());
+        jar.push((new_name, new_val));
+        assert!(jar.len() <= 4, "jar must be capped at 4 flow cookies");
+    }
+    assert_eq!(jar.len(), 4);
+
+    // Sending 6 flow cookies + a malformed flow cookie name in one request must clear 3 valid
+    // excess cookies, ignore the malformed name safely, and set 1 new cookie.
+    let mut bloated = jar
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>();
+    bloated.push("__Host-mcpgw_flow.0123456789abcdef0123456789abcdef=v1".to_owned());
+    bloated.push("__Host-mcpgw_flow.fedcba9876543210fedcba9876543210=v2".to_owned());
+    bloated.push("__Host-mcpgw_flow.not-hex-name=v3".to_owned());
+    let bloated_hdr = bloated.join("; ");
+    let r_bloat = http_req(
+        gw.mcp_addr,
+        "GET",
+        &mk_auth_path("st-bloat"),
+        &[("Host", MCP_HOST), ("Cookie", &bloated_hdr)],
+        b"",
+    )
+    .await;
+    assert_eq!(r_bloat.status, 303);
+    let bloat_sc = r_bloat.all_headers("set-cookie");
+    let cleared_count = bloat_sc.iter().filter(|h| h.contains("Max-Age=0")).count();
+    assert_eq!(
+        cleared_count, 3,
+        "6 existing valid flow cookies -> must clear 3 excess (leaving 3 + 1 new = 4): {bloat_sc:?}"
+    );
+    assert!(
+        bloat_sc.iter().all(|h| !h.contains("not-hex-name")),
+        "malformed cookie name must never be reflected into Set-Cookie"
+    );
+
+    // Wait for flow 6 (`tv_login_ttl_secs = 2`) to expire.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let jar_hdr = jar
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let flow6_cookie = &all_names[5];
+
+    // Prefetch on expired flow stays side-effect-free (200 OK, no Set-Cookie).
+    let exp_prefetch = http_req(
+        gw.mcp_addr,
+        "GET",
+        &last_poll_loc,
+        &[
+            ("Host", MCP_HOST),
+            ("Cookie", &jar_hdr),
+            ("Sec-Purpose", "prefetch"),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(exp_prefetch.status, 200);
+    assert!(exp_prefetch.all_headers("set-cookie").is_empty());
+
+    // Normal GET on expired flow clears ONLY flow 6's cookie and redirects 303 with access_denied + iss!
+    let exp_get = http_req(
+        gw.mcp_addr,
+        "GET",
+        &last_poll_loc,
+        &[("Host", MCP_HOST), ("Cookie", &jar_hdr)],
+        b"",
+    )
+    .await;
+    assert_eq!(exp_get.status, 303);
+    assert_eq!(exp_get.all_headers("set-cookie").len(), 1);
+    assert!(
+        exp_get
+            .set_cookie_header(flow6_cookie)
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    let q_exp = query_map(exp_get.header("location").unwrap());
+    assert_eq!(
+        q_exp.get("error").map(String::as_str),
+        Some("access_denied")
+    );
+    assert_eq!(q_exp.get("state").map(String::as_str), Some("st-6"));
+    assert_eq!(q_exp.get("iss").map(String::as_str), Some(MCP_ORIGIN));
+
+    gw.stop().await;
+}
+
+// =============================================================================
+// E2E 10: SEC-I03 Per-Credential Parallel Upstream OAuth Cookies Do Not Collide
+// =============================================================================
+
+async fn mock_upstream_oauth_token_handler(body: Bytes) -> Response {
+    let raw = std::str::from_utf8(&body).unwrap_or("");
+    let code = url::form_urlencoded::parse(raw.as_bytes())
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_else(|| "unknown".to_owned());
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        serde_json::to_string(&json!({
+            "access_token": format!("upstream-access-token-for-{code}"),
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": format!("upstream-refresh-token-for-{code}")
+        }))
+        .unwrap(),
+    )
+        .into_response()
+}
+
+#[tokio::test]
+async fn e2e_parallel_upstream_oauth_cookies_do_not_collide() {
+    let tmp = TempDir::new().unwrap();
+    let creds_dir = tmp.path().join("creds");
+    let vault_dir = tmp.path().join("vault");
+    write_creds(&creds_dir);
+
+    let (oauth_as_addr, _as_tx) =
+        spawn_mock_router(Router::new().route("/token", post(mock_upstream_oauth_token_handler)))
+            .await;
+    let (modern_addr, _m_tx) =
+        spawn_mock_router(Router::new().route("/mcp", post(modern_mcp_handler))).await;
+
+    let toml = format!(
+        r#"
+[server]
+mcp_listen = "127.0.0.1:0"
+ui_listen = "127.0.0.1:0"
+
+[storage]
+dir = "{vault}"
+vault_key_file = "storage.key"
+
+[ui]
+public_base_url = "{UI_ORIGIN}"
+operator_token_file = "operator.token"
+
+[mcp]
+public_base_url = "{MCP_ORIGIN}"
+signing_key_file = "signing_v1.key"
+
+[credentials.oauth-alpha]
+type = "oauth_static"
+auth_url = "http://{oauth_as_addr}/authorize"
+token_url = "http://{oauth_as_addr}/token"
+client_id = "alpha-client"
+client_secret_file = "client.secret"
+
+[credentials.oauth-beta]
+type = "oauth_static"
+auth_url = "http://{oauth_as_addr}/authorize"
+token_url = "http://{oauth_as_addr}/token"
+client_id = "beta-client"
+client_secret_file = "client.secret"
+
+[upstreams.alpha-svc]
+url = "http://{modern_addr}/mcp"
+credential = "oauth-alpha"
+
+[upstreams.beta-svc]
+url = "http://{modern_addr}/mcp"
+credential = "oauth-beta"
+
+[clients.assistant]
+client_secret_file = "client.secret"
+redirect_uris = ["{REDIRECT_URI}"]
+
+[endpoints.default]
+path = "/mcp"
+upstreams = ["alpha-svc", "beta-svc"]
+clients = ["assistant"]
+max_concurrent_subscriptions = 8
+"#,
+        vault = vault_dir.display(),
+    );
+
+    let gw = RunningGateway::start(&toml, &creds_dir).await;
+    let admin_sess = gw.login_admin().await;
+    let ui_session_cookie = format!("__Host-mcpgw_session={admin_sess}");
+
+    // Start BOTH upstream OAuth flows concurrently BEFORE completing either one!
+    let start_a = http_req(
+        gw.ui_addr,
+        "POST",
+        "/auth/start/oauth-alpha",
+        &[
+            ("Host", UI_HOST),
+            ("Cookie", &ui_session_cookie),
+            ("Sec-Fetch-Site", "same-origin"),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(start_a.status, 303, "start alpha: {}", start_a.body_str());
+    let (cookie_a_name, cookie_a_val) = start_a.set_cookie_pair().expect("alpha flow cookie");
+    assert_eq!(cookie_a_name, "__Host-mcpgw_oauth_flow.oauth-alpha");
+    let state_a = query_map(start_a.header("location").unwrap())
+        .get("state")
+        .expect("state_a")
+        .clone();
+
+    let start_b = http_req(
+        gw.ui_addr,
+        "POST",
+        "/auth/start/oauth-beta",
+        &[
+            ("Host", UI_HOST),
+            ("Cookie", &ui_session_cookie),
+            ("Sec-Fetch-Site", "same-origin"),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(start_b.status, 303, "start beta: {}", start_b.body_str());
+    let (cookie_b_name, cookie_b_val) = start_b.set_cookie_pair().expect("beta flow cookie");
+    assert_eq!(cookie_b_name, "__Host-mcpgw_oauth_flow.oauth-beta");
+    let state_b = query_map(start_b.header("location").unwrap())
+        .get("state")
+        .expect("state_b")
+        .clone();
+
+    // Browser jar holds session + BOTH per-credential OAuth flow cookies simultaneously!
+    let combined_jar = format!(
+        "{ui_session_cookie}; {cookie_a_name}={cookie_a_val}; {cookie_b_name}={cookie_b_val}"
+    );
+
+    // Complete oauth-alpha first -> clears ONLY oauth-alpha's flow cookie!
+    let cb_a_q = form_encode(&[("code", "code-alpha"), ("state", &state_a)]);
+    let cb_a = http_req(
+        gw.ui_addr,
+        "GET",
+        &format!("/auth/callback/oauth-alpha?{cb_a_q}"),
+        &[("Host", UI_HOST), ("Cookie", &combined_jar)],
+        b"",
+    )
+    .await;
+    assert_eq!(cb_a.status, 303, "callback alpha: {}", cb_a.body_str());
+    assert_eq!(cb_a.header("location"), Some("/?notice=connected"));
+    assert!(
+        cb_a.set_cookie_header(&cookie_a_name)
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    assert!(
+        cb_a.set_cookie_header(&cookie_b_name).is_none(),
+        "completing oauth-alpha must NOT clear oauth-beta's cookie"
+    );
+
+    // Complete oauth-beta second -> succeeds using its intact per-credential flow cookie!
+    let jar_after_a = format!("{ui_session_cookie}; {cookie_b_name}={cookie_b_val}");
+    let cb_b_q = form_encode(&[("code", "code-beta"), ("state", &state_b)]);
+    let cb_b = http_req(
+        gw.ui_addr,
+        "GET",
+        &format!("/auth/callback/oauth-beta?{cb_b_q}"),
+        &[("Host", UI_HOST), ("Cookie", &jar_after_a)],
+        b"",
+    )
+    .await;
+    assert_eq!(cb_b.status, 303, "callback beta: {}", cb_b.body_str());
+    assert_eq!(cb_b.header("location"), Some("/?notice=connected"));
+    assert!(
+        cb_b.set_cookie_header(&cookie_b_name)
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+
+    // Verify BOTH credentials are now Active in /api/status.
+    let status = http_req(
+        gw.ui_addr,
+        "GET",
+        "/api/status",
+        &[("Host", UI_HOST), ("Cookie", &ui_session_cookie)],
+        b"",
+    )
+    .await;
+    assert_eq!(status.status, 200);
+    let creds = status.json()["credentials"].as_array().unwrap().clone();
+    assert_eq!(creds.len(), 2);
+    for c in &creds {
+        assert_eq!(c["state"], json!("active"), "credential not active: {c}");
+    }
+
+    gw.stop().await;
+}
+
+// =============================================================================
+// E2E 11: SEC-L09 Operator Login Rate Limiting Returns 429 + Retry-After
+// =============================================================================
+
+#[tokio::test]
+async fn e2e_operator_login_rate_limiting_returns_429_with_retry_after() {
+    let tmp = TempDir::new().unwrap();
+    let creds_dir = tmp.path().join("creds");
+    let vault_dir = tmp.path().join("vault");
+    write_creds(&creds_dir);
+
+    let (modern_addr, _m_tx) =
+        spawn_mock_router(Router::new().route("/mcp", post(modern_mcp_handler))).await;
+    let toml = base_gateway_toml(
+        &vault_dir,
+        &format!("http://{modern_addr}/mcp"),
+        &format!("http://{modern_addr}/mcp"),
+    );
+    let gw = RunningGateway::start(&toml, &creds_dir).await;
+
+    let wrong_body = form_encode(&[("token", "wrong-operator-token-000000000000000000000")]);
+    for attempt in 1..=gateway_auth::MAX_OP_AUTH_FAILURES {
+        let resp = http_req(
+            gw.ui_addr,
+            "POST",
+            "/login",
+            &[
+                ("Host", UI_HOST),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("Content-Type", "application/x-www-form-urlencoded"),
+            ],
+            wrong_body.as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            resp.status, 401,
+            "failed attempt {attempt} before lockout should return 401"
+        );
+    }
+
+    // Next POST /login MUST return 429 Too Many Requests + Retry-After header + friendly error!
+    let limited_login = http_req(
+        gw.ui_addr,
+        "POST",
+        "/login",
+        &[
+            ("Host", UI_HOST),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ],
+        wrong_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(limited_login.status, 429);
+    let retry_after: u64 = limited_login
+        .header("retry-after")
+        .expect("Retry-After header on 429 /login")
+        .parse()
+        .expect("numeric Retry-After");
+    assert!(
+        (1..=gateway_auth::OP_AUTH_COOLDOWN_SECS).contains(&retry_after),
+        "unexpected Retry-After: {retry_after}"
+    );
+    assert!(
+        limited_login
+            .body_str()
+            .contains("Too many failed login attempts"),
+        "expected friendly throttle message, got: {}",
+        limited_login.body_str()
+    );
+
+    // Bearer auth to GET /api/status during cooldown MUST ALSO return 429 + Retry-After!
+    let limited_api = http_req(
+        gw.ui_addr,
+        "GET",
+        "/api/status",
+        &[
+            ("Host", UI_HOST),
+            ("Authorization", &format!("Bearer {OPERATOR_TOKEN}")),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(limited_api.status, 429);
+    let api_retry: u64 = limited_api
+        .header("retry-after")
+        .expect("Retry-After header on 429 /api/status")
+        .parse()
+        .expect("numeric Retry-After");
+    assert!((1..=gateway_auth::OP_AUTH_COOLDOWN_SECS).contains(&api_retry));
+    assert_eq!(limited_api.json()["error"], json!("rate_limited"));
+
     gw.stop().await;
 }

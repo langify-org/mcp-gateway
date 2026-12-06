@@ -7,7 +7,9 @@ use gateway_core::{CleanPath, Parsed, PublicBaseUrl, SecretPath, UpstreamId};
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::refined::{CredentialId, OutboundUrl, RedirectUrl, callback_url, canonical_sha256};
+use crate::refined::{
+    CredentialId, OutboundUrl, UpstreamCallbackUrl, callback_url, canonical_sha256,
+};
 use crate::secret::{
     ExtraHeader, OAuthClient, Secret, SecretError, Static, VaultKey, parse_vault_key,
     read_secret_file, read_secret_text,
@@ -38,29 +40,44 @@ const FORBIDDEN_STRUCTURAL_HEADERS: &[&str] = &[
     "trailer",
     "transfer-encoding",
     "upgrade",
+    "forwarded",
 ];
 
-/// Auth-bearing header names forbidden in plaintext `upstreams.<id>.extra_headers`
-/// (must use `[credentials.<id>]` or `extra_header_files` instead).
-const FORBIDDEN_PLAINTEXT_AUTH_HEADERS: &[&str] = &[
-    "authorization",
-    "proxy-authorization",
+/// Case-insensitive substrings identifying sensitive or credential-bearing header names
+/// forbidden in plaintext `upstreams.<id>.extra_headers` (operators must use
+/// `[credentials.<id>]` or `upstreams.<id>.extra_header_files` instead).
+const FORBIDDEN_PLAINTEXT_SENSITIVE_SUBSTRINGS: &[&str] = &[
+    "key",
+    "token",
+    "secret",
+    "auth",
+    "password",
     "cookie",
-    "x-api-key",
-    "api-key",
-    "x-auth-token",
-    "x-access-token",
-    "x-api-token",
+    "credential",
+    "bearer",
+    "session",
+    "signature",
 ];
+
+fn is_forbidden_structural_header(header_name: &str) -> bool {
+    let lower = header_name.to_ascii_lowercase();
+    FORBIDDEN_STRUCTURAL_HEADERS.contains(&lower.as_str()) || lower.starts_with("x-forwarded-")
+}
 
 /// Returns `true` if `header_name` (matched ASCII case-insensitively) is forbidden in
-/// plaintext `extra_headers` (hop-by-hop, structural, or auth-bearing headers).
+/// plaintext `extra_headers`: hop-by-hop, structural (`host`, `forwarded`, `x-forwarded-*`),
+/// or any header name containing a sensitive/auth-bearing substring (`key`, `token`, `secret`,
+/// `auth`, `password`, `cookie`, `credential`, `bearer`, `session`, `signature`).
+///
+/// Operators supplying secret headers must use `[credentials.<id>]` or `extra_header_files`.
 #[must_use]
 pub fn is_forbidden_plaintext_header(header_name: &str) -> bool {
-    FORBIDDEN_STRUCTURAL_HEADERS
-        .iter()
-        .chain(FORBIDDEN_PLAINTEXT_AUTH_HEADERS.iter())
-        .any(|&h| h.eq_ignore_ascii_case(header_name))
+    let lower = header_name.to_ascii_lowercase();
+    FORBIDDEN_STRUCTURAL_HEADERS.contains(&lower.as_str())
+        || lower.starts_with("x-forwarded-")
+        || FORBIDDEN_PLAINTEXT_SENSITIVE_SUBSTRINGS
+            .iter()
+            .any(|&sub| lower.contains(sub))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -262,7 +279,7 @@ pub struct OAuthCommon {
     pub auth_server: Option<OutboundUrl>,
     pub resource: Option<OutboundUrl>,
     pub scopes: Vec<String>,
-    pub redirect_uri: Option<RedirectUrl>,
+    pub redirect_uri: Option<UpstreamCallbackUrl>,
     pub extra_auth_params: BTreeMap<String, String>,
     #[serde(flatten, skip_serializing)]
     _deny_unknown: DenyUnknown,
@@ -298,7 +315,11 @@ impl OAuthCommon {
     }
 
     #[must_use]
-    pub fn effective_redirect_uri(&self, base: &PublicBaseUrl, id: &CredentialId) -> RedirectUrl {
+    pub fn effective_redirect_uri(
+        &self,
+        base: &PublicBaseUrl,
+        id: &CredentialId,
+    ) -> UpstreamCallbackUrl {
         self.redirect_uri
             .clone()
             .unwrap_or_else(|| callback_url(base, id))
@@ -372,9 +393,14 @@ impl<P: Phase> CredentialSpec<P> {
                 &'a str,
                 bool,
                 &'a OAuthCommon,
-                RedirectUrl,
+                UpstreamCallbackUrl,
             ),
-            OAuthDcr(&'a CredentialId, &'a str, &'a OAuthCommon, RedirectUrl),
+            OAuthDcr(
+                &'a CredentialId,
+                &'a str,
+                &'a OAuthCommon,
+                UpstreamCallbackUrl,
+            ),
         }
         let input = match self {
             Self::Static(s) => Input::Static(id, s.header.as_str(), s.effective_prefix()),
@@ -598,7 +624,7 @@ impl VaultSpec<Parsed> {
                         &format!("credentials.{id}.token_file"),
                     )?;
                     ensure(
-                        !FORBIDDEN_STRUCTURAL_HEADERS.contains(&st.header.as_str()),
+                        !is_forbidden_structural_header(st.header.as_str()),
                         format!("credentials.{id}: forbidden header"),
                     )?;
                     HeaderValue::from_str(&format!("{}x", st.effective_prefix())).map_err(
@@ -686,7 +712,10 @@ impl VaultSpec<Parsed> {
                     || inject_hdr.as_ref().is_some_and(|ih| ih == name);
                 ensure(
                     !bad,
-                    format!("upstreams.{uid}: forbidden plaintext extra_header '{name}'"),
+                    format!(
+                        "upstreams.{uid}: forbidden plaintext extra_header '{name}' \
+                         (use [credentials.<id>] or upstreams.{uid}.extra_header_files instead)"
+                    ),
                 )?;
                 ensure(
                     seen_headers.insert(name.as_str().to_owned()),
@@ -702,7 +731,7 @@ impl VaultSpec<Parsed> {
                     path.as_path(),
                     &format!("upstreams.{uid}.extra_header_files.{k}"),
                 )?;
-                let bad = FORBIDDEN_STRUCTURAL_HEADERS.contains(&name.as_str())
+                let bad = is_forbidden_structural_header(name.as_str())
                     || inject_hdr.as_ref().is_some_and(|ih| ih == name);
                 ensure(
                     !bad,
@@ -776,16 +805,38 @@ impl VaultSpec<Parsed> {
         self.validate(creds_dir)?;
         load_secrets(&self, creds_dir)
     }
+
+    pub(crate) fn load_config(
+        &self,
+        creds_dir: Option<&Path>,
+    ) -> Result<LoadedConfig, ConfigError> {
+        self.validate(creds_dir)?;
+        let (credentials, upstreams) = load_credentials_and_upstreams(self, creds_dir)?;
+        Ok(LoadedConfig {
+            runtime: self.runtime.clone(),
+            callback_base_url: self.callback_base_url.clone(),
+            credentials,
+            upstreams,
+        })
+    }
 }
 
-fn load_secrets(
+pub(crate) struct LoadedConfig {
+    pub(crate) runtime: RuntimeSpec,
+    pub(crate) callback_base_url: PublicBaseUrl,
+    pub(crate) credentials: BTreeMap<CredentialId, CredentialSpec<Loaded>>,
+    pub(crate) upstreams: BTreeMap<UpstreamId, UpstreamSpec<Loaded>>,
+}
+
+type LoadedCredsAndUpstreams = (
+    BTreeMap<CredentialId, CredentialSpec<Loaded>>,
+    BTreeMap<UpstreamId, UpstreamSpec<Loaded>>,
+);
+
+fn load_credentials_and_upstreams(
     parsed: &VaultSpec<Parsed>,
     dir: Option<&Path>,
-) -> Result<VaultSpec<Loaded>, ConfigError> {
-    let raw_key = read_secret_file(&parsed.storage.vault_key_file, dir)
-        .map_err(sec_err("storage.vault_key_file"))?;
-    let vault_key = parse_vault_key(&raw_key).map_err(sec_err("storage.vault_key_file"))?;
-
+) -> Result<LoadedCredsAndUpstreams, ConfigError> {
     let mut credentials = BTreeMap::new();
     for (id, cred) in &parsed.credentials {
         let loaded = match cred {
@@ -851,6 +902,18 @@ fn load_secrets(
             },
         );
     }
+
+    Ok((credentials, upstreams))
+}
+
+fn load_secrets(
+    parsed: &VaultSpec<Parsed>,
+    dir: Option<&Path>,
+) -> Result<VaultSpec<Loaded>, ConfigError> {
+    let raw_key = read_secret_file(&parsed.storage.vault_key_file, dir)
+        .map_err(sec_err("storage.vault_key_file"))?;
+    let vault_key = parse_vault_key(&raw_key).map_err(sec_err("storage.vault_key_file"))?;
+    let (credentials, upstreams) = load_credentials_and_upstreams(parsed, dir)?;
 
     Ok(VaultSpec {
         runtime: parsed.runtime.clone(),
@@ -1131,12 +1194,13 @@ url = "https://open.example.com/mcp"
             .rpc_header_timeout_secs = Some(0);
         assert!(s.validate(None).is_err());
 
-        // Upstream URLs with query strings are rejected.
-        let mut s = sample();
-        let uid = UpstreamId::parse("static-svc").unwrap();
-        s.upstreams.get_mut(&uid).unwrap().url =
-            OutboundUrl::parse("https://static.example.com/api?tenant=1").unwrap();
-        assert!(s.validate(None).is_err());
+        // Upstream URLs with query strings are rejected at parse/deserialize time by OutboundUrl.
+        assert!(OutboundUrl::parse("https://static.example.com/api?tenant=1").is_err());
+        let with_query = SAMPLE_TOML.replace(
+            "url = \"https://static.example.com/api\"",
+            "url = \"https://static.example.com/api?tenant=1\"",
+        );
+        assert!(toml::from_str::<VaultSpec<Parsed>>(&with_query).is_err());
 
         // Unknown credential reference is rejected.
         let mut s = sample();
@@ -1216,5 +1280,123 @@ url = "https://open.example.com/mcp"
                 "upstreams.public-docs.extra_header_files.X-Api-Key",
             ]
         );
+    }
+
+    #[test]
+    fn sec_l08_forbidden_plaintext_headers_reject_sensitive_substrings_and_allow_header_files() {
+        // Sensitive vendor/custom header names MUST be rejected in plaintext extra_headers
+        // (with guidance pointing to extra_header_files), while allowed in extra_header_files.
+        let sensitive_custom = [
+            "X-Goog-Api-Key",
+            "Private-Token",
+            "Ocp-Apim-Subscription-Key",
+            "X-Session-Id",
+            "X-Signature",
+            "X-Webhook-Secret",
+            "X-Custom-Auth",
+            "X-DB-Password",
+            "X-Client-Credential",
+            "X-Bearer-Hint",
+            "X-Cookie-Override",
+        ];
+
+        for hdr in sensitive_custom {
+            assert!(
+                is_forbidden_plaintext_header(hdr),
+                "is_forbidden_plaintext_header must reject {hdr}"
+            );
+            assert!(
+                is_forbidden_plaintext_header(&hdr.to_ascii_lowercase()),
+                "lowercase match must reject {hdr}"
+            );
+            assert!(
+                is_forbidden_plaintext_header(&hdr.to_ascii_uppercase()),
+                "uppercase match must reject {hdr}"
+            );
+
+            // Rejected in plaintext extra_headers with error pointing to extra_header_files.
+            let mut s = sample();
+            let uid = UpstreamId::parse("public-docs").unwrap();
+            s.upstreams
+                .get_mut(&uid)
+                .unwrap()
+                .extra_headers
+                .insert(hdr.into(), "plaintext-value".into());
+            let err = s
+                .validate(None)
+                .expect_err(&format!("plaintext extra_headers must reject {hdr}"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("extra_header_files"),
+                "rejection for {hdr} must direct users to extra_header_files, got: {msg}"
+            );
+
+            // Allowed in extra_header_files (secret loaded from file).
+            let mut s_file = sample();
+            s_file
+                .upstreams
+                .get_mut(&uid)
+                .unwrap()
+                .extra_header_files
+                .insert(hdr.into(), SecretPath::new("custom.secret").unwrap());
+            s_file.validate(None).unwrap_or_else(|e| {
+                panic!("extra_header_files must allow {hdr}, got error: {e}");
+            });
+        }
+
+        // Hop-by-hop, Host, Forwarded, and X-Forwarded-* MUST be rejected in BOTH
+        // plaintext extra_headers AND extra_header_files.
+        for structural in [
+            "Host",
+            "Connection",
+            "Transfer-Encoding",
+            "Forwarded",
+            "X-Forwarded-For",
+            "X-Forwarded-Host",
+            "X-Forwarded-Proto",
+        ] {
+            assert!(is_forbidden_plaintext_header(structural));
+
+            let mut s_plain = sample();
+            let uid = UpstreamId::parse("public-docs").unwrap();
+            s_plain
+                .upstreams
+                .get_mut(&uid)
+                .unwrap()
+                .extra_headers
+                .insert(structural.into(), "v".into());
+            assert!(
+                s_plain.validate(None).is_err(),
+                "extra_headers must reject structural header {structural}"
+            );
+
+            let mut s_file = sample();
+            s_file
+                .upstreams
+                .get_mut(&uid)
+                .unwrap()
+                .extra_header_files
+                .insert(structural.into(), SecretPath::new("s.txt").unwrap());
+            assert!(
+                s_file.validate(None).is_err(),
+                "extra_header_files must reject structural header {structural}"
+            );
+        }
+
+        // Benign non-sensitive headers remain allowed in plaintext extra_headers,
+        // and non-ASCII inputs never panic.
+        for ok in [
+            "X-Gateway-Service",
+            "X-Env",
+            "X-Tenant-Id",
+            "Accept-Language",
+            "User-Agent",
+        ] {
+            assert!(
+                !is_forbidden_plaintext_header(ok),
+                "benign header {ok} must remain allowed"
+            );
+        }
+        assert!(!is_forbidden_plaintext_header("日本語ヘッダー"));
     }
 }

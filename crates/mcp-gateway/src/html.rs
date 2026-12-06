@@ -28,15 +28,15 @@ pub fn page(title: &str, body: Markup) -> Markup {
     page_with_refresh(title, None, body)
 }
 
-pub fn page_with_refresh(title: &str, refresh_secs: Option<u64>, body: Markup) -> Markup {
+pub fn page_with_refresh(title: &str, refresh: Option<(u64, &str)>, body: Markup) -> Markup {
     html! {
         (DOCTYPE)
         html lang="en" {
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
-                @if let Some(secs) = refresh_secs {
-                    meta http-equiv="refresh" content=(secs);
+                @if let Some((secs, url)) = refresh {
+                    meta http-equiv="refresh" content=(format!("{secs};url={url}"));
                 }
                 title { (title) }
                 style { (PreEscaped(STYLE)) }

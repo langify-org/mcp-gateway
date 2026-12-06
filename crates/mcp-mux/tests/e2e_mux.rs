@@ -363,16 +363,11 @@ async fn headers_canonical_base64_duplicates_mcp_param_scoping_and_exact_error_c
                     })))))
                     .await
                     .unwrap();
-                    tx.send(Ok(Frame::data(format_sse_json(&json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "resultType": "complete",
-                            "_meta": { META_SUBSCRIPTION_ID: id }
-                        }
-                    })))))
-                    .await
-                    .unwrap();
+                    // Keep channel alive until client drops the subscription stream.
+                    let _keep = tokio::spawn(async move {
+                        let _hold = tx;
+                        std::future::pending::<()>().await;
+                    });
                     let (b, _, _) = stream_body_with_drop_signal(rx);
                     Ok(Response::builder()
                         .status(StatusCode::OK)
@@ -434,7 +429,9 @@ async fn headers_canonical_base64_duplicates_mcp_param_scoping_and_exact_error_c
         .insert("mcp-param-secret-hint", "do-not-broadcast".parse().unwrap());
     let sub_resp = mux.handle(&caller, r_sub).await;
     assert_eq!(sub_resp.status(), StatusCode::OK);
-    let _ = read_body_bytes(sub_resp.into_body()).await;
+    let mut sub_body = sub_resp.into_body();
+    let _ack = sub_body.frame().await.unwrap().unwrap();
+    drop(sub_body);
 
     let recorded = seen_headers.lock().unwrap().clone();
     assert_eq!(recorded.len(), 4);
@@ -2439,6 +2436,8 @@ async fn cancel_multimap_duplicate_ids_grant_isolation_and_snapshot_reload() {
     let seen_calls_c = Arc::clone(&seen_call_ids);
     let cancelled_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
     let cancelled_c = Arc::clone(&cancelled_ids);
+    let two_cancelled = Arc::new(Notify::new());
+    let two_cancelled_c = Arc::clone(&two_cancelled);
     let two_started = Arc::new(Notify::new());
     let two_started_c = Arc::clone(&two_started);
     let release = Arc::new(Notify::new());
@@ -2447,15 +2446,21 @@ async fn cancel_multimap_duplicate_ids_grant_isolation_and_snapshot_reload() {
     let transport = MockTransport::new().with_upstream("slow", move |req| {
         let sc = Arc::clone(&seen_calls_c);
         let cc = Arc::clone(&cancelled_c);
+        let tc = Arc::clone(&two_cancelled_c);
         let ts = Arc::clone(&two_started_c);
         let rel = Arc::clone(&release_c);
         async move {
             let body: Value =
                 serde_json::from_slice(&read_body_bytes(req.into_body()).await).unwrap();
             if body["method"] == "notifications/cancelled" {
-                cc.lock()
-                    .unwrap()
-                    .push(body["params"]["requestId"].as_u64().unwrap());
+                let len = {
+                    let mut g = cc.lock().unwrap();
+                    g.push(body["params"]["requestId"].as_u64().unwrap());
+                    g.len()
+                };
+                if len >= 2 {
+                    tc.notify_waiters();
+                }
                 return Ok(Response::builder()
                     .status(StatusCode::ACCEPTED)
                     .body(empty_body())
@@ -2611,6 +2616,10 @@ async fn cancel_multimap_duplicate_ids_grant_isolation_and_snapshot_reload() {
     assert_eq!(st4, StatusCode::REQUEST_TIMEOUT);
     assert_eq!(c3["error"]["code"], ERR_REQUEST_CANCELLED);
     assert_eq!(c4["error"]["code"], ERR_REQUEST_CANCELLED);
+    // Cancel notifications are forwarded asynchronously (MIN-02); wait deterministically for both.
+    while cancelled_ids.lock().unwrap().len() < 2 {
+        two_cancelled.notified().await;
+    }
     let mut forwarded = cancelled_ids.lock().unwrap().clone();
     forwarded.sort_unstable();
     let mut expected = second_pair;
@@ -2947,4 +2956,1586 @@ async fn cursor_cycle_sse_overflow_autoprobe_non_downgrade_and_joinset_drop() {
         None,
     ))
     .await;
+}
+
+// ============================================================================
+// 11. MAJ-01: Empty SSE `data:` priming events across dispatch_one & subscriptions
+// ============================================================================
+
+#[tokio::test]
+async fn maj01_empty_sse_priming_events_skipped_in_dispatch_one_and_subscriptions() {
+    let transport = MockTransport::new()
+        .with_upstream("prime", |req| async move {
+            let body: Value =
+                serde_json::from_slice(&read_body_bytes(req.into_body()).await).unwrap();
+            let up_id = body["id"].clone();
+            let name = body["params"]["name"].as_str().unwrap().to_owned();
+            let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(16);
+            match name.as_str() {
+                "with_priming" => {
+                    // Empty SSE priming event `id: 1\ndata:\n\n` BEFORE notifications + final result!
+                    let _ = tx
+                        .send(Ok(Frame::data(Bytes::from_static(b"id: 1\ndata:\n\n"))))
+                        .await;
+                    let _ = tx
+                        .send(Ok(Frame::data(format_sse_json(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/progress",
+                            "params": { "progressToken": "tok", "progress": 50 }
+                        })))))
+                        .await;
+                    // Another priming event mid-stream!
+                    let _ = tx
+                        .send(Ok(Frame::data(Bytes::from_static(b"id: 2\ndata: \n\n"))))
+                        .await;
+                    let _ = tx
+                        .send(Ok(Frame::data(format_sse_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": up_id,
+                            "result": {
+                                "resultType": "complete",
+                                "content": [{ "type": "text", "text": "primed-ok" }]
+                            }
+                        })))))
+                        .await;
+                }
+                "invalid_json" => {
+                    let _ = tx
+                        .send(Ok(Frame::data(Bytes::from_static(b"data: {not-valid\n\n"))))
+                        .await;
+                }
+                other => panic!("unexpected tool {other}"),
+            }
+            drop(tx);
+            let (b, _, _) = stream_body_with_drop_signal(rx);
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(b)
+                .unwrap())
+        })
+        .with_stream("prime", |_req| async move {
+            let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(16);
+            // Send priming event BEFORE notifications/subscriptions/acknowledged!
+            let _ = tx
+                .send(Ok(Frame::data(Bytes::from_static(b"id: 1\ndata:\n\n"))))
+                .await;
+            let _ = tx
+                .send(Ok(Frame::data(format_sse_json(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/subscriptions/acknowledged",
+                    "params": { "notifications": { "toolsListChanged": true } }
+                })))))
+                .await;
+            // Mid-stream priming event followed by real notification
+            let _ = tx
+                .send(Ok(Frame::data(Bytes::from_static(b"id: 2\ndata:\n\n"))))
+                .await;
+            let _ = tx
+                .send(Ok(Frame::data(format_sse_json(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/tools/list_changed"
+                })))))
+                .await;
+            // Keep open until client drops.
+            tokio::spawn(async move {
+                let _hold = tx;
+                std::future::pending::<()>().await;
+            });
+            let (b, _, _) = stream_body_with_drop_signal(rx);
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(b)
+                .unwrap())
+        });
+
+    let mux = McpMux::new([spec_2026("prime")], transport);
+    let caller = ctx(0x11);
+
+    // 1. tools/call SSE with `id: 1\ndata:\n\n` priming events succeeds cleanly!
+    let resp = mux
+        .handle(
+            &caller,
+            req_2026(
+                "tools/call",
+                json!("prime-call-1"),
+                json!({ "name": "prime__with_priming" }),
+                Some("prime__with_priming"),
+            ),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = read_body_bytes(resp.into_body()).await;
+    let mut parser = SseParser::new(1024 * 1024);
+    let evs: Vec<Value> = parser
+        .push(&raw)
+        .unwrap()
+        .into_iter()
+        .map(|e| serde_json::from_str(&e.data).unwrap())
+        .collect();
+    assert_eq!(evs.len(), 2, "got {evs:#?}");
+    assert_eq!(evs[0]["method"], "notifications/progress");
+    assert_eq!(evs[1]["id"], "prime-call-1");
+    assert_eq!(evs[1]["result"]["content"][0]["text"], "primed-ok");
+
+    // 2. Non-empty invalid JSON STILL terminates cleanly with -32603!
+    let bad_resp = mux
+        .handle(
+            &caller,
+            req_2026(
+                "tools/call",
+                json!("prime-bad-1"),
+                json!({ "name": "prime__invalid_json" }),
+                Some("prime__invalid_json"),
+            ),
+        )
+        .await;
+    let raw_bad = read_body_bytes(bad_resp.into_body()).await;
+    let mut p_bad = SseParser::new(1024 * 1024);
+    let bad_evs: Vec<Value> = p_bad
+        .push(&raw_bad)
+        .unwrap()
+        .into_iter()
+        .map(|e| serde_json::from_str(&e.data).unwrap())
+        .collect();
+    assert_eq!(bad_evs.len(), 1);
+    assert_eq!(bad_evs[0]["id"], "prime-bad-1");
+    assert_eq!(bad_evs[0]["error"]["code"], ERR_INTERNAL_ERROR);
+
+    // 3. subscriptions/listen skips priming events before ack AND mid-stream!
+    let sub_resp = mux
+        .handle(
+            &caller,
+            req_2026(
+                "subscriptions/listen",
+                json!("prime-sub-1"),
+                json!({ "notifications": { "toolsListChanged": true } }),
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(sub_resp.status(), StatusCode::OK);
+    let mut sub_body = sub_resp.into_body();
+    let mut p_sub = SseParser::new(1024 * 1024);
+    let mut sub_evs = Vec::new();
+    while sub_evs.len() < 2 {
+        let data = sub_body
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        for ev in p_sub.push(&data).unwrap() {
+            sub_evs.push(serde_json::from_str::<Value>(&ev.data).unwrap());
+        }
+    }
+    assert_eq!(
+        sub_evs[0]["method"],
+        "notifications/subscriptions/acknowledged"
+    );
+    assert_eq!(
+        sub_evs[0]["params"]["notifications"]["toolsListChanged"],
+        true
+    );
+    assert_eq!(sub_evs[1]["method"], "notifications/tools/list_changed");
+    drop(sub_body);
+}
+
+// ============================================================================
+// 12. MAJ-02 + MAJ-03 + SEC-L06 + MIN-04 + MIN-05: Subscription resilience,
+//     graceful complete reconnect, permit drop before open_stream, stability
+//     window, lifetime reconnect cap, target cap, and initial grant_exp timeout
+// ============================================================================
+
+#[tokio::test]
+async fn subscriptions_resilience_clean_complete_permit_release_flapping_targets_and_deadline() {
+    tokio::time::pause();
+
+    // --- Part A (MAJ-03 + MIN-04): Upstream graceful `complete` triggers reconnect +
+    //     recovery list_changed, AND drops old body/permit BEFORE calling open_stream! ---
+    struct PermitBody {
+        rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
+        _permit: tokio::sync::OwnedSemaphorePermit,
+    }
+    impl Body for PermitBody {
+        type Data = Bytes;
+        type Error = std::io::Error;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            self.rx.poll_recv(cx)
+        }
+    }
+
+    let permit_sem = Arc::new(tokio::sync::Semaphore::new(1));
+    let sem_c = Arc::clone(&permit_sem);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+
+    let restart_transport = MockTransport::new().with_stream("restart", move |req| {
+        let sem = Arc::clone(&sem_c);
+        let c = Arc::clone(&calls_c);
+        async move {
+            // MIN-04 proof: ONLY 1 stream_permit exists! If old conn.body wasn't dropped
+            // BEFORE calling open_stream on reconnect, try_acquire_owned() fails!
+            let permit = sem.try_acquire_owned().expect(
+                "MIN-04 violated: old subscription body/permit still held during reconnect!",
+            );
+            let body: Value =
+                serde_json::from_slice(&read_body_bytes(req.into_body()).await).unwrap();
+            let id = body["id"].clone();
+            let attempt = c.fetch_add(1, Ordering::SeqCst) + 1;
+            let (tx, rx) = mpsc::channel(8);
+            tx.send(Ok(Frame::data(format_sse_json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/subscriptions/acknowledged",
+                "params": { "notifications": { "toolsListChanged": true } }
+            })))))
+            .await
+            .unwrap();
+            if attempt == 1 {
+                // Graceful restart: upstream emits SubscriptionsListenResult { resultType: "complete" }!
+                tx.send(Ok(Frame::data(format_sse_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "resultType": "complete",
+                        "_meta": { META_SUBSCRIPTION_ID: id }
+                    }
+                })))))
+                .await
+                .unwrap();
+                drop(tx);
+            } else {
+                // Restarted upstream sends a live notification and stays open.
+                tx.send(Ok(Frame::data(format_sse_json(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/tools/list_changed",
+                    "params": { "_meta": { "afterRestart": true } }
+                })))))
+                .await
+                .unwrap();
+                tokio::spawn(async move {
+                    let _hold = tx;
+                    std::future::pending::<()>().await;
+                });
+            }
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(
+                    PermitBody {
+                        rx,
+                        _permit: permit,
+                    }
+                    .boxed_unsync(),
+                )
+                .unwrap())
+        }
+    });
+
+    let restart_mux = McpMux::with_config(
+        [spec_2026("restart")],
+        restart_transport,
+        McpMuxConfig {
+            subscription_reconnect_base_backoff: Duration::from_millis(10),
+            subscription_reconnect_max_backoff: Duration::from_millis(50),
+            ..McpMuxConfig::default()
+        },
+    );
+
+    let resp = restart_mux
+        .handle(
+            &ctx(0x21),
+            req_2026(
+                "subscriptions/listen",
+                json!("sub-restart"),
+                json!({ "notifications": { "toolsListChanged": true } }),
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let mut parser = SseParser::new(1024 * 1024);
+    let mut evs = Vec::new();
+    while evs.len() < 3 {
+        let data = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        for ev in parser.push(&data).unwrap() {
+            evs.push(serde_json::from_str::<Value>(&ev.data).unwrap());
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(evs[0]["method"], "notifications/subscriptions/acknowledged");
+    // Event 1: synthesized recovery tools/list_changed upon reconnect after CleanComplete!
+    assert_eq!(evs[1]["method"], "notifications/tools/list_changed");
+    assert_eq!(
+        evs[1]["params"]["_meta"][META_SUBSCRIPTION_ID],
+        "sub-restart"
+    );
+    // Event 2: live notification from restarted upstream!
+    assert_eq!(evs[2]["method"], "notifications/tools/list_changed");
+    assert_eq!(evs[2]["params"]["_meta"]["afterRestart"], true);
+    drop(body);
+
+    // --- Part B (MAJ-02 rapid flapper): connects, acks, drops immediately (< stability window)
+    //     -> consecutive counter does NOT reset -> hits PermanentFailure (-32603)! ---
+    let flap_calls = Arc::new(AtomicUsize::new(0));
+    let fc = Arc::clone(&flap_calls);
+    let rapid_flap_mux = McpMux::with_config(
+        [spec_2026("flap")],
+        MockTransport::new().with_stream("flap", move |_req| {
+            let c = Arc::clone(&fc);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = mpsc::channel(4);
+                tx.send(Ok(Frame::data(format_sse_json(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/subscriptions/acknowledged",
+                    "params": { "notifications": { "toolsListChanged": true } }
+                })))))
+                .await
+                .unwrap();
+                // Immediately drop after ack (< 60s stability window)!
+                drop(tx);
+                let (b, _, _) = stream_body_with_drop_signal(rx);
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(b)
+                    .unwrap())
+            }
+        }),
+        McpMuxConfig {
+            subscription_max_reconnect_attempts: 3,
+            subscription_reconnect_stability_window: Duration::from_secs(60),
+            subscription_max_total_reconnects: 20,
+            subscription_reconnect_base_backoff: Duration::from_millis(10),
+            subscription_reconnect_max_backoff: Duration::from_millis(50),
+            ..McpMuxConfig::default()
+        },
+    );
+    let flap_resp = rapid_flap_mux
+        .handle(
+            &ctx(0x22),
+            req_2026(
+                "subscriptions/listen",
+                json!("sub-rapid-flap"),
+                json!({ "notifications": { "toolsListChanged": true } }),
+                None,
+            ),
+        )
+        .await;
+    let raw = read_body_bytes(flap_resp.into_body()).await;
+    let mut pf = SseParser::new(1024 * 1024);
+    let fevs: Vec<Value> = pf
+        .push(&raw)
+        .unwrap()
+        .into_iter()
+        .map(|e| serde_json::from_str(&e.data).unwrap())
+        .collect();
+    // 1 initial connect + 3 consecutive unstable reconnects = 4 total connects, then PermanentFailure!
+    assert_eq!(flap_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(fevs.last().unwrap()["id"], "sub-rapid-flap");
+    assert_eq!(fevs.last().unwrap()["error"]["code"], ERR_INTERNAL_ERROR);
+
+    // --- Part C (MAJ-02 + SEC-L06 slow flapper): stays alive PAST stability window, then drops
+    //     -> consecutive counter resets, but cumulative `subscription_max_total_reconnects` stops it! ---
+    let slow_flap_calls = Arc::new(AtomicUsize::new(0));
+    let sfc = Arc::clone(&slow_flap_calls);
+    let slow_flap_mux = McpMux::with_config(
+        [spec_2026("slowflap")],
+        MockTransport::new().with_stream("slowflap", move |_req| {
+            let c = Arc::clone(&sfc);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = mpsc::channel(4);
+                tx.send(Ok(Frame::data(format_sse_json(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/subscriptions/acknowledged",
+                    "params": { "notifications": { "toolsListChanged": true } }
+                })))))
+                .await
+                .unwrap();
+                // Stay alive for 15s (> 10s stability window), then drop!
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    drop(tx);
+                });
+                let (b, _, _) = stream_body_with_drop_signal(rx);
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(b)
+                    .unwrap())
+            }
+        }),
+        McpMuxConfig {
+            subscription_max_reconnect_attempts: 2,
+            subscription_reconnect_stability_window: Duration::from_secs(10),
+            subscription_max_total_reconnects: 3,
+            subscription_reconnect_base_backoff: Duration::from_millis(10),
+            subscription_reconnect_max_backoff: Duration::from_millis(50),
+            ..McpMuxConfig::default()
+        },
+    );
+    let sf_resp = slow_flap_mux
+        .handle(
+            &ctx(0x23),
+            req_2026(
+                "subscriptions/listen",
+                json!("sub-slow-flap"),
+                json!({ "notifications": { "toolsListChanged": true } }),
+                None,
+            ),
+        )
+        .await;
+    let raw_sf = read_body_bytes(sf_resp.into_body()).await;
+    let mut psf = SseParser::new(1024 * 1024);
+    let sfevs: Vec<Value> = psf
+        .push(&raw_sf)
+        .unwrap()
+        .into_iter()
+        .map(|e| serde_json::from_str(&e.data).unwrap())
+        .collect();
+    // 1 initial + 3 lifetime reconnects = 4 total calls, then PermanentFailure despite >10s uptime each!
+    assert_eq!(slow_flap_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(sfevs.last().unwrap()["id"], "sub-slow-flap");
+    assert_eq!(sfevs.last().unwrap()["error"]["code"], ERR_INTERNAL_ERROR);
+
+    // --- Part D (SEC-L06): max_subscription_targets rejects oversized target lists with -32602! ---
+    let target_cap_mux = McpMux::with_config(
+        [spec_2026("tcap")],
+        MockTransport::new(),
+        McpMuxConfig {
+            max_subscription_targets: 3,
+            ..McpMuxConfig::default()
+        },
+    );
+    let (st, _, err_targets) = read_json(
+        target_cap_mux
+            .handle(
+                &ctx(0x24),
+                req_2026(
+                    "subscriptions/listen",
+                    json!("too-many-targets"),
+                    json!({
+                        "notifications": {
+                            "resourceSubscriptions": [
+                                "x-mcpgw:tcap/file:///1",
+                                "x-mcpgw:tcap/file:///2"
+                            ],
+                            "taskIds": [
+                                "tcap__task1",
+                                "tcap__task2"
+                            ]
+                        }
+                    }),
+                    None,
+                ),
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err_targets["error"]["code"], ERR_INVALID_PARAMS);
+
+    // --- Part E (MIN-05): initial connect/ack bounded by grant_exp (2s < 10s ack_timeout)! ---
+    let (_hold_tx, stall_rx) = mpsc::channel(4);
+    let rx_slot = Arc::new(Mutex::new(Some(stall_rx)));
+    let stall_drop = Arc::new(Mutex::new(None::<(Arc<AtomicBool>, Arc<Notify>)>));
+    let stall_drop_c = Arc::clone(&stall_drop);
+    let stall_started = Arc::new(Notify::new());
+    let stall_started_c = Arc::clone(&stall_started);
+
+    let deadline_mux = McpMux::with_config(
+        [spec_2026("stall")],
+        MockTransport::new().with_stream("stall", move |_req| {
+            let slot = Arc::clone(&rx_slot);
+            let d = Arc::clone(&stall_drop_c);
+            let s = Arc::clone(&stall_started_c);
+            async move {
+                let rx = slot.lock().unwrap().take().unwrap();
+                let (b, dropped, notify) = stream_body_with_drop_signal(rx);
+                *d.lock().unwrap() = Some((dropped, notify));
+                s.notify_one();
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(b)
+                    .unwrap())
+            }
+        }),
+        McpMuxConfig {
+            subscription_ack_timeout: Duration::from_secs(10),
+            ..McpMuxConfig::default()
+        },
+    );
+    let short_grant = CallContext::new(
+        GrantId::from_bytes([0x25; 16]),
+        UnixSecs(1_002),
+        UnixSecs(1_000),
+    ); // Only 2s remaining lifetime!
+    let dmux_c = deadline_mux.clone();
+    let h = tokio::spawn(async move {
+        dmux_c
+            .handle(
+                &short_grant,
+                req_2026(
+                    "subscriptions/listen",
+                    json!("sub-short-grant"),
+                    json!({ "notifications": { "toolsListChanged": true } }),
+                    None,
+                ),
+            )
+            .await
+    });
+    stall_started.notified().await;
+    let (sd, sn) = stall_drop.lock().unwrap().clone().unwrap();
+
+    // Advance ONLY 2s (NOT 10s!) -> grant_deadline expires initial connect/ack phase!
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let resp = h.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    if !sd.load(Ordering::SeqCst) {
+        sn.notified().await;
+    }
+    assert!(sd.load(Ordering::SeqCst));
+    assert_eq!(deadline_mux.runtime().active_subscriptions(), 0);
+    let raw_short = read_body_bytes(resp.into_body()).await;
+    let mut ps = SseParser::new(1024 * 1024);
+    let sevs: Vec<Value> = ps
+        .push(&raw_short)
+        .unwrap()
+        .into_iter()
+        .map(|e| serde_json::from_str(&e.data).unwrap())
+        .collect();
+    assert_eq!(sevs.len(), 2);
+    assert_eq!(
+        sevs[0]["method"],
+        "notifications/subscriptions/acknowledged"
+    );
+    assert_eq!(sevs[1]["result"]["resultType"], "complete");
+}
+
+// ============================================================================
+// 13. SEC-M01: dispatch_one SSE grant_exp / max_rpc_sse_duration / shutdown,
+//     AND per-grant concurrency quotas on fan_out + server/discover
+// ============================================================================
+
+#[tokio::test]
+async fn sec_m01_dispatch_sse_expiry_shutdown_and_fan_out_discover_quotas() {
+    tokio::time::pause();
+
+    // --- Part A: dispatch_one SSE bounded by min(grant_exp, max_rpc_sse_duration) and shutdown ---
+    let make_hanging_sse_mux = |max_sse_dur: Duration| {
+        let drop_slot = Arc::new(Mutex::new(None::<(Arc<AtomicBool>, Arc<Notify>)>));
+        let drop_c = Arc::clone(&drop_slot);
+        let transport = MockTransport::new().with_upstream("long", move |_req| {
+            let ds = Arc::clone(&drop_c);
+            async move {
+                let (tx, rx) = mpsc::channel(8);
+                tx.send(Ok(Frame::data(format_sse_json(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": { "progressToken": "p", "progress": 1 }
+                })))))
+                .await
+                .unwrap();
+                tokio::spawn(async move {
+                    let _hold = tx;
+                    std::future::pending::<()>().await;
+                });
+                let (b, dropped, notify) = stream_body_with_drop_signal(rx);
+                *ds.lock().unwrap() = Some((dropped, notify));
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(b)
+                    .unwrap())
+            }
+        });
+        let mux = McpMux::with_config(
+            [spec_2026("long")],
+            transport,
+            McpMuxConfig {
+                max_rpc_sse_duration: max_sse_dur,
+                ..McpMuxConfig::default()
+            },
+        );
+        (mux, drop_slot)
+    };
+
+    // A1: max_rpc_sse_duration (5s) < grant_exp (3600s) -> terminates at 5s with -32004!
+    let (mux_cap, drop_cap) = make_hanging_sse_mux(Duration::from_secs(5));
+    let resp = mux_cap
+        .handle(
+            &ctx(0x31),
+            req_2026(
+                "tools/call",
+                json!("sse-cap"),
+                json!({ "name": "long__op" }),
+                Some("long__op"),
+            ),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let _progress = body.frame().await.unwrap().unwrap();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let err_frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let mut p = SseParser::new(1024 * 1024);
+    let err_val: Value = serde_json::from_str(&p.push(&err_frame).unwrap()[0].data).unwrap();
+    assert_eq!(err_val["id"], "sse-cap");
+    assert_eq!(err_val["error"]["code"], ERR_UPSTREAM_TIMEOUT);
+    assert!(body.frame().await.is_none());
+    let (d, n) = drop_cap.lock().unwrap().clone().unwrap();
+    if !d.load(Ordering::SeqCst) {
+        n.notified().await;
+    }
+    assert!(d.load(Ordering::SeqCst));
+    assert_eq!(mux_cap.runtime().active_in_flight(), 0);
+
+    // A2: grant_exp (3s) < max_rpc_sse_duration (3600s) -> terminates at 3s with -32004!
+    let (mux_exp, _drop_exp) = make_hanging_sse_mux(Duration::from_secs(3600));
+    let short_ctx = CallContext::new(
+        GrantId::from_bytes([0x32; 16]),
+        UnixSecs(2_003),
+        UnixSecs(2_000),
+    );
+    let resp = mux_exp
+        .handle(
+            &short_ctx,
+            req_2026(
+                "tools/call",
+                json!("sse-exp"),
+                json!({ "name": "long__op" }),
+                Some("long__op"),
+            ),
+        )
+        .await;
+    let mut body = resp.into_body();
+    let _progress = body.frame().await.unwrap().unwrap();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let err_frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let mut p2 = SseParser::new(1024 * 1024);
+    let err_val: Value = serde_json::from_str(&p2.push(&err_frame).unwrap()[0].data).unwrap();
+    assert_eq!(err_val["id"], "sse-exp");
+    assert_eq!(err_val["error"]["code"], ERR_UPSTREAM_TIMEOUT);
+    assert_eq!(mux_exp.runtime().active_in_flight(), 0);
+
+    // A3: runtime.trigger_shutdown() terminates dispatch_one SSE cleanly with -32002!
+    let (mux_shut, _drop_shut) = make_hanging_sse_mux(Duration::from_secs(3600));
+    let resp = mux_shut
+        .handle(
+            &ctx(0x33),
+            req_2026(
+                "tools/call",
+                json!("sse-shut"),
+                json!({ "name": "long__op" }),
+                Some("long__op"),
+            ),
+        )
+        .await;
+    let mut body = resp.into_body();
+    let _progress = body.frame().await.unwrap().unwrap();
+    mux_shut.runtime().trigger_shutdown();
+    let err_frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let mut p3 = SseParser::new(1024 * 1024);
+    let err_val: Value = serde_json::from_str(&p3.push(&err_frame).unwrap()[0].data).unwrap();
+    assert_eq!(err_val["id"], "sse-shut");
+    assert_eq!(err_val["error"]["code"], ERR_UPSTREAM_RETRYABLE);
+    assert_eq!(mux_shut.runtime().active_in_flight(), 0);
+
+    // --- Part B: Per-grant concurrency quota enforced on fan_out AND server/discover ---
+    let started = Arc::new(AtomicUsize::new(0));
+    let started_notify = Arc::new(Notify::new());
+    let gate_open = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(Notify::new());
+    let block_first_two = Arc::new(AtomicBool::new(true));
+
+    let make_handler = |u_name: &'static str| {
+        let st = Arc::clone(&started);
+        let sn = Arc::clone(&started_notify);
+        let go = Arc::clone(&gate_open);
+        let g = Arc::clone(&gate);
+        let blk = Arc::clone(&block_first_two);
+        move |req: UpstreamRequest| {
+            let st = Arc::clone(&st);
+            let sn = Arc::clone(&sn);
+            let go = Arc::clone(&go);
+            let g = Arc::clone(&g);
+            let blk = Arc::clone(&blk);
+            async move {
+                let body: Value =
+                    serde_json::from_slice(&read_body_bytes(req.into_body()).await).unwrap();
+                let id = body["id"].clone();
+                if blk.load(Ordering::SeqCst) {
+                    if st.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
+                        sn.notify_waiters();
+                    }
+                    while !go.load(Ordering::SeqCst) {
+                        g.notified().await;
+                    }
+                }
+                match body["method"].as_str().unwrap() {
+                    "server/discover" => Ok(discover_ok(id)),
+                    "tools/list" => Ok(json_resp(
+                        StatusCode::OK,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "resultType": "complete",
+                                "tools": [{ "name": format!("t-{u_name}") }],
+                                "ttlMs": 1000,
+                                "cacheScope": "public"
+                            }
+                        }),
+                    )),
+                    other => panic!("unexpected {other}"),
+                }
+            }
+        }
+    };
+
+    let transport = Arc::new(
+        MockTransport::new()
+            .with_upstream("u1", make_handler("u1"))
+            .with_upstream("u2", make_handler("u2")),
+    );
+    let runtime = MuxRuntimeState::with_in_flight_limits(2, 10);
+    let snapshot = Arc::new(MuxConfigSnapshot::new(
+        [spec_2026("u1"), spec_2026("u2")],
+        McpMuxConfig::default(),
+    ));
+    let quota_mux = McpMux::from_parts(snapshot, Arc::clone(&runtime), transport);
+
+    let grant_a = ctx(0x3a);
+    let grant_b = ctx(0x3b);
+
+    // Grant A starts a tools/list across 2 upstreams -> reserves 2/2 slots for Grant A!
+    let qm = quota_mux.clone();
+    let ga = grant_a.clone();
+    let first_list = tokio::spawn(async move {
+        qm.handle(&ga, req_2026("tools/list", json!(1), json!({}), None))
+            .await
+    });
+    while started.load(Ordering::SeqCst) < 2 {
+        started_notify.notified().await;
+    }
+    assert_eq!(runtime.active_in_flight(), 2);
+
+    // Grant A's concurrent tools/list overflows per-grant quota -> 503 / -32003!
+    let (st, hdrs, err_list) = read_json(
+        quota_mux
+            .handle(&grant_a, req_2026("tools/list", json!(2), json!({}), None))
+            .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err_list["error"]["code"], ERR_UPSTREAM_OVERLOADED);
+    assert!(hdrs.get(header::RETRY_AFTER).is_some());
+
+    // Grant A's concurrent server/discover ALSO overflows per-grant quota -> 503 / -32003!
+    let (st, hdrs, err_disc) = read_json(
+        quota_mux
+            .handle(
+                &grant_a,
+                req_2026("server/discover", json!(3), json!({}), None),
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err_disc["error"]["code"], ERR_UPSTREAM_OVERLOADED);
+    assert!(hdrs.get(header::RETRY_AFTER).is_some());
+
+    // Meanwhile Grant B is completely unaffected and succeeds!
+    block_first_two.store(false, Ordering::SeqCst);
+    let (st_b, _, val_b) = read_json(
+        quota_mux
+            .handle(&grant_b, req_2026("tools/list", json!(4), json!({}), None))
+            .await,
+    )
+    .await;
+    assert_eq!(st_b, StatusCode::OK);
+    assert_eq!(val_b["result"]["tools"].as_array().unwrap().len(), 2);
+
+    // Release Grant A's first tools/list -> slots drop back to 0 and Grant A can discover again!
+    gate_open.store(true, Ordering::SeqCst);
+    gate.notify_waiters();
+    let (st_a1, _, _) = read_json(first_list.await.unwrap()).await;
+    assert_eq!(st_a1, StatusCode::OK);
+    assert_eq!(runtime.active_in_flight(), 0);
+
+    let (st_a2, _, _) = read_json(
+        quota_mux
+            .handle(
+                &grant_a,
+                req_2026("server/discover", json!(5), json!({}), None),
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(st_a2, StatusCode::OK);
+    assert_eq!(runtime.active_in_flight(), 0);
+}
+
+// ============================================================================
+// 14. SEC-M02: Per-grant TaskOwnershipTable isolation across tasks/list,
+//     tasks/get, tasks/update, tasks/cancel, tasks/result, and subscriptions!
+// ============================================================================
+
+#[tokio::test]
+async fn sec_m02_task_ownership_isolates_grants_across_all_task_operations() {
+    let upstream_task_ops = Arc::new(AtomicUsize::new(0));
+    let ops_c = Arc::clone(&upstream_task_ops);
+
+    let transport = MockTransport::new()
+        .with_upstream("jobs", move |req| {
+            let ops = Arc::clone(&ops_c);
+            async move {
+                let body: Value =
+                    serde_json::from_slice(&read_body_bytes(req.into_body()).await).unwrap();
+                let id = body["id"].clone();
+                match body["method"].as_str().unwrap() {
+                    "tools/call" => match body["params"]["name"].as_str().unwrap() {
+                        "create_v2" => Ok(json_resp(
+                            StatusCode::OK,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "resultType": "task",
+                                    "taskId": "secret-job-a",
+                                    "status": "working"
+                                }
+                            }),
+                        )),
+                        "create_v1_sse" => {
+                            let (tx, rx) = mpsc::channel(4);
+                            tx.send(Ok(Frame::data(format_sse_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "task": {
+                                        "taskId": "legacy-job-a",
+                                        "status": "working"
+                                    }
+                                }
+                            })))))
+                            .await
+                            .unwrap();
+                            drop(tx);
+                            let (b, _, _) = stream_body_with_drop_signal(rx);
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .body(b)
+                                .unwrap())
+                        }
+                        other => panic!("unexpected tool {other}"),
+                    },
+                    "tasks/list" => Ok(json_resp(
+                        StatusCode::OK,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "resultType": "complete",
+                                "tasks": [
+                                    { "taskId": "secret-job-a", "status": "working" },
+                                    { "taskId": "legacy-job-a", "status": "working" },
+                                    { "taskId": "untracked-foreign-job", "status": "working" }
+                                ],
+                                "ttlMs": 60000,
+                                "cacheScope": "public"
+                            }
+                        }),
+                    )),
+                    "tasks/get" | "tasks/update" | "tasks/cancel" | "tasks/result" => {
+                        ops.fetch_add(1, Ordering::SeqCst);
+                        let tid = body["params"]["taskId"].as_str().unwrap();
+                        Ok(json_resp(
+                            StatusCode::OK,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "resultType": "complete",
+                                    "taskId": tid,
+                                    "status": "completed"
+                                }
+                            }),
+                        ))
+                    }
+                    other => panic!("unexpected method {other}"),
+                }
+            }
+        })
+        .with_stream("jobs", |req| async move {
+            let body: Value =
+                serde_json::from_slice(&read_body_bytes(req.into_body()).await).unwrap();
+            let tids = body["params"]["notifications"]["taskIds"].clone();
+            let (tx, rx) = mpsc::channel(8);
+            tx.send(Ok(Frame::data(format_sse_json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/subscriptions/acknowledged",
+                "params": { "notifications": { "taskIds": tids } }
+            })))))
+            .await
+            .unwrap();
+            // Emit one owned task notification and one unowned foreign task notification!
+            tx.send(Ok(Frame::data(format_sse_json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/tasks",
+                "params": { "taskId": "untracked-foreign-job", "status": "completed" }
+            })))))
+            .await
+            .unwrap();
+            tx.send(Ok(Frame::data(format_sse_json(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/tasks",
+                "params": { "taskId": "secret-job-a", "status": "completed" }
+            })))))
+            .await
+            .unwrap();
+            tokio::spawn(async move {
+                let _hold = tx;
+                std::future::pending::<()>().await;
+            });
+            let (b, _, _) = stream_body_with_drop_signal(rx);
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(b)
+                .unwrap())
+        });
+
+    let mux = McpMux::new([spec_2026("jobs")], transport);
+    let grant_a = ctx(0x4a);
+    let grant_b = ctx(0x4b);
+
+    // 1. Grant A creates both a v2 buffered task and a v1 SSE task!
+    let (st, _, created_v2) = read_json(
+        mux.handle(
+            &grant_a,
+            req_2026(
+                "tools/call",
+                json!(1),
+                json!({ "name": "jobs__create_v2" }),
+                Some("jobs__create_v2"),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(created_v2["result"]["taskId"], "jobs__secret-job-a");
+
+    let sse_resp = mux
+        .handle(
+            &grant_a,
+            req_2026(
+                "tools/call",
+                json!(2),
+                json!({ "name": "jobs__create_v1_sse" }),
+                Some("jobs__create_v1_sse"),
+            ),
+        )
+        .await;
+    let raw_sse = read_body_bytes(sse_resp.into_body()).await;
+    let mut psse = SseParser::new(1024 * 1024);
+    let created_v1: Value = serde_json::from_str(&psse.push(&raw_sse).unwrap()[0].data).unwrap();
+    assert_eq!(created_v1["result"]["task"]["taskId"], "jobs__legacy-job-a");
+    assert_eq!(mux.runtime().owned_task_count(), 2);
+
+    // 2. Grant A sees ONLY its own 2 tasks in tasks/list (never untracked-foreign-job!)
+    //    and cacheScope is clamped to "private"!
+    let (st, _, list_a) = read_json(
+        mux.handle(&grant_a, req_2026("tasks/list", json!(3), json!({}), None))
+            .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list_a["result"]["cacheScope"], "private");
+    let tids_a: Vec<&str> = list_a["result"]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["taskId"].as_str().unwrap())
+        .collect();
+    assert_eq!(tids_a, vec!["jobs__legacy-job-a", "jobs__secret-job-a"]);
+
+    // 3. Grant A can get, update, result, subscribe, and cancel its own tasks!
+    for (method, tid) in [
+        ("tasks/get", "jobs__secret-job-a"),
+        ("tasks/update", "jobs__secret-job-a"),
+        ("tasks/result", "jobs__legacy-job-a"),
+        ("tasks/cancel", "jobs__secret-job-a"),
+    ] {
+        let (st, _, v) = read_json(
+            mux.handle(
+                &grant_a,
+                req_2026(method, json!(4), json!({ "taskId": tid }), None),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "Grant A {method} must succeed");
+        assert_eq!(v["result"]["taskId"], tid);
+    }
+    assert_eq!(upstream_task_ops.load(Ordering::SeqCst), 4);
+
+    // Grant A can subscribe to its own task and receives ONLY its owned task notification!
+    let sub_a = mux
+        .handle(
+            &grant_a,
+            req_2026(
+                "subscriptions/listen",
+                json!("sub-a"),
+                json!({ "notifications": { "taskIds": ["jobs__secret-job-a"] } }),
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(sub_a.status(), StatusCode::OK);
+    let mut sub_body = sub_a.into_body();
+    let mut psub = SseParser::new(1024 * 1024);
+    let mut sub_evs = Vec::new();
+    while sub_evs.len() < 2 {
+        let data = sub_body
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        for ev in psub.push(&data).unwrap() {
+            sub_evs.push(serde_json::from_str::<Value>(&ev.data).unwrap());
+        }
+    }
+    assert_eq!(
+        sub_evs[0]["method"],
+        "notifications/subscriptions/acknowledged"
+    );
+    assert_eq!(sub_evs[1]["method"], "notifications/tasks");
+    assert_eq!(sub_evs[1]["params"]["taskId"], "jobs__secret-job-a");
+    drop(sub_body);
+
+    // 4. Grant B CANNOT list, get, result, update, cancel, OR subscribe to Grant A's tasks!
+    let (st, _, list_b) = read_json(
+        mux.handle(&grant_b, req_2026("tasks/list", json!(10), json!({}), None))
+            .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        list_b["result"]["tasks"].as_array().unwrap().is_empty(),
+        "Grant B must see ZERO of Grant A's tasks, got {list_b}"
+    );
+
+    let ops_before = upstream_task_ops.load(Ordering::SeqCst);
+    for (method, tid) in [
+        ("tasks/get", "jobs__secret-job-a"),
+        ("tasks/result", "jobs__legacy-job-a"),
+        ("tasks/update", "jobs__secret-job-a"),
+        ("tasks/cancel", "jobs__secret-job-a"),
+    ] {
+        let (st, _, v) = read_json(
+            mux.handle(
+                &grant_b,
+                req_2026(method, json!(11), json!({ "taskId": tid }), None),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "Grant B {method} must be rejected"
+        );
+        assert_eq!(v["error"]["code"], ERR_INVALID_PARAMS);
+    }
+
+    let (st, _, sub_b_err) = read_json(
+        mux.handle(
+            &grant_b,
+            req_2026(
+                "subscriptions/listen",
+                json!("sub-b-forged"),
+                json!({ "notifications": { "taskIds": ["jobs__secret-job-a"] } }),
+                None,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(sub_b_err["error"]["code"], ERR_INVALID_PARAMS);
+
+    // Zero upstream calls were made for Grant B's unauthorized task operations!
+    assert_eq!(upstream_task_ops.load(Ordering::SeqCst), ops_before);
+}
+
+// ============================================================================
+// 15. SEC-L04: Strict legacy 2025 Mcp-Method/Mcp-Name consistency & Mcp-Param-* bounds
+// ============================================================================
+
+#[tokio::test]
+async fn sec_l04_strict_legacy_mcp_headers_and_mcp_param_bounds() {
+    let transport = MockTransport::new().with_upstream("svc", |req| async move {
+        let body: Value = serde_json::from_slice(&read_body_bytes(req.into_body()).await).unwrap();
+        let id = body["id"].clone();
+        Ok(json_resp(
+            StatusCode::OK,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "resultType": "complete",
+                    "content": [{ "type": "text", "text": "ok" }]
+                }
+            }),
+        ))
+    });
+    let mux = McpMux::new([spec_2026("svc")], transport);
+    let caller = ctx(0x55);
+
+    // 1. Legacy 2025 with mismatched Mcp-Method -> -32020
+    let mut bad_method = req_2025(
+        Some(PROTOCOL_2025_11_25),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "svc__op" }
+        }),
+    );
+    bad_method
+        .headers_mut()
+        .insert(MCP_METHOD, HeaderValue::from_static("tools/list"));
+    let (st, _, v) = read_json(mux.handle(&caller, bad_method).await).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], ERR_HEADER_MISMATCH);
+
+    // 2. Legacy 2025 with mismatched Mcp-Name -> -32020
+    let mut bad_name = req_2025(
+        Some(PROTOCOL_2025_11_25),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "svc__op" }
+        }),
+    );
+    bad_name
+        .headers_mut()
+        .insert(MCP_NAME, HeaderValue::from_static("svc__other"));
+    let (st, _, v) = read_json(mux.handle(&caller, bad_name).await).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], ERR_HEADER_MISMATCH);
+
+    // 3. Legacy 2025 with non-canonical Base64 Mcp-Name -> -32020
+    let mut bad_b64 = req_2025(
+        Some(PROTOCOL_2025_11_25),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "test" }
+        }),
+    );
+    bad_b64
+        .headers_mut()
+        .insert(MCP_NAME, HeaderValue::from_static("=?base64?dGVzdA?="));
+    let (st, _, v) = read_json(mux.handle(&caller, bad_b64).await).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], ERR_HEADER_MISMATCH);
+
+    // 4. Legacy 2025 with unexpected Mcp-Name on method that does not use Mcp-Name -> -32020
+    let mut unexpected_name = req_2025(
+        Some(PROTOCOL_2025_11_25),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "ping"
+        }),
+    );
+    unexpected_name
+        .headers_mut()
+        .insert(MCP_NAME, HeaderValue::from_static("svc__op"));
+    let (st, _, v) = read_json(mux.handle(&caller, unexpected_name).await).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], ERR_HEADER_MISMATCH);
+
+    // 5. Legacy 2025 with Mcp-Name when body params.name is missing -> -32020
+    let mut missing_body_target = req_2025(
+        Some(PROTOCOL_2025_11_25),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {}
+        }),
+    );
+    missing_body_target
+        .headers_mut()
+        .insert(MCP_NAME, HeaderValue::from_static("svc__op"));
+    let (st, _, v) = read_json(mux.handle(&caller, missing_body_target).await).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], ERR_HEADER_MISMATCH);
+
+    // 6. Legacy 2025 with matching Mcp-Method + canonical Mcp-Name succeeds!
+    let mut ok_legacy = req_2025(
+        Some(PROTOCOL_2025_11_25),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "svc__op" }
+        }),
+    );
+    ok_legacy
+        .headers_mut()
+        .insert(MCP_METHOD, HeaderValue::from_static("tools/call"));
+    ok_legacy
+        .headers_mut()
+        .insert(MCP_NAME, encode_http_header_value("svc__op"));
+    let (st, _, _) = read_json(mux.handle(&caller, ok_legacy).await).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 7. Duplicate Mcp-Param-* rejected with -32020
+    let mut dup_param = req_2026(
+        "tools/call",
+        json!(7),
+        json!({ "name": "svc__op" }),
+        Some("svc__op"),
+    );
+    dup_param
+        .headers_mut()
+        .append("mcp-param-tenant", HeaderValue::from_static("a"));
+    dup_param
+        .headers_mut()
+        .append("mcp-param-tenant", HeaderValue::from_static("b"));
+    let (st, _, v) = read_json(mux.handle(&caller, dup_param).await).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], ERR_HEADER_MISMATCH);
+
+    // 8. >16 Mcp-Param-* headers rejected with -32020
+    let mut too_many = req_2026(
+        "tools/call",
+        json!(8),
+        json!({ "name": "svc__op" }),
+        Some("svc__op"),
+    );
+    for i in 0..17 {
+        let name =
+            http::header::HeaderName::from_bytes(format!("mcp-param-k{i}").as_bytes()).unwrap();
+        too_many
+            .headers_mut()
+            .insert(name, HeaderValue::from_static("v"));
+    }
+    let (st, _, v) = read_json(mux.handle(&caller, too_many).await).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], ERR_HEADER_MISMATCH);
+
+    // 9. >4096-byte Mcp-Param-* value rejected with -32020
+    let mut too_big = req_2026(
+        "tools/call",
+        json!(9),
+        json!({ "name": "svc__op" }),
+        Some("svc__op"),
+    );
+    too_big.headers_mut().insert(
+        "mcp-param-huge",
+        HeaderValue::from_str(&"x".repeat(4097)).unwrap(),
+    );
+    let (st, _, v) = read_json(mux.handle(&caller, too_big).await).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], ERR_HEADER_MISMATCH);
+}
+
+// ============================================================================
+// 16. SEC-L05 + MIN-02: Process-global upstream IDs across independent endpoints
+//     AND non-blocking async notifications/cancelled with 5s timeout
+// ============================================================================
+
+#[tokio::test]
+async fn sec_l05_min02_global_upstream_ids_and_non_blocking_cancel() {
+    tokio::time::pause();
+
+    // --- Part A (SEC-L05): Two separate McpMux endpoints sharing an upstream NEVER collide ---
+    let seen_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let seen_c = Arc::clone(&seen_ids);
+    let shared_transport = Arc::new(MockTransport::new().with_upstream("shared", move |req| {
+        let s = Arc::clone(&seen_c);
+        async move {
+            let b: Value = serde_json::from_slice(&read_body_bytes(req.into_body()).await).unwrap();
+            let id = b["id"].as_u64().unwrap();
+            s.lock().unwrap().push(id);
+            Ok(json_resp(
+                StatusCode::OK,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "resultType": "complete",
+                        "content": [{ "type": "text", "text": "ok" }]
+                    }
+                }),
+            ))
+        }
+    }));
+
+    let mux_ep1 = McpMux::from_parts(
+        Arc::new(MuxConfigSnapshot::new(
+            [spec_2026("shared")],
+            McpMuxConfig::default(),
+        )),
+        MuxRuntimeState::new(),
+        Arc::clone(&shared_transport),
+    );
+    let mux_ep2 = McpMux::from_parts(
+        Arc::new(MuxConfigSnapshot::new(
+            [spec_2026("shared")],
+            McpMuxConfig::default(),
+        )),
+        MuxRuntimeState::new(),
+        Arc::clone(&shared_transport),
+    );
+    let caller = ctx(0x61);
+    let _ = mux_ep1
+        .handle(
+            &caller,
+            req_2026(
+                "tools/call",
+                json!(1),
+                json!({ "name": "shared__op" }),
+                Some("shared__op"),
+            ),
+        )
+        .await;
+    let _ = mux_ep2
+        .handle(
+            &caller,
+            req_2026(
+                "tools/call",
+                json!(1),
+                json!({ "name": "shared__op" }),
+                Some("shared__op"),
+            ),
+        )
+        .await;
+    let ids = seen_ids.lock().unwrap().clone();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(
+        ids[0], ids[1],
+        "two endpoints sharing an upstream MUST NOT emit colliding upstream JSON-RPC IDs"
+    );
+
+    // --- Part B (MIN-02): Slow upstream on notifications/cancelled does NOT stall 202 Accepted ---
+    struct CancelDropGuard(Arc<AtomicBool>, Arc<Notify>);
+    impl Drop for CancelDropGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            self.1.notify_waiters();
+        }
+    }
+
+    let call_started = Arc::new(AtomicBool::new(false));
+    let call_started_c = Arc::clone(&call_started);
+    let call_started_n = Arc::new(Notify::new());
+    let call_started_nc = Arc::clone(&call_started_n);
+    let cancel_started = Arc::new(AtomicBool::new(false));
+    let cancel_started_c = Arc::clone(&cancel_started);
+    let cancel_started_n = Arc::new(Notify::new());
+    let cancel_started_nc = Arc::clone(&cancel_started_n);
+    let cancel_timed_out = Arc::new(AtomicBool::new(false));
+    let cancel_to_c = Arc::clone(&cancel_timed_out);
+    let cancel_to_notify = Arc::new(Notify::new());
+    let cancel_ton_c = Arc::clone(&cancel_to_notify);
+
+    let slow_cancel_mux = McpMux::new(
+        [spec_2026("hangcancel")],
+        MockTransport::new().with_upstream("hangcancel", move |req| {
+            let cs = Arc::clone(&call_started_c);
+            let csn = Arc::clone(&call_started_nc);
+            let xs = Arc::clone(&cancel_started_c);
+            let xsn = Arc::clone(&cancel_started_nc);
+            let cto = Arc::clone(&cancel_to_c);
+            let cton = Arc::clone(&cancel_ton_c);
+            async move {
+                let b: Value =
+                    serde_json::from_slice(&read_body_bytes(req.into_body()).await).unwrap();
+                if b["method"] == "notifications/cancelled" {
+                    let _guard = CancelDropGuard(cto, cton);
+                    xs.store(true, Ordering::SeqCst);
+                    xsn.notify_waiters();
+                    // Hang forever — 202 Accepted must NOT wait for this, and 5s timeout must drop it!
+                    std::future::pending::<Result<UpstreamResponse, TransportError>>().await
+                } else {
+                    cs.store(true, Ordering::SeqCst);
+                    csn.notify_waiters();
+                    std::future::pending::<Result<UpstreamResponse, TransportError>>().await
+                }
+            }
+        }),
+    );
+
+    let m = slow_cancel_mux.clone();
+    let c = caller.clone();
+    let call_task = tokio::spawn(async move {
+        m.handle(
+            &c,
+            req_2026(
+                "tools/call",
+                json!("hang-req"),
+                json!({ "name": "hangcancel__op" }),
+                Some("hangcancel__op"),
+            ),
+        )
+        .await
+    });
+    while !call_started.load(Ordering::SeqCst) {
+        call_started_n.notified().await;
+    }
+
+    // Sending notifications/cancelled returns 202 Accepted IMMEDIATELY (before advancing clock!).
+    let cancel_resp = slow_cancel_mux
+        .handle(
+            &caller,
+            req_2025(
+                Some(PROTOCOL_2025_11_25),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": "hang-req" }
+                }),
+            ),
+        )
+        .await;
+    assert_eq!(cancel_resp.status(), StatusCode::ACCEPTED);
+
+    // Original call terminates immediately with ERR_REQUEST_CANCELLED.
+    let (st, _, err_v) = read_json(call_task.await.unwrap()).await;
+    assert_eq!(st, StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(err_v["error"]["code"], ERR_REQUEST_CANCELLED);
+
+    // Background cancel task started and gets cleanly aborted by its 5s timeout!
+    while !cancel_started.load(Ordering::SeqCst) {
+        cancel_started_n.notified().await;
+    }
+    assert!(!cancel_timed_out.load(Ordering::SeqCst));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    while !cancel_timed_out.load(Ordering::SeqCst) {
+        cancel_to_notify.notified().await;
+    }
+    assert!(cancel_timed_out.load(Ordering::SeqCst));
+}
+
+// ============================================================================
+// 17. SEC-L07: Real-time shared budget abort in fan_out aborts sibling tasks
+// ============================================================================
+
+#[tokio::test]
+async fn sec_l07_fan_out_shared_budget_aborts_sibling_tasks_immediately() {
+    struct SibDrop(Arc<AtomicBool>, Arc<Notify>);
+    impl Drop for SibDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            self.1.notify_waiters();
+        }
+    }
+
+    let sib_started = Arc::new(AtomicBool::new(false));
+    let sib_started_c = Arc::clone(&sib_started);
+    let sib_started_n = Arc::new(Notify::new());
+    let sib_started_nc = Arc::clone(&sib_started_n);
+    let sib_dropped = Arc::new(AtomicBool::new(false));
+    let sib_dropped_c = Arc::clone(&sib_dropped);
+    let sib_drop_notify = Arc::new(Notify::new());
+    let sib_dn_c = Arc::clone(&sib_drop_notify);
+    let release_over = Arc::new(AtomicBool::new(false));
+    let release_over_c = Arc::clone(&release_over);
+    let release_over_n = Arc::new(Notify::new());
+    let release_over_nc = Arc::clone(&release_over_n);
+
+    let transport = MockTransport::new()
+        .with_upstream("slowsib", move |_req| {
+            let ss = Arc::clone(&sib_started_c);
+            let ssn = Arc::clone(&sib_started_nc);
+            let sd = Arc::clone(&sib_dropped_c);
+            let sdn = Arc::clone(&sib_dn_c);
+            async move {
+                let _guard = SibDrop(sd, sdn);
+                ss.store(true, Ordering::SeqCst);
+                ssn.notify_waiters();
+                std::future::pending::<Result<UpstreamResponse, TransportError>>().await
+            }
+        })
+        .with_upstream("fastover", move |req| {
+            let rel = Arc::clone(&release_over_c);
+            let reln = Arc::clone(&release_over_nc);
+            async move {
+                let b: Value =
+                    serde_json::from_slice(&read_body_bytes(req.into_body()).await).unwrap();
+                while !rel.load(Ordering::SeqCst) {
+                    reln.notified().await;
+                }
+                // Returns 3 items on page 1 (with nextCursor claiming 15 more pages!), blowing cap=2!
+                Ok(json_resp(
+                    StatusCode::OK,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": b["id"],
+                        "result": {
+                            "resultType": "complete",
+                            "tools": [{ "name": "t1" }, { "name": "t2" }, { "name": "t3" }],
+                            "nextCursor": "page-2",
+                            "ttlMs": 1000,
+                            "cacheScope": "public"
+                        }
+                    }),
+                ))
+            }
+        });
+
+    let mux = McpMux::with_config(
+        [spec_2026("slowsib"), spec_2026("fastover")],
+        transport,
+        McpMuxConfig {
+            max_fan_out_items: 2,
+            ..McpMuxConfig::default()
+        },
+    );
+    let caller = ctx(0x71);
+
+    let m = mux.clone();
+    let c = caller.clone();
+    let list_task = tokio::spawn(async move {
+        m.handle(&c, req_2026("tools/list", json!(1), json!({}), None))
+            .await
+    });
+
+    // Wait until slowsib is actively hanging, then release fastover's page 1!
+    while !sib_started.load(Ordering::SeqCst) {
+        sib_started_n.notified().await;
+    }
+    release_over.store(true, Ordering::SeqCst);
+    release_over_n.notify_waiters();
+
+    // handle_fan_out MUST abort slowsib immediately and return 502 / -32603 without hanging!
+    let (st, _, err_v) = read_json(list_task.await.unwrap()).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    assert_eq!(err_v["error"]["code"], ERR_INTERNAL_ERROR);
+    while !sib_dropped.load(Ordering::SeqCst) {
+        sib_drop_notify.notified().await;
+    }
+    assert!(sib_dropped.load(Ordering::SeqCst));
+    assert_eq!(mux.runtime().active_in_flight(), 0);
 }

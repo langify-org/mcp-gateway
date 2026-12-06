@@ -31,6 +31,7 @@ pub mod cache;
 pub mod codec;
 pub mod compat2025;
 pub mod headers;
+pub mod in_flight;
 pub mod policy;
 pub mod protocol;
 pub mod rewrite;
@@ -50,23 +51,27 @@ pub use crate::codec::{
     URI_SCHEME_PREFIX, decode_name, decode_uri, encode_name, encode_uri,
 };
 pub use crate::compat2025::{
-    DEFAULT_AUTO_PROBE_COMPAT_TTL, DEFAULT_AUTO_PROBE_NEGATIVE_TTL, DEFAULT_MAX_IN_FLIGHT_GLOBAL,
-    DEFAULT_MAX_IN_FLIGHT_PER_GRANT, InFlightLimitError, ProtocolMode, UpstreamDriver,
+    DEFAULT_AUTO_PROBE_COMPAT_TTL, DEFAULT_AUTO_PROBE_NEGATIVE_TTL, ProtocolMode, UpstreamDriver,
     filter_2025_capabilities, is_legacy_fallback_signal,
 };
 pub use crate::headers::{
-    HeaderCodecError, MCP_METHOD, MCP_NAME, MCP_PARAM_PREFIX, MCP_PROTOCOL_VERSION, MCP_SESSION_ID,
-    X_ACCEL_BUFFERING, decode_header_value, decode_http_header_value, encode_header_value,
-    encode_http_header_value, get_single_header,
+    HeaderCodecError, MAX_MCP_PARAM_HEADERS, MAX_MCP_PARAM_VALUE_BYTES, MCP_METHOD, MCP_NAME,
+    MCP_PARAM_PREFIX, MCP_PROTOCOL_VERSION, MCP_SESSION_ID, X_ACCEL_BUFFERING, decode_header_value,
+    decode_http_header_value, encode_header_value, encode_http_header_value, get_single_header,
+    validate_and_extract_mcp_param_headers,
+};
+pub use crate::in_flight::{
+    DEFAULT_MAX_IN_FLIGHT_GLOBAL, DEFAULT_MAX_IN_FLIGHT_PER_GRANT, InFlightLimitError,
 };
 pub use crate::mux::{
     DEFAULT_DOWNSTREAM_SSE_WRITE_TIMEOUT, DEFAULT_KEEPALIVE_INTERVAL,
     DEFAULT_MAX_CONCURRENT_SUBSCRIPTIONS, DEFAULT_MAX_FAN_OUT_BYTES, DEFAULT_MAX_FAN_OUT_ITEMS,
-    DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_MAX_SUBSCRIPTIONS_PER_CALLER,
-    DEFAULT_MAX_UPSTREAM_RESPONSE_BYTES, DEFAULT_SUBSCRIPTION_ACK_TIMEOUT,
-    DEFAULT_SUBSCRIPTION_MAX_RECONNECT_ATTEMPTS, DEFAULT_SUBSCRIPTION_RECONNECT_BASE_BACKOFF,
-    DEFAULT_SUBSCRIPTION_RECONNECT_MAX_BACKOFF, MAX_PAGINATION_PAGES, McpMux, McpMuxConfig,
-    MuxConfigSnapshot, ServerInfo, UpstreamSpec,
+    DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_MAX_RPC_SSE_DURATION, DEFAULT_MAX_SUBSCRIPTION_TARGETS,
+    DEFAULT_MAX_SUBSCRIPTIONS_PER_CALLER, DEFAULT_MAX_UPSTREAM_RESPONSE_BYTES,
+    DEFAULT_SUBSCRIPTION_ACK_TIMEOUT, DEFAULT_SUBSCRIPTION_MAX_RECONNECT_ATTEMPTS,
+    DEFAULT_SUBSCRIPTION_MAX_TOTAL_RECONNECTS, DEFAULT_SUBSCRIPTION_RECONNECT_BASE_BACKOFF,
+    DEFAULT_SUBSCRIPTION_RECONNECT_MAX_BACKOFF, DEFAULT_SUBSCRIPTION_RECONNECT_STABILITY_WINDOW,
+    MAX_PAGINATION_PAGES, McpMux, McpMuxConfig, MuxConfigSnapshot, ServerInfo, UpstreamSpec,
 };
 pub use crate::policy::{AllowAllPolicy, PolicyContext, PolicyError, ToolPolicy};
 pub use crate::protocol::{
@@ -80,7 +85,9 @@ pub use crate::protocol::{
     PROTOCOL_2026_07_28, SUPPORTED_VERSIONS, SUPPORTED_VERSIONS_2026_ONLY, empty_body, full_body,
     supported_versions,
 };
-pub use crate::runtime::{MuxRuntimeState, ShutdownSignal, SubscriptionLimitError};
+pub use crate::runtime::{
+    DEFAULT_MAX_OWNED_TASKS, MuxRuntimeState, ShutdownSignal, SubscriptionLimitError,
+};
 pub use crate::sse::{BodyReadError, SSE_KEEPALIVE, SseEvent, SseParser, format_sse_json};
 pub use crate::transport::{
     BoxFuture, CallContext, TransportErrorMapping, UpstreamRequest, UpstreamResponse,

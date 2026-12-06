@@ -4,8 +4,8 @@
 //! - `GET /healthz` (+ `{base_path}/healthz`)
 //! - `GET /.well-known/oauth-authorization-server[base_path]` (RFC 8414)
 //! - `GET /.well-known/oauth-protected-resource` & `/.well-known/oauth-protected-resource/{*rest}` (RFC 9728)
-//! - `GET {base_path}/authorize` (stateless TV-Login initiation, ZERO RAM, per-flow cookie, `Referrer-Policy: no-referrer`)
-//! - `GET/POST {base_path}/authorize/poll` (prefetch-immune polling + POST `[Continue]` / `[Cancel]`)
+//! - `GET {base_path}/authorize` (stateless TV-Login initiation, ZERO RAM, per-flow cookie with max-4 pruning, `Referrer-Policy: no-referrer`)
+//! - `GET/POST {base_path}/authorize/poll` (strictly read-only `GET` via `peek_flow` + CSRF-protected `POST` `[Complete Authorization]` / `[Cancel]`)
 //! - `POST {base_path}/token` (`Host`-validated, `client_secret_basic` / `client_secret_post`, PKCE `S256`, RT)
 
 use axum::body::Body;
@@ -34,6 +34,8 @@ use crate::http_guards::{
 use crate::state::unix_now;
 
 const POLL_REFRESH_SECS: u64 = 3;
+/// Maximum active per-flow cookies retained per browser (SEC-L02).
+const MAX_ACTIVE_FLOW_COOKIES: usize = 4;
 
 #[derive(Clone)]
 struct AuthHttpState {
@@ -63,6 +65,20 @@ impl AuthHttpState {
 
     fn path(&self, suffix: &str) -> String {
         join_base_path(&self.base_path, suffix)
+    }
+
+    fn poll_url_with_token(&self, flow_token: &str) -> String {
+        let mut qs = url::form_urlencoded::Serializer::new(String::new());
+        qs.append_pair("f", flow_token);
+        format!("{}?{}", self.path("/authorize/poll"), qs.finish())
+    }
+
+    fn flow_cookie_prefix(&self) -> &'static str {
+        if self.is_https {
+            "__Host-mcpgw_flow."
+        } else {
+            "mcpgw_flow."
+        }
     }
 
     fn flow_cookie_path(&self) -> String {
@@ -165,12 +181,43 @@ async fn protected_resource_metadata(
     }
 }
 
+/// Collects distinct valid gateway flow cookie names present in `Cookie` headers, in order.
+///
+/// Validates the 32-char lowercase hex `flow_id` suffix strictly before echoing any cookie name
+/// back in a clearing `Set-Cookie` header.
+fn existing_flow_cookie_names<'a>(headers: &'a HeaderMap, prefix: &str) -> Vec<&'a str> {
+    let mut names = Vec::new();
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let Some((k, _)) = pair.split_once('=') else {
+                continue;
+            };
+            let k = k.trim();
+            if let Some(suffix) = k.strip_prefix(prefix)
+                && suffix.len() == 32
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && !names.contains(&k)
+            {
+                names.push(k);
+            }
+        }
+    }
+    names
+}
+
 /// `GET /authorize`: validates OAuth parameters, writes ZERO server RAM, sets the per-flow
-/// cookie (`__Host-mcpgw_flow.<flow_id>` or `mcpgw_flow.<flow_id>`), and redirects `303` to
-/// `/authorize/poll?f=<flow_token>` with `Referrer-Policy: no-referrer`.
+/// cookie (`__Host-mcpgw_flow.<flow_id>` or `mcpgw_flow.<flow_id>`), prunes excess flow
+/// cookies to cap active cookies at 4 per browser (`SEC-L02`), and redirects `303` to
+/// `/authorize/poll?f=<urlencoded_flow_token>` with `Referrer-Policy: no-referrer`.
 async fn authorize_get(
     State(state): State<AuthHttpState>,
     OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
 ) -> Response {
     let raw_query = uri.query().unwrap_or("");
     let params = match AuthorizeParams::from_urlencoded(raw_query) {
@@ -179,12 +226,24 @@ async fn authorize_get(
     };
     match state.auth.begin_authorize(&params, unix_now()) {
         Ok(begun) => {
-            let poll_loc = format!("{}?f={}", state.path("/authorize/poll"), begun.flow_token);
+            let poll_loc = state.poll_url_with_token(&begun.flow_token);
             let mut resp = see_other(&poll_loc);
             resp.headers_mut().insert(
                 header::REFERRER_POLICY,
                 HeaderValue::from_static("no-referrer"),
             );
+            // SEC-L02: Cap active flow cookies at MAX_ACTIVE_FLOW_COOKIES (4) by clearing excess
+            // existing flow cookies before setting the newly minted flow cookie.
+            let existing: Vec<&str> =
+                existing_flow_cookie_names(&headers, state.flow_cookie_prefix())
+                    .into_iter()
+                    .filter(|&name| name != begun.cookie_name)
+                    .collect();
+            let max_retained = MAX_ACTIVE_FLOW_COOKIES - 1;
+            let excess = existing.len().saturating_sub(max_retained);
+            for &old_name in &existing[..excess] {
+                resp = state.set_flow_cookie(resp, old_name, "", 0);
+            }
             state.set_flow_cookie(
                 resp,
                 &begun.cookie_name,
@@ -212,11 +271,15 @@ fn single_form_param(raw: &str, key: &str) -> Result<String, &'static str> {
     found.ok_or("missing flow token")
 }
 
-/// `GET /authorize/poll?f=<flow_token>`:
+/// `GET /authorize/poll?f=<flow_token>` (`SEC-L03`):
+/// - Strictly read-only: calls `peek_flow` ONLY — NEVER calls `redeem_flow` on `GET`!
 /// - Verifies `flow_token` to resolve ONLY its per-flow cookie (NEVER mutates cookies on error).
-/// - If `Sec-Purpose`/`Purpose` indicates prefetch/prerender, uses read-only `peek_flow` ONLY.
-/// - Otherwise calls `redeem_flow`; on `Approved` or `Expired`, clears ONLY that flow's cookie
-///   and redirects `303` to the client's validated `redirect_uri` (with mandatory RFC 9207 `iss`).
+/// - While `Pending`: renders zero-JS HTML with `<meta http-equiv="refresh" content="3;url=/authorize/poll?f=...">`,
+///   confirmation code `XXXXX-XXXXX`, and `POST /authorize/poll` `[Complete Authorization]` (`action=continue`) + `[Cancel]`.
+/// - When `ApprovedReady`: renders zero-JS HTML (no auto-refresh, no consumption) with a prominent
+///   `POST /authorize/poll` `[Complete Authorization]` button (and `[Cancel]`).
+/// - When `Expired` with valid matching cookie: returns `200` on prefetch without touching cookies,
+///   or clears ONLY that flow cookie and redirects `303 redirect_uri?error=access_denied&...&iss=...`.
 async fn poll_get(
     State(state): State<AuthHttpState>,
     OriginalUri(uri): OriginalUri,
@@ -260,47 +323,49 @@ async fn poll_get(
     }
 
     let now = unix_now();
-    if is_prefetch_request(&headers) {
-        for raw_nonce in cookies {
-            match state.auth.peek_flow(&flow_token, raw_nonce, now) {
-                Ok(FlowStatus::Pending {
-                    client_id,
-                    endpoint,
-                    redirect_uri,
-                    confirmation_code,
+    let prefetch = is_prefetch_request(&headers);
+    for raw_nonce in cookies {
+        match state.auth.peek_flow(&flow_token, raw_nonce, now) {
+            Ok(FlowStatus::Pending {
+                client_id,
+                endpoint,
+                redirect_uri,
+                confirmation_code,
+                expires_in_secs,
+                ..
+            }) => {
+                return poll_pending_response(
+                    &state,
+                    &flow_token,
+                    &client_id,
+                    &endpoint,
+                    &redirect_uri,
+                    &confirmation_code,
                     expires_in_secs,
-                    ..
-                }) => {
-                    return poll_waiting_response(
-                        &state,
-                        &flow_token,
-                        &client_id,
-                        &endpoint,
-                        &redirect_uri,
-                        &confirmation_code,
-                        Some(expires_in_secs),
-                        None,
-                    );
-                }
-                Ok(FlowStatus::ApprovedReady {
-                    client_id,
-                    endpoint,
-                    redirect_uri,
-                    confirmation_code,
-                    ..
-                }) => {
-                    return poll_waiting_response(
-                        &state,
-                        &flow_token,
-                        &client_id,
-                        &endpoint,
-                        &redirect_uri,
-                        &confirmation_code,
-                        None,
-                        Some("Approval recorded. Click Continue to complete authorization."),
-                    );
-                }
-                Ok(FlowStatus::Expired { .. }) => {
+                    None,
+                );
+            }
+            Ok(FlowStatus::ApprovedReady {
+                client_id,
+                endpoint,
+                redirect_uri,
+                confirmation_code,
+                ..
+            }) => {
+                return poll_approved_response(
+                    &state,
+                    &flow_token,
+                    &client_id,
+                    &endpoint,
+                    &redirect_uri,
+                    &confirmation_code,
+                );
+            }
+            Ok(FlowStatus::Expired {
+                flow_id,
+                redirect_url,
+            }) => {
+                if prefetch {
                     return html_resp(
                         StatusCode::OK,
                         render_authorize_error(
@@ -310,65 +375,6 @@ async fn poll_get(
                         ),
                     );
                 }
-                Err(FlowError::InvalidOrMismatch) => continue,
-                Err(FlowError::ClientNotAuthorized) => {
-                    return html_resp(
-                        StatusCode::FORBIDDEN,
-                        render_authorize_error(
-                            &state,
-                            "access_denied",
-                            "Client is no longer authorized for this endpoint.",
-                        ),
-                    );
-                }
-                Err(FlowError::Entropy(msg)) => {
-                    tracing::error!(error = %msg, "CSPRNG failure during peek_flow");
-                    return html_resp(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        render_authorize_error(&state, "server_error", "Internal server error."),
-                    );
-                }
-            }
-        }
-        return html_resp(
-            StatusCode::FORBIDDEN,
-            render_authorize_error(
-                &state,
-                "access_denied",
-                "Flow cookie does not match this authorization request.",
-            ),
-        );
-    }
-
-    for raw_nonce in cookies {
-        match state.auth.redeem_flow(&flow_token, raw_nonce, now) {
-            Ok(PollOutcome::Pending {
-                client_id,
-                endpoint,
-                redirect_uri,
-                confirmation_code,
-                expires_in_secs,
-                ..
-            }) => {
-                return poll_waiting_response(
-                    &state,
-                    &flow_token,
-                    &client_id,
-                    &endpoint,
-                    &redirect_uri,
-                    &confirmation_code,
-                    Some(expires_in_secs),
-                    None,
-                );
-            }
-            Ok(PollOutcome::Approved {
-                flow_id,
-                redirect_url,
-            })
-            | Ok(PollOutcome::Expired {
-                flow_id,
-                redirect_url,
-            }) => {
                 let resp = see_other(redirect_url.as_str());
                 return state.clear_flow_cookie(resp, &flow_id);
             }
@@ -384,7 +390,7 @@ async fn poll_get(
                 );
             }
             Err(FlowError::Entropy(msg)) => {
-                tracing::error!(error = %msg, "CSPRNG failure during redeem_flow");
+                tracing::error!(error = %msg, "CSPRNG failure during peek_flow");
                 return html_resp(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     render_authorize_error(&state, "server_error", "Internal server error."),
@@ -405,7 +411,8 @@ async fn poll_get(
 }
 
 /// `POST /authorize/poll`: `Host` + CSRF (`Sec-Fetch-Site` / `Origin`) protected form handler
-/// for `[Continue]` (`redeem_flow`) and `[Cancel]` (`cancel_flow`).
+/// for `[Complete Authorization]` (`action=continue` -> `redeem_flow`) and
+/// `[Cancel]` (`action=cancel` -> `cancel_flow`).
 async fn poll_post(
     State(state): State<AuthHttpState>,
     headers: HeaderMap,
@@ -477,104 +484,126 @@ async fn poll_post(
     }
 
     let now = unix_now();
-    if action.as_deref() == Some("cancel") {
-        for raw_nonce in cookies {
-            match state.auth.cancel_flow(&flow_token, raw_nonce, now) {
-                Ok(cancelled) => {
-                    let resp = see_other(cancelled.redirect_url.as_str());
-                    return state.clear_flow_cookie(resp, &cancelled.flow_id);
-                }
-                Err(FlowError::InvalidOrMismatch) => continue,
-                Err(FlowError::ClientNotAuthorized) => {
-                    return html_resp(
-                        StatusCode::FORBIDDEN,
-                        render_authorize_error(
-                            &state,
-                            "access_denied",
-                            "Client is no longer authorized for this endpoint.",
-                        ),
-                    );
-                }
-                Err(FlowError::Entropy(msg)) => {
-                    tracing::error!(error = %msg, "CSPRNG failure during cancel_flow");
-                    return html_resp(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        render_authorize_error(&state, "server_error", "Internal server error."),
-                    );
+    match action.as_deref() {
+        Some("cancel") => {
+            for raw_nonce in cookies {
+                match state.auth.cancel_flow(&flow_token, raw_nonce, now) {
+                    Ok(cancelled) => {
+                        let resp = see_other(cancelled.redirect_url.as_str());
+                        return state.clear_flow_cookie(resp, &cancelled.flow_id);
+                    }
+                    Err(FlowError::InvalidOrMismatch) => continue,
+                    Err(FlowError::ClientNotAuthorized) => {
+                        return html_resp(
+                            StatusCode::FORBIDDEN,
+                            render_authorize_error(
+                                &state,
+                                "access_denied",
+                                "Client is no longer authorized for this endpoint.",
+                            ),
+                        );
+                    }
+                    Err(FlowError::Entropy(msg)) => {
+                        tracing::error!(error = %msg, "CSPRNG failure during cancel_flow");
+                        return html_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            render_authorize_error(
+                                &state,
+                                "server_error",
+                                "Internal server error.",
+                            ),
+                        );
+                    }
                 }
             }
+            html_resp(
+                StatusCode::FORBIDDEN,
+                render_authorize_error(
+                    &state,
+                    "access_denied",
+                    "Flow cookie does not match this authorization request.",
+                ),
+            )
         }
-        return html_resp(
-            StatusCode::FORBIDDEN,
+        Some("continue") => {
+            for raw_nonce in cookies {
+                match state.auth.redeem_flow(&flow_token, raw_nonce, now) {
+                    Ok(PollOutcome::Pending {
+                        client_id,
+                        endpoint,
+                        redirect_uri,
+                        confirmation_code,
+                        expires_in_secs,
+                        ..
+                    }) => {
+                        // SEC-I10: Re-render pending page with explicit `?f=<urlencoded_flow_token>`
+                        // in `<meta http-equiv="refresh">` so the next poll navigates to GET with `?f=`.
+                        return poll_pending_response(
+                            &state,
+                            &flow_token,
+                            &client_id,
+                            &endpoint,
+                            &redirect_uri,
+                            &confirmation_code,
+                            expires_in_secs,
+                            Some(
+                                "Waiting for operator approval. Enter the code in the admin UI first.",
+                            ),
+                        );
+                    }
+                    Ok(PollOutcome::Approved {
+                        flow_id,
+                        redirect_url,
+                    })
+                    | Ok(PollOutcome::Expired {
+                        flow_id,
+                        redirect_url,
+                    }) => {
+                        let resp = see_other(redirect_url.as_str());
+                        return state.clear_flow_cookie(resp, &flow_id);
+                    }
+                    Err(FlowError::InvalidOrMismatch) => continue,
+                    Err(FlowError::ClientNotAuthorized) => {
+                        return html_resp(
+                            StatusCode::FORBIDDEN,
+                            render_authorize_error(
+                                &state,
+                                "access_denied",
+                                "Client is no longer authorized for this endpoint.",
+                            ),
+                        );
+                    }
+                    Err(FlowError::Entropy(msg)) => {
+                        tracing::error!(error = %msg, "CSPRNG failure during redeem_flow");
+                        return html_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            render_authorize_error(
+                                &state,
+                                "server_error",
+                                "Internal server error.",
+                            ),
+                        );
+                    }
+                }
+            }
+            html_resp(
+                StatusCode::FORBIDDEN,
+                render_authorize_error(
+                    &state,
+                    "access_denied",
+                    "Flow cookie does not match this authorization request.",
+                ),
+            )
+        }
+        _ => html_resp(
+            StatusCode::BAD_REQUEST,
             render_authorize_error(
                 &state,
-                "access_denied",
-                "Flow cookie does not match this authorization request.",
+                "invalid_request",
+                "Invalid authorization poll action.",
             ),
-        );
-    }
-
-    for raw_nonce in cookies {
-        match state.auth.redeem_flow(&flow_token, raw_nonce, now) {
-            Ok(PollOutcome::Pending {
-                client_id,
-                endpoint,
-                redirect_uri,
-                confirmation_code,
-                expires_in_secs,
-                ..
-            }) => {
-                return poll_waiting_response(
-                    &state,
-                    &flow_token,
-                    &client_id,
-                    &endpoint,
-                    &redirect_uri,
-                    &confirmation_code,
-                    Some(expires_in_secs),
-                    Some("Waiting for operator approval. Enter the code in the admin UI first."),
-                );
-            }
-            Ok(PollOutcome::Approved {
-                flow_id,
-                redirect_url,
-            })
-            | Ok(PollOutcome::Expired {
-                flow_id,
-                redirect_url,
-            }) => {
-                let resp = see_other(redirect_url.as_str());
-                return state.clear_flow_cookie(resp, &flow_id);
-            }
-            Err(FlowError::InvalidOrMismatch) => continue,
-            Err(FlowError::ClientNotAuthorized) => {
-                return html_resp(
-                    StatusCode::FORBIDDEN,
-                    render_authorize_error(
-                        &state,
-                        "access_denied",
-                        "Client is no longer authorized for this endpoint.",
-                    ),
-                );
-            }
-            Err(FlowError::Entropy(msg)) => {
-                tracing::error!(error = %msg, "CSPRNG failure during redeem_flow");
-                return html_resp(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    render_authorize_error(&state, "server_error", "Internal server error."),
-                );
-            }
-        }
-    }
-
-    html_resp(
-        StatusCode::FORBIDDEN,
-        render_authorize_error(
-            &state,
-            "access_denied",
-            "Flow cookie does not match this authorization request.",
         ),
-    )
+    }
 }
 
 fn poll_form_csp(redirect_uri: &str) -> HeaderValue {
@@ -603,18 +632,29 @@ fn poll_form_csp(redirect_uri: &str) -> HeaderValue {
     HeaderValue::from_str(&policy).expect("valid CSP header value")
 }
 
+fn finalize_poll_html(markup: Markup, redirect_uri: &str) -> Response {
+    let mut resp = html_resp(StatusCode::OK, markup);
+    resp.headers_mut()
+        .insert(header::CONTENT_SECURITY_POLICY, poll_form_csp(redirect_uri));
+    resp.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
 #[allow(clippy::too_many_arguments)]
-fn poll_waiting_response(
+fn poll_pending_response(
     state: &AuthHttpState,
     flow_token: &str,
     client_id: &ClientId,
     endpoint: &EndpointName,
     redirect_uri: &str,
     confirmation_code: &str,
-    expires_in_secs: Option<u64>,
+    expires_in_secs: u64,
     notice: Option<&str>,
 ) -> Response {
-    let markup = render_poll_waiting(
+    let markup = render_poll_pending(
         state,
         flow_token,
         client_id,
@@ -624,14 +664,26 @@ fn poll_waiting_response(
         expires_in_secs,
         notice,
     );
-    let mut resp = html_resp(StatusCode::OK, markup);
-    resp.headers_mut()
-        .insert(header::CONTENT_SECURITY_POLICY, poll_form_csp(redirect_uri));
-    resp.headers_mut().insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+    finalize_poll_html(markup, redirect_uri)
+}
+
+fn poll_approved_response(
+    state: &AuthHttpState,
+    flow_token: &str,
+    client_id: &ClientId,
+    endpoint: &EndpointName,
+    redirect_uri: &str,
+    confirmation_code: &str,
+) -> Response {
+    let markup = render_poll_approved(
+        state,
+        flow_token,
+        client_id,
+        endpoint,
+        redirect_uri,
+        confirmation_code,
     );
-    resp
+    finalize_poll_html(markup, redirect_uri)
 }
 
 fn authorize_error_response(state: &AuthHttpState, err: AuthorizeError) -> Response {
@@ -742,20 +794,21 @@ fn set_no_store_headers(headers: &mut HeaderMap) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_poll_waiting(
+fn render_poll_pending(
     state: &AuthHttpState,
     flow_token: &str,
     client_id: &ClientId,
     endpoint: &EndpointName,
     redirect_uri: &str,
     confirmation_code: &str,
-    expires_in_secs: Option<u64>,
+    expires_in_secs: u64,
     notice: Option<&str>,
 ) -> Markup {
     let poll_action = state.path("/authorize/poll");
+    let poll_refresh_url = state.poll_url_with_token(flow_token);
     page_with_refresh(
         &state.title,
-        Some(POLL_REFRESH_SECS),
+        Some((POLL_REFRESH_SECS, &poll_refresh_url)),
         html! {
             header { h1 { (&state.title) } }
             div class="card" {
@@ -775,15 +828,52 @@ fn render_poll_waiting(
                     dd { code { (endpoint.as_str()) } }
                     dt { "Redirect URI" }
                     dd { code { (redirect_uri) } }
-                    @if let Some(secs) = expires_in_secs {
-                        dt { "Expires In" }
-                        dd { (secs) " seconds (page refreshes automatically)" }
-                    }
+                    dt { "Expires In" }
+                    dd { (expires_in_secs) " seconds (page refreshes automatically)" }
                 }
                 form method="post" action=(poll_action) {
                     input type="hidden" name="f" value=(flow_token);
                     div class="actions" {
-                        button class="primary" type="submit" name="action" value="continue" { "Continue" }
+                        button type="submit" name="action" value="continue" { "Complete Authorization" }
+                        button class="danger" type="submit" name="action" value="cancel" { "Cancel" }
+                    }
+                }
+            }
+        },
+    )
+}
+
+fn render_poll_approved(
+    state: &AuthHttpState,
+    flow_token: &str,
+    client_id: &ClientId,
+    endpoint: &EndpointName,
+    redirect_uri: &str,
+    confirmation_code: &str,
+) -> Markup {
+    let poll_action = state.path("/authorize/poll");
+    page(
+        &state.title,
+        html! {
+            header { h1 { (&state.title) } }
+            div class="card" {
+                h2 { "Authorization Approved" }
+                p class="banner ok" {
+                    "Operator approval recorded. Click Complete Authorization below to return to the client."
+                }
+                div class="code-box" { (confirmation_code) }
+                dl {
+                    dt { "Client" }
+                    dd { code { (client_id.as_str()) } }
+                    dt { "Target Endpoint" }
+                    dd { code { (endpoint.as_str()) } }
+                    dt { "Redirect URI" }
+                    dd { code { (redirect_uri) } }
+                }
+                form method="post" action=(poll_action) {
+                    input type="hidden" name="f" value=(flow_token);
+                    div class="actions" {
+                        button class="primary" type="submit" name="action" value="continue" { "Complete Authorization" }
                         button class="danger" type="submit" name="action" value="cancel" { "Cancel" }
                     }
                 }

@@ -2,9 +2,11 @@
 //! (`pub(crate)` — never exposed externally).
 
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::marker::PhantomData;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use gateway_core::SecretPath;
@@ -15,6 +17,94 @@ use crate::crypto::{CryptoError, ct_eq_bytes, hmac_sha256, random_bytes};
 pub(crate) const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 pub(crate) const MIN_SECRET_BYTES: usize = 32;
 
+#[cfg(all(
+    unix,
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
+))]
+const O_NOFOLLOW: i32 = 0o400_000;
+#[cfg(all(
+    unix,
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const O_NOFOLLOW: i32 = 0o100_000;
+#[cfg(all(
+    unix,
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )
+))]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))
+))]
+compile_error!("unsupported Unix target architecture for O_NOFOLLOW");
+
+#[cfg(all(
+    unix,
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(all(
+    unix,
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )
+))]
+const O_NONBLOCK: i32 = 0x0004;
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SecretError {
     #[error("failed to read secret file '{path}': {source}")]
@@ -23,6 +113,10 @@ pub(crate) enum SecretError {
         #[source]
         source: std::io::Error,
     },
+    #[error("secret file '{0}' must not be a symlink")]
+    Symlink(PathBuf),
+    #[error("secret file '{0}' must be a regular file")]
+    NotRegularFile(PathBuf),
     #[error("secret file '{0}' is empty")]
     Empty(PathBuf),
     #[error("secret file '{0}' exceeds 64 KiB")]
@@ -100,7 +194,40 @@ impl fmt::Debug for SigningKey {
     }
 }
 
-/// Reads a secret file with bounded size (`<= 64 KiB`), resolving relative paths via `creds_dir`.
+#[cfg(unix)]
+fn open_secret_file(resolved: &Path) -> Result<File, SecretError> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(resolved)
+        .map_err(|source| {
+            // `open(O_NOFOLLOW)` already rejected the path atomically; inspect `symlink_metadata`
+            // only in the error path to surface a clear cross-Unix diagnostic (Linux ELOOP,
+            // FreeBSD EMLINK, NetBSD EFTYPE).
+            if std::fs::symlink_metadata(resolved).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                SecretError::Symlink(resolved.to_path_buf())
+            } else {
+                SecretError::Io {
+                    path: resolved.to_path_buf(),
+                    source,
+                }
+            }
+        })
+}
+
+#[cfg(not(unix))]
+fn open_secret_file(resolved: &Path) -> Result<File, SecretError> {
+    OpenOptions::new()
+        .read(true)
+        .open(resolved)
+        .map_err(|source| SecretError::Io {
+            path: resolved.to_path_buf(),
+            source,
+        })
+}
+
+/// Reads a regular, non-symlink secret file with bounded size (`<= 64 KiB`), resolving relative
+/// paths via `creds_dir` (`SEC-I04`).
 pub(crate) fn read_secret_file(
     path: &SecretPath,
     creds_dir: Option<&Path>,
@@ -110,10 +237,19 @@ pub(crate) fn read_secret_file(
         path: resolved.clone(),
         source,
     };
-    let mut buf = Zeroizing::new(Vec::new());
-    File::open(&resolved)
-        .map_err(io_err)?
-        .take(MAX_SECRET_FILE_BYTES + 1)
+    let file = open_secret_file(&resolved)?;
+    let meta = file.metadata().map_err(io_err)?;
+    if !meta.is_file() {
+        return Err(SecretError::NotRegularFile(resolved));
+    }
+    if meta.len() > MAX_SECRET_FILE_BYTES {
+        return Err(SecretError::TooLarge(resolved));
+    }
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(MAX_SECRET_FILE_BYTES as usize)
+        .saturating_add(32);
+    let mut buf = Zeroizing::new(Vec::with_capacity(cap));
+    file.take(MAX_SECRET_FILE_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(io_err)?;
     if buf.len() as u64 > MAX_SECRET_FILE_BYTES {
@@ -288,6 +424,42 @@ mod tests {
         assert!(matches!(
             read_secret_file(&SecretPath::new(&big).unwrap(), None),
             Err(SecretError::TooLarge(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_loading_rejects_symlinks_directories_and_devices_on_unix() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let target = tmp.path().join("real.secret");
+        std::fs::write(&target, "s".repeat(40)).unwrap();
+
+        // Symlink to a valid secret file MUST be rejected via O_NOFOLLOW
+        let link = tmp.path().join("link.secret");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            matches!(
+                read_secret_file(&SecretPath::new(&link).unwrap(), None),
+                Err(SecretError::Symlink(_))
+            ),
+            "symlink secret file must be rejected"
+        );
+        assert!(read_secret_text_min(&SecretPath::new(&link).unwrap(), None).is_err());
+        assert!(read_signing_key(&SecretPath::new(&link).unwrap(), None).is_err());
+
+        // Directory MUST be rejected via fstat is_file()
+        let dir = tmp.path().join("subdir");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(matches!(
+            read_secret_file(&SecretPath::new(&dir).unwrap(), None),
+            Err(SecretError::NotRegularFile(_))
+        ));
+
+        // Character device (/dev/null) MUST be rejected via fstat is_file()
+        assert!(matches!(
+            read_secret_file(&SecretPath::new("/dev/null").unwrap(), None),
+            Err(SecretError::NotRegularFile(_))
         ));
     }
 }

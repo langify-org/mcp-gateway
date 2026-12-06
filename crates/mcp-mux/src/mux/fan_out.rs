@@ -1,9 +1,11 @@
 //! Parallel list aggregation (`fan_out`) with bounded pagination, cursor-cycle detection,
-//! fail-closed aggregate item/byte budgets, [`crate::ToolPolicy`] filtering, partial-failure
+//! real-time shared item/byte budgets (`SEC-L07`), per-grant concurrency quotas (`SEC-M01`),
+//! per-grant task filtering (`SEC-M02`), [`crate::ToolPolicy`] filtering, partial-failure
 //! observability (`_meta["x-mcpgw/failedUpstreams"]`), and deterministic sorting (§4.3).
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gateway_core::UpstreamId;
 use http::{Response, StatusCode};
@@ -11,13 +13,15 @@ use serde_json::{Map, Value, json};
 use tokio::task::JoinSet;
 use tracing::warn;
 
-use crate::cache::CacheHint;
+use crate::cache::{CacheHint, CacheScope};
 use crate::codec::{TOOL_NAME_WARN_LEN, encode_name, encode_uri};
 use crate::policy::{PolicyContext, ToolPolicy};
 use crate::protocol::{
-    ClientProtocol, ERR_INTERNAL_ERROR, META_FAILED_UPSTREAMS, META_SERVER_INFO, MuxBody,
-    jsonrpc_error_response, jsonrpc_result_response,
+    ClientProtocol, ERR_INTERNAL_ERROR, ERR_UPSTREAM_OVERLOADED, META_FAILED_UPSTREAMS,
+    META_SERVER_INFO, MuxBody, jsonrpc_error_response, jsonrpc_error_response_with_headers,
+    jsonrpc_result_response,
 };
+use crate::runtime::MuxRuntimeState;
 use crate::transport::{CallContext, UpstreamTransport};
 use crate::upstream::{UpstreamCallError, UpstreamClient, UpstreamRpcSpec};
 
@@ -100,20 +104,106 @@ impl FanOutKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BudgetExceeded {
+    Items(usize),
+    Bytes(usize),
+}
+
+/// Real-time shared remaining-item and remaining-byte budget counters across all
+/// per-upstream page-fetching tasks in a single `fan_out` request (`SEC-L07`).
+struct SharedFanOutBudget {
+    remaining_items: Arc<AtomicUsize>,
+    remaining_bytes: Arc<AtomicUsize>,
+    max_items: usize,
+    max_bytes: usize,
+}
+
+fn try_sub_atomic(counter: &AtomicUsize, amount: usize) -> bool {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let Some(next) = cur.checked_sub(amount) else {
+            return false;
+        };
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+impl SharedFanOutBudget {
+    fn new(max_items: usize, max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            remaining_items: Arc::new(AtomicUsize::new(max_items)),
+            remaining_bytes: Arc::new(AtomicUsize::new(max_bytes)),
+            max_items,
+            max_bytes,
+        })
+    }
+
+    fn consume_item(&self, byte_len: usize) -> Result<(), BudgetExceeded> {
+        if !try_sub_atomic(&self.remaining_items, 1) {
+            return Err(BudgetExceeded::Items(self.max_items));
+        }
+        if byte_len > 0 && !try_sub_atomic(&self.remaining_bytes, byte_len) {
+            // Refund the item slot we just decremented before failing on bytes.
+            self.remaining_items.fetch_add(1, Ordering::Release);
+            return Err(BudgetExceeded::Bytes(self.max_bytes));
+        }
+        Ok(())
+    }
+
+    fn refund(&self, items: usize, bytes: usize) {
+        if items > 0 {
+            self.remaining_items.fetch_add(items, Ordering::Release);
+        }
+        if bytes > 0 {
+            self.remaining_bytes.fetch_add(bytes, Ordering::Release);
+        }
+    }
+}
+
+enum FanOutTaskError {
+    Budget(BudgetExceeded),
+    Upstream(UpstreamCallError),
+}
+
 struct UpstreamPagesOutcome {
-    items: Vec<(String, Value, usize)>,
+    items: Vec<(String, Value)>,
     hint: CacheHint,
     incomplete: bool,
+}
+
+fn budget_exceeded_response(req_id: Value, exceeded: BudgetExceeded) -> Response<MuxBody> {
+    let msg = match exceeded {
+        BudgetExceeded::Items(max_items) => {
+            format!("fan-out item count exceeded aggregate cap of {max_items} items")
+        }
+        BudgetExceeded::Bytes(max_bytes) => {
+            format!("fan-out payload size exceeded aggregate cap of {max_bytes} bytes")
+        }
+    };
+    jsonrpc_error_response(
+        StatusCode::BAD_GATEWAY,
+        req_id,
+        ERR_INTERNAL_ERROR,
+        msg,
+        None,
+    )
 }
 
 impl<T: UpstreamTransport + 'static> McpMux<T> {
     /// Parallel list aggregation across all configured upstreams (§4.3).
     ///
+    /// - Enforces per-grant & global concurrency quotas via [`MuxRuntimeState`] (`SEC-M01`),
+    ///   rejecting overflow with `-32003` / HTTP `503`.
     /// - Never broadcasts `Mcp-Param-*` headers (§4.2).
     /// - Applies [`ToolPolicy::filter_tools`] on `tools/list` prior to name qualification.
+    /// - Filters `tasks/list` entries strictly to tasks owned by `ctx.grant_id` (`SEC-M02`).
     /// - Enforces bounded pagination (`max_pagination_pages`, default 16) + cursor cycle detection.
-    /// - Fail-closes with `-32603` / HTTP `502` if aggregate item count exceeds `max_fan_out_items`
-    ///   (4096) or aggregate serialized bytes exceed `max_fan_out_bytes` (8 MiB).
+    /// - Shares real-time item/byte budgets across all upstream page fetchers and aborts
+    ///   sibling tasks immediately on overflow (`SEC-L07`, `-32603` / HTTP `502`).
     /// - Sets `ttlMs = 0`, `cacheScope = "private"`, and `_meta["x-mcpgw/failedUpstreams"]` on
     ///   partial failure or 16-page/cycle truncation; returns an error response when ALL upstreams fail.
     pub(super) async fn handle_fan_out(
@@ -124,33 +214,66 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
         params: Option<&Value>,
         client_proto: ClientProtocol,
     ) -> Response<MuxBody> {
+        let upstreams = self.inner.snapshot.upstreams();
+
+        // SEC-M01: Reserve per-grant/global concurrency slots for the upstreams dispatched.
+        let mut slots_guard = match self
+            .inner
+            .runtime
+            .in_flight()
+            .acquire_slots(&ctx.grant_id, upstreams.len())
+        {
+            Ok(g) => g,
+            Err(e) => {
+                return jsonrpc_error_response_with_headers(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    req_id,
+                    ERR_UPSTREAM_OVERLOADED,
+                    e.to_string(),
+                    None,
+                    Some(1),
+                );
+            }
+        };
+
         let base_meta = params
             .and_then(Value::as_object)
             .and_then(|p| p.get("_meta"))
             .cloned();
         let cfg = &self.inner.snapshot.config;
         let max_pages = cfg.max_pagination_pages;
-        let max_items = cfg.max_fan_out_items;
-        let max_bytes = cfg.max_fan_out_bytes;
+        let budget = SharedFanOutBudget::new(cfg.max_fan_out_items, cfg.max_fan_out_bytes);
         let policy_ctx = PolicyContext::from(ctx);
 
         // JoinSet aborts all remaining upstream page fetches immediately if this request is dropped
-        // or if the aggregate budget cap is exceeded.
+        // or if the shared aggregate budget cap is exceeded.
         let mut tasks = JoinSet::new();
-        for u in self.inner.snapshot.upstreams() {
+        for u in upstreams {
             let cli = self.inner.client.clone();
+            let runtime = Arc::clone(&self.inner.runtime);
             let upstream = u.clone();
             let meta = base_meta.clone();
             let policy = Arc::clone(&cfg.tool_policy);
             let pctx = policy_ctx.clone();
+            let shared_budget = Arc::clone(&budget);
 
             tasks.spawn(async move {
-                fetch_upstream_pages(cli, upstream, kind, meta, max_pages, policy, pctx).await
+                fetch_upstream_pages(
+                    cli,
+                    runtime,
+                    upstream,
+                    kind,
+                    meta,
+                    max_pages,
+                    policy,
+                    pctx,
+                    shared_budget,
+                )
+                .await
             });
         }
 
         let mut all_items: Vec<(String, Value)> = Vec::new();
-        let mut total_bytes: usize = 0;
         let mut hints: Vec<CacheHint> = Vec::new();
         let mut failed_upstreams: BTreeSet<UpstreamId> = BTreeSet::new();
         let mut hard_errors: Vec<(UpstreamId, UpstreamCallError)> = Vec::new();
@@ -158,6 +281,7 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
         let mut had_task_panic = false;
 
         while let Some(res) = tasks.join_next().await {
+            slots_guard.release_one();
             let Ok((upstream, outcome)) = res else {
                 had_task_panic = true;
                 continue;
@@ -168,46 +292,16 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
                     if pages.incomplete {
                         failed_upstreams.insert(upstream);
                     }
-                    for (key, item, byte_len) in pages.items {
-                        if all_items.len() >= max_items {
-                            return jsonrpc_error_response(
-                                StatusCode::BAD_GATEWAY,
-                                req_id,
-                                ERR_INTERNAL_ERROR,
-                                format!(
-                                    "fan-out item count exceeded aggregate cap of {max_items} items"
-                                ),
-                                None,
-                            );
-                        }
-                        let Some(next_bytes) = total_bytes.checked_add(byte_len) else {
-                            return jsonrpc_error_response(
-                                StatusCode::BAD_GATEWAY,
-                                req_id,
-                                ERR_INTERNAL_ERROR,
-                                format!(
-                                    "fan-out payload size exceeded aggregate cap of {max_bytes} bytes"
-                                ),
-                                None,
-                            );
-                        };
-                        if next_bytes > max_bytes {
-                            return jsonrpc_error_response(
-                                StatusCode::BAD_GATEWAY,
-                                req_id,
-                                ERR_INTERNAL_ERROR,
-                                format!(
-                                    "fan-out payload size exceeded aggregate cap of {max_bytes} bytes"
-                                ),
-                                None,
-                            );
-                        }
-                        total_bytes = next_bytes;
-                        all_items.push((key, item));
-                    }
+                    all_items.extend(pages.items);
                     hints.push(pages.hint);
                 }
-                Err(e) => {
+                Err(FanOutTaskError::Budget(exceeded)) => {
+                    // SEC-L07: Immediately abort all sibling page-fetching tasks!
+                    tasks.abort_all();
+                    drop(slots_guard);
+                    return budget_exceeded_response(req_id, exceeded);
+                }
+                Err(FanOutTaskError::Upstream(e)) => {
                     warn!(
                         upstream = %upstream,
                         method = kind.method(),
@@ -219,12 +313,10 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
                 }
             }
         }
+        drop(slots_guard);
 
         // If configured upstreams are non-empty and ALL upstreams failed hard -> return error (§4.3).
-        if !self.inner.snapshot.upstreams().is_empty()
-            && succeeded_upstreams == 0
-            && !hard_errors.is_empty()
-        {
+        if !upstreams.is_empty() && succeeded_upstreams == 0 && !hard_errors.is_empty() {
             hard_errors.sort_by(|(a, _), (b, _)| a.cmp(b));
             let (_, first_err) = hard_errors
                 .into_iter()
@@ -244,6 +336,10 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
 
         let items_json: Vec<Value> = all_items.into_iter().map(|(_, v)| v).collect();
         let mut merged_hint = CacheHint::merge_all(hints);
+        if kind == FanOutKind::Tasks {
+            // SEC-M02: Per-grant filtered task lists must never be publicly cached.
+            merged_hint.cache_scope = CacheScope::Private;
+        }
         let degraded = had_task_panic || !failed_upstreams.is_empty();
         if degraded {
             // §4.3: partial failure or 16-page cap reached -> ttlMs = 0 AND cacheScope = "private"!
@@ -297,16 +393,21 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_upstream_pages<T: UpstreamTransport>(
     client: UpstreamClient<T>,
+    runtime: Arc<MuxRuntimeState>,
     upstream: UpstreamId,
     kind: FanOutKind,
     base_meta: Option<Value>,
     max_pages: usize,
     policy: Arc<dyn ToolPolicy>,
     policy_ctx: PolicyContext,
-) -> (UpstreamId, Result<UpstreamPagesOutcome, UpstreamCallError>) {
-    let mut items: Vec<(String, Value, usize)> = Vec::new();
+    budget: Arc<SharedFanOutBudget>,
+) -> (UpstreamId, Result<UpstreamPagesOutcome, FanOutTaskError>) {
+    let mut items: Vec<(String, Value)> = Vec::new();
+    let mut consumed_items: usize = 0;
+    let mut consumed_bytes: usize = 0;
     let mut hint_acc: Option<CacheHint> = None;
     let mut cursor: Option<String> = None;
     let mut seen_cursors: HashSet<String> = HashSet::new();
@@ -331,7 +432,10 @@ async fn fetch_upstream_pages<T: UpstreamTransport>(
 
         let mut result = match client.call_jsonrpc(&upstream, &spec).await {
             Ok(r) => r,
-            Err(e) => return (upstream, Err(e)),
+            Err(e) => {
+                budget.refund(consumed_items, consumed_bytes);
+                return (upstream, Err(FanOutTaskError::Upstream(e)));
+            }
         };
 
         let page_hint = CacheHint::from_result_value(&result);
@@ -345,15 +449,32 @@ async fn fetch_upstream_pages<T: UpstreamTransport>(
             .and_then(Value::as_array_mut)
         {
             let raw_items: Vec<Value> = std::mem::take(arr);
-            let filtered_items = if kind == FanOutKind::Tools {
-                policy.filter_tools(&policy_ctx, &upstream, raw_items)
-            } else {
-                raw_items
+            let filtered_items = match kind {
+                FanOutKind::Tools => policy.filter_tools(&policy_ctx, &upstream, raw_items),
+                // SEC-M02: Filter tasks/list strictly to tasks owned by this grant!
+                FanOutKind::Tasks => raw_items
+                    .into_iter()
+                    .filter(|item| {
+                        item.get("taskId")
+                            .and_then(Value::as_str)
+                            .is_some_and(|tid| {
+                                runtime.is_task_owner(&upstream, tid, &policy_ctx.grant_id)
+                            })
+                    })
+                    .collect(),
+                FanOutKind::Prompts | FanOutKind::Resources | FanOutKind::ResourceTemplates => {
+                    raw_items
+                }
             };
             for mut item in filtered_items {
                 if let Some(key) = kind.rewrite_item(&upstream, &mut item) {
                     let byte_len = serde_json::to_vec(&item).map_or(0, |v| v.len());
-                    items.push((key, item, byte_len));
+                    if let Err(exceeded) = budget.consume_item(byte_len) {
+                        return (upstream, Err(FanOutTaskError::Budget(exceeded)));
+                    }
+                    consumed_items = consumed_items.saturating_add(1);
+                    consumed_bytes = consumed_bytes.saturating_add(byte_len);
+                    items.push((key, item));
                 }
             }
         }

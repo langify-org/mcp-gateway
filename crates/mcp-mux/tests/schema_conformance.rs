@@ -64,24 +64,30 @@ impl SchemaValidator {
         let def_names = [
             "JSONRPCResultResponse",
             "JSONRPCErrorResponse",
+            "DiscoverRequest",
             "DiscoverResult",
+            "ListToolsRequest",
             "ListToolsResult",
+            "CallToolRequest",
             "CallToolResult",
             "InputRequiredResult",
             "ResourceLink",
             "Resource",
             "ListResourcesResult",
             "ListResourceTemplatesResult",
+            "ReadResourceRequest",
             "ReadResourceResult",
             "ListPromptsResult",
             "GetPromptResult",
             "CompleteResult",
+            "SubscriptionsListenRequest",
             "SubscriptionsListenResult",
             "SubscriptionsAcknowledgedNotification",
             "ResourceUpdatedNotification",
             "ToolListChangedNotification",
             "PromptListChangedNotification",
             "ResourceListChangedNotification",
+            "CancelledNotification",
         ];
 
         let mut defs = HashMap::with_capacity(def_names.len());
@@ -180,6 +186,8 @@ impl UpstreamTransport for SchemaMockTransport {
         }
     }
 }
+
+type SseFrameSender = mpsc::Sender<Result<Frame<Bytes>, std::io::Error>>;
 
 struct VecBody(mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>);
 
@@ -690,12 +698,16 @@ async fn official_2026_07_28_schema_conformance_subscriptions_frames() {
     let validator = SchemaValidator::new(true);
 
     // Two-attempt mock: attempt 1 sends ack + 1 update then drops unexpectedly;
-    // attempt 2 reconnects (triggering synthetic list_changed + resources/updated) then completes cleanly!
+    // attempt 2 reconnects (triggering synthetic list_changed + resources/updated) and stays open
+    // until graceful gateway shutdown emits terminal SubscriptionsListenResult (complete)!
     let attempt = Arc::new(Mutex::new(0usize));
     let attempt_c = Arc::clone(&attempt);
+    let keep_open_tx: Arc<Mutex<Vec<SseFrameSender>>> = Arc::new(Mutex::new(Vec::new()));
+    let keep_open_c = Arc::clone(&keep_open_tx);
 
     let transport = SchemaMockTransport::default().with_stream("cal", move |req| {
         let att = Arc::clone(&attempt_c);
+        let hold = Arc::clone(&keep_open_c);
         async move {
             let body: Value = serde_json::from_slice(&read_bytes(req.into_body()).await).unwrap();
             let id = body["id"].clone();
@@ -733,18 +745,8 @@ async fn official_2026_07_28_schema_conformance_subscriptions_frames() {
                 // Unexpected drop (EOF without completion frame) -> triggers reconnect + synthesis!
                 drop(tx);
             } else {
-                // Clean upstream completion!
-                tx.send(Ok(Frame::data(format_sse_json(&json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "resultType": "complete",
-                        "_meta": { META_SUBSCRIPTION_ID: id }
-                    }
-                })))))
-                .await
-                .unwrap();
-                drop(tx);
+                // Keep reconnected stream open until gateway shutdown triggers terminal complete!
+                hold.lock().unwrap().push(tx);
             }
 
             Ok(Response::builder()
@@ -792,10 +794,15 @@ async fn official_2026_07_28_schema_conformance_subscriptions_frames() {
     let mut body = resp.into_body();
     let mut parser = SseParser::new(1024 * 1024);
     let mut events = Vec::new();
+    let mut shutdown_triggered = false;
     while let Some(frame) = body.frame().await {
         let data = frame.unwrap().into_data().unwrap();
         for ev in parser.push(&data).unwrap() {
             events.push(serde_json::from_str::<Value>(&ev.data).unwrap());
+        }
+        if events.len() == 6 && !shutdown_triggered {
+            shutdown_triggered = true;
+            mux.runtime().trigger_shutdown();
         }
     }
 
@@ -953,4 +960,440 @@ async fn ext_tasks_separate_from_core_schema_validates_envelope_and_embedded_lin
         fetched["result"]["result"]["content"][0]["uri"],
         "x-mcpgw:jobs/https://example.com/artifacts/job-42.json"
     );
+}
+
+/// Minimal FIPS 180-4 SHA-256 helper (zero extra crate dependencies) used to verify
+/// vendored schema provenance offline (`MIN-11`).
+fn sha256_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (acc, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *acc = acc.wrapping_add(v);
+        }
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{word:08x}");
+    }
+    hex
+}
+
+/// Asserts exact SHA-256 digest, byte length, `$schema`, and `$defs` count of the vendored
+/// official MCP `2026-07-28` schema (`MIN-11`).
+#[test]
+fn vendored_schema_provenance_sha256_and_metadata() {
+    // Self-check FIPS 180-4 NIST test vectors.
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    const EXPECTED_SHA256: &str =
+        "2e3a8972df2154523045cd33e388f8856b3505cbcd7d38d048f3cd3cf6c5d937";
+    assert_eq!(
+        sha256_hex(OFFICIAL_SCHEMA_RAW.as_bytes()),
+        EXPECTED_SHA256,
+        "vendored mcp-2026-07-28.schema.json SHA-256 mismatch (update tests/schemas/README.md if intentionally refreshed)"
+    );
+    assert_eq!(OFFICIAL_SCHEMA_RAW.len(), 182_025);
+
+    let parsed: Value = serde_json::from_str(OFFICIAL_SCHEMA_RAW).unwrap();
+    assert_eq!(
+        parsed["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    assert_eq!(parsed["$defs"].as_object().unwrap().len(), 155);
+}
+
+/// Validates ACTUAL inbound AND outbound JSON-RPC requests generated by [`mcp_mux::McpMux`]
+/// (`DiscoverRequest`, `ListToolsRequest`, `CallToolRequest`, `ReadResourceRequest`,
+/// `SubscriptionsListenRequest`, `CancelledNotification`) against the vendored official
+/// `mcp-2026-07-28.schema.json` with strict RFC 3986 format assertions (`MIN-11`).
+#[tokio::test]
+async fn official_2026_07_28_schema_conformance_inbound_and_outbound_requests() {
+    let validator = SchemaValidator::new(true);
+
+    let captured_outbound: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_rpc = Arc::clone(&captured_outbound);
+    let cap_stream = Arc::clone(&captured_outbound);
+    let cancel_started = Arc::new(tokio::sync::Notify::new());
+    let cancel_started_c = Arc::clone(&cancel_started);
+    let cancel_seen = Arc::new(tokio::sync::Notify::new());
+    let cancel_seen_c = Arc::clone(&cancel_seen);
+    let keep_sub_tx: Arc<Mutex<Vec<SseFrameSender>>> = Arc::new(Mutex::new(Vec::new()));
+    let keep_sub_c = Arc::clone(&keep_sub_tx);
+
+    let transport = SchemaMockTransport::default()
+        .with_rpc("docs", move |req| {
+            let cap = Arc::clone(&cap_rpc);
+            let started = Arc::clone(&cancel_started_c);
+            let seen = Arc::clone(&cancel_seen_c);
+            async move {
+                let body: Value =
+                    serde_json::from_slice(&read_bytes(req.into_body()).await).unwrap();
+                let method = body["method"].as_str().unwrap().to_owned();
+                let id = body.get("id").cloned().unwrap_or(Value::Null);
+                cap.lock().unwrap().push((method.clone(), body.clone()));
+                match method.as_str() {
+                    "server/discover" => Ok(json_ok(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "resultType": "complete",
+                            "supportedVersions": [PROTOCOL_2026_07_28],
+                            "capabilities": { "tools": { "listChanged": true } },
+                            "ttlMs": 30000,
+                            "cacheScope": "public"
+                        }
+                    }))),
+                    "tools/list" => {
+                        let cursor = body["params"].get("cursor").and_then(Value::as_str);
+                        if cursor.is_none() {
+                            Ok(json_ok(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "resultType": "complete",
+                                    "tools": [{ "name": "search", "inputSchema": { "type": "object" } }],
+                                    "nextCursor": "page-2",
+                                    "ttlMs": 10000,
+                                    "cacheScope": "public"
+                                }
+                            })))
+                        } else {
+                            Ok(json_ok(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "resultType": "complete",
+                                    "tools": [{ "name": "slow", "inputSchema": { "type": "object" } }],
+                                    "ttlMs": 10000,
+                                    "cacheScope": "public"
+                                }
+                            })))
+                        }
+                    }
+                    "tools/call" => match body["params"]["name"].as_str().unwrap() {
+                        "search" => Ok(json_ok(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "resultType": "complete",
+                                "content": [{ "type": "text", "text": "ok" }]
+                            }
+                        }))),
+                        "slow" => {
+                            started.notify_one();
+                            std::future::pending::<Result<UpstreamResponse, TransportError>>().await
+                        }
+                        other => panic!("unexpected tool {other}"),
+                    },
+                    "resources/read" => Ok(json_ok(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "resultType": "complete",
+                            "contents": [{ "uri": body["params"]["uri"], "text": "body" }],
+                            "ttlMs": 10000,
+                            "cacheScope": "private"
+                        }
+                    }))),
+                    "notifications/cancelled" => {
+                        seen.notify_one();
+                        Ok(Response::builder()
+                            .status(StatusCode::ACCEPTED)
+                            .body(mcp_mux::empty_body())
+                            .unwrap())
+                    }
+                    other => panic!("unexpected rpc method {other}"),
+                }
+            }
+        })
+        .with_stream("docs", move |req| {
+            let cap = Arc::clone(&cap_stream);
+            let hold = Arc::clone(&keep_sub_c);
+            async move {
+                let body: Value =
+                    serde_json::from_slice(&read_bytes(req.into_body()).await).unwrap();
+                let method = body["method"].as_str().unwrap().to_owned();
+                let id = body["id"].clone();
+                cap.lock().unwrap().push((method, body));
+                let (tx, rx) = mpsc::channel(4);
+                tx.send(Ok(Frame::data(format_sse_json(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/subscriptions/acknowledged",
+                    "params": {
+                        "notifications": {
+                            "toolsListChanged": true,
+                            "resourceSubscriptions": ["file:///docs/guide.md"]
+                        },
+                        "_meta": { META_SUBSCRIPTION_ID: id }
+                    }
+                })))))
+                .await
+                .unwrap();
+                hold.lock().unwrap().push(tx);
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(VecBody(rx).boxed_unsync())
+                    .unwrap())
+            }
+        });
+
+    let mux = McpMux::new(
+        [UpstreamSpec::new(
+            UpstreamId::parse("docs").unwrap(),
+            ProtocolMode::V2026_07_28,
+        )],
+        transport,
+    );
+    let ctx = test_ctx();
+
+    // Helper: validate inbound JSON body before sending to McpMux.
+    let build_and_validate_inbound =
+        |def: &str, method: &str, id: Option<Value>, mut params: Value, mcp_name: Option<&str>| {
+            if id.is_some()
+                && let Some(obj) = params.as_object_mut()
+            {
+                let meta = obj
+                    .entry("_meta")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .unwrap();
+                meta.entry(META_PROTOCOL_VERSION)
+                    .or_insert_with(|| json!(PROTOCOL_2026_07_28));
+                meta.entry(META_CLIENT_CAPABILITIES)
+                    .or_insert_with(|| json!({}));
+            }
+            let mut envelope = serde_json::Map::new();
+            envelope.insert("jsonrpc".to_owned(), json!("2.0"));
+            if let Some(req_id) = id {
+                envelope.insert("id".to_owned(), req_id);
+            }
+            envelope.insert("method".to_owned(), json!(method));
+            envelope.insert("params".to_owned(), params);
+            let body = Value::Object(envelope);
+            validator.assert_valid(def, &body);
+
+            let mut b = Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .header(MCP_PROTOCOL_VERSION, PROTOCOL_2026_07_28)
+                .header(MCP_METHOD, method);
+            if let Some(name) = mcp_name {
+                b = b.header(MCP_NAME, encode_http_header_value(name));
+            }
+            b.body(full_body(serde_json::to_vec(&body).unwrap()))
+                .unwrap()
+        };
+
+    // 1. DiscoverRequest
+    let (st, _) = read_json(
+        mux.handle(
+            &ctx,
+            build_and_validate_inbound(
+                "DiscoverRequest",
+                "server/discover",
+                Some(json!(1)),
+                json!({}),
+                None,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. ListToolsRequest (exercises both initial and paginated outbound ListToolsRequest!)
+    let (st, _) = read_json(
+        mux.handle(
+            &ctx,
+            build_and_validate_inbound(
+                "ListToolsRequest",
+                "tools/list",
+                Some(json!(2)),
+                json!({}),
+                None,
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 3. CallToolRequest
+    let (st, _) = read_json(
+        mux.handle(
+            &ctx,
+            build_and_validate_inbound(
+                "CallToolRequest",
+                "tools/call",
+                Some(json!(3)),
+                json!({ "name": "docs__search", "arguments": { "q": "mcp" } }),
+                Some("docs__search"),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 4. ReadResourceRequest
+    let quri = "x-mcpgw:docs/file:///docs/guide.md";
+    let (st, _) = read_json(
+        mux.handle(
+            &ctx,
+            build_and_validate_inbound(
+                "ReadResourceRequest",
+                "resources/read",
+                Some(json!(4)),
+                json!({ "uri": quri }),
+                Some(quri),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 5. SubscriptionsListenRequest
+    let sub_resp = mux
+        .handle(
+            &ctx,
+            build_and_validate_inbound(
+                "SubscriptionsListenRequest",
+                "subscriptions/listen",
+                Some(json!("sub-req-1")),
+                json!({
+                    "notifications": {
+                        "toolsListChanged": true,
+                        "resourceSubscriptions": [quri]
+                    }
+                }),
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(sub_resp.status(), StatusCode::OK);
+    drop(sub_resp);
+
+    // 6. CancelledNotification (cancel an in-flight CallToolRequest to trigger outbound CancelledNotification!)
+    let mux_c = mux.clone();
+    let ctx_c = ctx.clone();
+    let slow_req = build_and_validate_inbound(
+        "CallToolRequest",
+        "tools/call",
+        Some(json!("cancel-me")),
+        json!({ "name": "docs__slow", "arguments": {} }),
+        Some("docs__slow"),
+    );
+    let slow_task = tokio::spawn(async move { mux_c.handle(&ctx_c, slow_req).await });
+    cancel_started.notified().await;
+
+    let cancel_resp = mux
+        .handle(
+            &ctx,
+            build_and_validate_inbound(
+                "CancelledNotification",
+                "notifications/cancelled",
+                None,
+                json!({ "requestId": "cancel-me", "reason": "user aborted" }),
+                None,
+            ),
+        )
+        .await;
+    assert_eq!(cancel_resp.status(), StatusCode::ACCEPTED);
+    cancel_seen.notified().await;
+    let _ = slow_task.await.unwrap();
+
+    // Validate EVERY actual outbound JSON-RPC request emitted by McpMux against official schema!
+    let outbound = captured_outbound.lock().unwrap().clone();
+    let mut validated_counts: HashMap<&str, usize> = HashMap::new();
+    for (method, payload) in &outbound {
+        let def = match method.as_str() {
+            "server/discover" => "DiscoverRequest",
+            "tools/list" => "ListToolsRequest",
+            "tools/call" => "CallToolRequest",
+            "resources/read" => "ReadResourceRequest",
+            "subscriptions/listen" => "SubscriptionsListenRequest",
+            "notifications/cancelled" => "CancelledNotification",
+            other => panic!("unexpected outbound method {other}"),
+        };
+        validator.assert_valid(def, payload);
+        *validated_counts.entry(def).or_insert(0) += 1;
+    }
+
+    assert_eq!(validated_counts.get("DiscoverRequest"), Some(&1));
+    assert_eq!(validated_counts.get("ListToolsRequest"), Some(&2)); // page 1 + cursor page 2
+    assert_eq!(validated_counts.get("CallToolRequest"), Some(&2)); // search + slow
+    assert_eq!(validated_counts.get("ReadResourceRequest"), Some(&1));
+    assert_eq!(validated_counts.get("SubscriptionsListenRequest"), Some(&1));
+    assert_eq!(validated_counts.get("CancelledNotification"), Some(&1));
 }

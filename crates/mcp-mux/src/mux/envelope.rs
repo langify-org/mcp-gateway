@@ -1,11 +1,13 @@
 //! Strict MCP `2026-07-28` and `2025-xx` HTTP header, protocol version, and `_meta` validation (§4.2, §4.4).
 
-use http::{HeaderMap, Response};
+use http::Response;
+use http::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 
 use crate::headers::{
     MCP_METHOD, MCP_NAME, MCP_PROTOCOL_VERSION, decode_http_header_value,
     expected_mcp_name_from_params, get_single_header, method_uses_mcp_name,
+    validate_and_extract_mcp_param_headers,
 };
 use crate::protocol::{
     ClientProtocol, META_CLIENT_CAPABILITIES, META_PROTOCOL_VERSION, MuxBody, PROTOCOL_2025_03_26,
@@ -15,6 +17,11 @@ use crate::protocol::{
 
 use super::McpMux;
 
+pub(super) struct ValidatedEnvelope {
+    pub(super) client_proto: ClientProtocol,
+    pub(super) mcp_param_headers: Vec<(HeaderName, HeaderValue)>,
+}
+
 impl<T> McpMux<T> {
     pub(super) fn validate_envelope(
         &self,
@@ -22,16 +29,19 @@ impl<T> McpMux<T> {
         method: &str,
         params: Option<&Value>,
         id_opt: &Option<Value>,
-    ) -> Result<ClientProtocol, Response<MuxBody>> {
+    ) -> Result<ValidatedEnvelope, Response<MuxBody>> {
         let err_id = id_opt.clone().unwrap_or(Value::Null);
         let allow_legacy = self.inner.snapshot.config.allow_legacy_2025;
 
-        // 1. Reject duplicate MCP-Protocol-Version, Mcp-Method, or Mcp-Name headers (-32020, 400).
+        // 1. Reject duplicate MCP-Protocol-Version, Mcp-Method, or Mcp-Name headers (-32020, 400),
+        //    and validate Mcp-Param-* uniqueness, count (<= 16), value length (<= 4096), and codec.
         let raw_version = get_single_header(headers, MCP_PROTOCOL_VERSION)
             .map_err(|e| err_header_mismatch(err_id.clone(), e.to_string()))?;
         let raw_method = get_single_header(headers, MCP_METHOD)
             .map_err(|e| err_header_mismatch(err_id.clone(), e.to_string()))?;
         let header_name_raw = get_single_header(headers, MCP_NAME)
+            .map_err(|e| err_header_mismatch(err_id.clone(), e.to_string()))?;
+        let mcp_param_headers = validate_and_extract_mcp_param_headers(headers)
             .map_err(|e| err_header_mismatch(err_id.clone(), e.to_string()))?;
 
         let header_version = match raw_version {
@@ -201,8 +211,9 @@ impl<T> McpMux<T> {
                 ));
             }
         } else {
-            // 2025-xx compat: if Mcp-Method or Mcp-Name is explicitly provided, still enforce match
-            // and canonical Base64 validation.
+            // 2025-xx compat (SEC-L04): if Mcp-Method or Mcp-Name is explicitly provided,
+            // strictly enforce canonical Base64 validation and body consistency (rejecting
+            // unexpected Mcp-Name or missing/mismatched body target with -32020).
             if let Some(hm) = header_method
                 && hm != method
             {
@@ -212,13 +223,22 @@ impl<T> McpMux<T> {
                 ));
             }
             if let Some(raw_name) = header_name_raw {
+                if !method_uses_mcp_name(method) {
+                    return Err(err_header_mismatch(
+                        err_id,
+                        format!("unexpected Mcp-Name header for method {method}"),
+                    ));
+                }
                 let decoded = decode_http_header_value(raw_name).map_err(|e| {
                     err_header_mismatch(err_id.clone(), format!("invalid Mcp-Name header: {e}"))
                 })?;
-                if method_uses_mcp_name(method)
-                    && let Some(expected) = expected_mcp_name_from_params(method, params)
-                    && decoded != expected
-                {
+                let Some(expected) = expected_mcp_name_from_params(method, params) else {
+                    return Err(err_header_mismatch(
+                        err_id,
+                        format!("Mcp-Name header present but body missing target for {method}"),
+                    ));
+                };
+                if decoded != expected {
                     return Err(err_header_mismatch(
                         err_id,
                         "Mcp-Name header does not match request body parameter",
@@ -227,6 +247,9 @@ impl<T> McpMux<T> {
             }
         }
 
-        Ok(client_proto)
+        Ok(ValidatedEnvelope {
+            client_proto,
+            mcp_param_headers,
+        })
     }
 }

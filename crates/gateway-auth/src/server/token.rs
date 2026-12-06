@@ -2,7 +2,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use gateway_core::{ClientId, EndpointName, GrantId, UnixSecs};
+use gateway_core::{ClientId, EndpointName, GrantId, UnixSecs, hex_nibble};
 use zeroize::Zeroizing;
 
 use crate::code::{AuthCodeRecord, CodeTakeError};
@@ -366,16 +366,6 @@ struct BasicCredentials {
     raw_secret: Zeroizing<String>,
     decoded_id: Zeroizing<String>,
     decoded_secret: Zeroizing<String>,
-}
-
-#[inline]
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Decodes an RFC 6749 §2.3.1 `application/x-www-form-urlencoded` credential component

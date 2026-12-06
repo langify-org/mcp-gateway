@@ -126,13 +126,13 @@ pub use crate::lifecycle::{CredentialStateKind, PendingError};
 pub use crate::oauth::RemoteRevocation;
 pub use crate::pipeline::{OutboundRequest, OutboundResponse, VaultBody, empty_body, full_body};
 pub use crate::refined::{
-    CredentialId, CredentialIdPred, OutboundUrl, OutboundUrlPred, RedirectUrl, RedirectUrlPred,
-    RefinedError, callback_url,
+    CredentialId, CredentialIdPred, OutboundUrl, OutboundUrlPred, RefinedError,
+    UpstreamCallbackUrl, UpstreamCallbackUrlPred, callback_url,
 };
 pub use crate::runtime::{
     AUDIT_TARGET, BeginOutcome, CredentialStatus, FlowNonce, FlowNonceError, OpenError,
-    ShutdownHandle, StatusReport, VaultAdmin, VaultAdminError, VaultClient, open,
-    parse_endpoints_fingerprint_hex,
+    ShutdownHandle, StatusReport, VaultAdmin, VaultAdminError, VaultClient, VaultConfigSnapshot,
+    VaultRuntime, open, parse_endpoints_fingerprint_hex,
 };
 pub use crate::spec::{
     ConfigError, CredentialSpec, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_MAX_CONCURRENT_RPC,

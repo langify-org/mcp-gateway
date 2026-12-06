@@ -23,6 +23,7 @@
 
 use std::convert::Infallible;
 
+use crate::hex::hex_encode_lower;
 use crate::refined::{Predicate, Refined};
 
 /// Maximum length of an [`UpstreamId`] in bytes/characters.
@@ -33,8 +34,6 @@ pub const MAX_ENDPOINT_NAME_LEN: usize = 64;
 
 /// Maximum length of a [`ClientId`] in bytes/characters.
 pub const MAX_CLIENT_ID_LEN: usize = 128;
-
-const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// Validation error for nominal identifier types.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -174,12 +173,8 @@ impl GrantId {
     /// Encodes 16 random bytes (128 bits) as a canonical 32-character lowercase hex [`GrantId`].
     #[must_use]
     pub fn from_bytes(bytes: [u8; 16]) -> Self {
-        let mut s = String::with_capacity(32);
-        for b in bytes {
-            s.push(LOWER_HEX[usize::from(b >> 4)] as char);
-            s.push(LOWER_HEX[usize::from(b & 0x0f)] as char);
-        }
-        Self::new(s).expect("32 lowercase hex digits always satisfy GrantIdPred")
+        Self::new(hex_encode_lower(&bytes))
+            .expect("32 lowercase hex digits always satisfy GrantIdPred")
     }
 }
 

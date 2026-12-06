@@ -1,18 +1,20 @@
 use std::borrow::Borrow;
 use std::convert::Infallible;
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use gateway_core::{CleanPath, PathError, Predicate, PublicBaseUrl, Refined, clamp_expiry_secs};
+use gateway_core::{
+    HttpUrlPolicy, ParsedHttpUrl, PathError, Predicate, PublicBaseUrl, Refined, UrlError,
+    clamp_expiry_secs, parse_http_url,
+};
 use serde::ser::{
     self, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
     SerializeTupleStruct, SerializeTupleVariant,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
-use url::{Host, Url};
+use url::Url;
 
 /// Validation error for `token-vault`-specific refined value types.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -33,19 +35,31 @@ impl From<Infallible> for RefinedError {
     }
 }
 
+impl From<UrlError> for RefinedError {
+    fn from(err: UrlError) -> Self {
+        match err {
+            UrlError::Invalid(msg) => Self::InvalidUrl(msg),
+            UrlError::Parse(e) => Self::UrlParse(e),
+            UrlError::Path(e) => Self::Path(e),
+        }
+    }
+}
+
 /// Predicate for [`CredentialId`]: `1..=64` ASCII `[a-zA-Z0-9_-]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CredentialIdPred;
 
 /// Predicate for [`OutboundUrl`]: `https://` or exact loopback IP (`http://127.0.0.1` / `http://[::1]`),
-/// no userinfo, no fragment, no port `0`, and [`CleanPath`]-validated path.
+/// no userinfo, no query, no fragment, no port `0`, canonical IPv4/IPv6 host, and
+/// `gateway_core::CleanPath`-validated path via [`gateway_core::parse_http_url`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OutboundUrlPred;
 
-/// Predicate for [`RedirectUrl`]: `https://` or loopback (`127.0.0.1`, `[::1]`, `localhost`),
-/// no userinfo, no fragment, no port `0`, and [`CleanPath`]-validated path.
+/// Predicate for [`UpstreamCallbackUrl`]: `https://` or loopback (`127.0.0.1`, `[::1]`, `localhost`),
+/// no userinfo, no query, no fragment, no port `0`, canonical IPv4/IPv6 host, and
+/// `gateway_core::CleanPath`-validated path via [`gateway_core::parse_http_url`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RedirectUrlPred;
+pub struct UpstreamCallbackUrlPred;
 
 /// Nominal identifier for an upstream credential (`[credentials.<id>]`).
 pub type CredentialId = Refined<String, CredentialIdPred>;
@@ -61,110 +75,49 @@ impl Predicate<String> for CredentialIdPred {
     }
 }
 
-fn check_parsed_url(u: &Url, allow_localhost: bool) -> Result<(), RefinedError> {
-    if !u.username().is_empty() || u.password().is_some() {
-        return Err(RefinedError::InvalidUrl("userinfo forbidden"));
-    }
-    if u.fragment().is_some() {
-        return Err(RefinedError::InvalidUrl("fragment forbidden"));
-    }
-    if u.port() == Some(0) {
-        return Err(RefinedError::InvalidUrl("port 0 forbidden"));
-    }
-    let host = u.host().ok_or(RefinedError::InvalidUrl("host required"))?;
-    match u.scheme() {
-        "https" => Ok(()),
-        "http" => match host {
-            Host::Ipv4(ip) if ip == Ipv4Addr::LOCALHOST => Ok(()),
-            Host::Ipv6(ip) if ip == Ipv6Addr::LOCALHOST => Ok(()),
-            Host::Domain(d) if allow_localhost && d.eq_ignore_ascii_case("localhost") => Ok(()),
-            _ => Err(RefinedError::InvalidUrl("http requires loopback host")),
-        },
-        _ => Err(RefinedError::InvalidUrl("scheme must be https or http")),
-    }
-}
+const OUTBOUND_URL_POLICY: HttpUrlPolicy = HttpUrlPolicy {
+    allow_http_loopback_ip: true,
+    allow_http_localhost: false,
+    allow_query: false,
+    allow_trailing_slash: true,
+    forbid_localhost: false,
+};
 
-/// Validates raw URL syntax BEFORE `url::Url::parse` runs WHATWG normalization,
-/// enforcing a strict `https://` or `http://` scheme prefix and validating the raw
-/// path via `gateway_core::CleanPath` so traversal segments and malformed `%` escapes
-/// cannot be silently collapsed.
-fn parse_raw_http_url(raw: &str, allow_localhost: bool) -> Result<Url, RefinedError> {
-    if raw.is_empty() {
-        return Err(RefinedError::InvalidUrl("empty URL"));
-    }
-    if raw
-        .bytes()
-        .any(|b| b < 0x20 || b == 0x7f || b == b'\\' || b == b'#' || b.is_ascii_whitespace())
-    {
-        return Err(RefinedError::InvalidUrl("forbidden character in URL"));
-    }
-    let rest = if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://") {
-        &raw[8..]
-    } else if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://") {
-        &raw[7..]
-    } else {
-        return Err(RefinedError::InvalidUrl(
-            "scheme must be https:// or http://",
-        ));
-    };
-    let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
-    let authority = &rest[..auth_end];
-    if authority.is_empty() {
-        return Err(RefinedError::InvalidUrl("host required"));
-    }
-    if authority.contains('@') {
-        return Err(RefinedError::InvalidUrl("userinfo forbidden"));
-    }
-    let after_auth = &rest[auth_end..];
-    let raw_path = match after_auth.find('?') {
-        Some(q) => &after_auth[..q],
-        None => after_auth,
-    };
-    let clean_path = if raw_path.is_empty() {
-        CleanPath::root()
-    } else {
-        CleanPath::parse(raw_path)?
-    };
-    let mut u = Url::parse(raw)?;
-    check_parsed_url(&u, allow_localhost)?;
-    u.set_path(clean_path.as_str());
-    if u.path() != clean_path.as_str() {
-        return Err(RefinedError::InvalidUrl("path failed canonical round-trip"));
-    }
-    Ok(u)
-}
+const UPSTREAM_CALLBACK_URL_POLICY: HttpUrlPolicy = HttpUrlPolicy {
+    allow_http_loopback_ip: true,
+    allow_http_localhost: true,
+    allow_query: false,
+    allow_trailing_slash: true,
+    forbid_localhost: false,
+};
 
-fn validate_parsed_http_url(mut v: Url, allow_localhost: bool) -> Result<Url, RefinedError> {
-    check_parsed_url(&v, allow_localhost)?;
-    let clean = CleanPath::parse(v.path())?;
-    v.set_path(clean.as_str());
-    if v.path() != clean.as_str() {
-        return Err(RefinedError::InvalidUrl("path failed canonical round-trip"));
-    }
-    Ok(v)
+fn parse_with_policy(raw: &str, policy: HttpUrlPolicy) -> Result<Url, RefinedError> {
+    parse_http_url(raw, policy)
+        .map(ParsedHttpUrl::into_url)
+        .map_err(Into::into)
 }
 
 impl Predicate<Url> for OutboundUrlPred {
     type Error = RefinedError;
 
     fn validate(v: Url) -> Result<Url, Self::Error> {
-        validate_parsed_http_url(v, false)
+        parse_with_policy(v.as_str(), OUTBOUND_URL_POLICY)
     }
 
     fn parse_raw(raw: &str) -> Result<Url, Self::Error> {
-        parse_raw_http_url(raw, false)
+        parse_with_policy(raw, OUTBOUND_URL_POLICY)
     }
 }
 
-impl Predicate<Url> for RedirectUrlPred {
+impl Predicate<Url> for UpstreamCallbackUrlPred {
     type Error = RefinedError;
 
     fn validate(v: Url) -> Result<Url, Self::Error> {
-        validate_parsed_http_url(v, true)
+        parse_with_policy(v.as_str(), UPSTREAM_CALLBACK_URL_POLICY)
     }
 
     fn parse_raw(raw: &str) -> Result<Url, Self::Error> {
-        parse_raw_http_url(raw, true)
+        parse_with_policy(raw, UPSTREAM_CALLBACK_URL_POLICY)
     }
 }
 
@@ -275,18 +228,18 @@ impl<'de> Deserialize<'de> for OutboundUrl {
     }
 }
 
-/// Strictly validated upstream OAuth redirect URI (`https://`, `http://127.0.0.1`,
-/// `http://[::1]`, or `http://localhost`).
+/// Strictly validated upstream OAuth callback URL (`https://`, `http://127.0.0.1`,
+/// `http://[::1]`, or `http://localhost`), normalized via [`gateway_core::parse_http_url`].
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RedirectUrl(Refined<Url, RedirectUrlPred>);
+pub struct UpstreamCallbackUrl(Refined<Url, UpstreamCallbackUrlPred>);
 
-impl RedirectUrl {
-    /// Parses and validates a [`RedirectUrl`] from a raw string.
+impl UpstreamCallbackUrl {
+    /// Parses and validates an [`UpstreamCallbackUrl`] from a raw string.
     pub fn parse(raw: &str) -> Result<Self, RefinedError> {
         Refined::parse(raw).map(Self)
     }
 
-    /// Validates an already-parsed [`url::Url`] as a [`RedirectUrl`].
+    /// Validates an already-parsed [`url::Url`] as an [`UpstreamCallbackUrl`].
     pub fn new(url: Url) -> Result<Self, RefinedError> {
         Refined::new(url).map(Self)
     }
@@ -325,25 +278,25 @@ impl RedirectUrl {
     }
 }
 
-impl AsRef<str> for RedirectUrl {
+impl AsRef<str> for UpstreamCallbackUrl {
     fn as_ref(&self) -> &str {
         self.as_str()
     }
 }
 
-impl Borrow<str> for RedirectUrl {
+impl Borrow<str> for UpstreamCallbackUrl {
     fn borrow(&self) -> &str {
         self.as_str()
     }
 }
 
-impl fmt::Display for RedirectUrl {
+impl fmt::Display for UpstreamCallbackUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
 }
 
-impl FromStr for RedirectUrl {
+impl FromStr for UpstreamCallbackUrl {
     type Err = RefinedError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -351,7 +304,7 @@ impl FromStr for RedirectUrl {
     }
 }
 
-impl TryFrom<&str> for RedirectUrl {
+impl TryFrom<&str> for UpstreamCallbackUrl {
     type Error = RefinedError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
@@ -359,7 +312,7 @@ impl TryFrom<&str> for RedirectUrl {
     }
 }
 
-impl TryFrom<String> for RedirectUrl {
+impl TryFrom<String> for UpstreamCallbackUrl {
     type Error = RefinedError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
@@ -369,13 +322,13 @@ impl TryFrom<String> for RedirectUrl {
 
 /// Serializes identically to `Url::Display` (`serialize_str`) to preserve byte-identical
 /// `OBV1` `binding_hash` digests.
-impl Serialize for RedirectUrl {
+impl Serialize for UpstreamCallbackUrl {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.collect_str(self.as_url())
     }
 }
 
-impl<'de> Deserialize<'de> for RedirectUrl {
+impl<'de> Deserialize<'de> for UpstreamCallbackUrl {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(d)?;
         Self::parse(&raw).map_err(serde::de::Error::custom)
@@ -385,13 +338,14 @@ impl<'de> Deserialize<'de> for RedirectUrl {
 /// Computes the default upstream OAuth callback URI (`{base}/auth/callback/{id}`),
 /// matching `oauth-broker` `OBV1` `binding_hash` byte-for-byte.
 #[must_use]
-pub fn callback_url(base: &PublicBaseUrl, id: &CredentialId) -> RedirectUrl {
+pub fn callback_url(base: &PublicBaseUrl, id: &CredentialId) -> UpstreamCallbackUrl {
     let raw = format!(
         "{}{}/auth/callback/{id}",
         base.origin(),
         base.base_path_prefix()
     );
-    RedirectUrl::parse(&raw).expect("PublicBaseUrl + CredentialId always forms a valid RedirectUrl")
+    UpstreamCallbackUrl::parse(&raw)
+        .expect("PublicBaseUrl + CredentialId always forms a valid UpstreamCallbackUrl")
 }
 
 pub(crate) fn safe_mono_add(base: Instant, secs: u64) -> Instant {
@@ -649,24 +603,41 @@ mod tests {
     }
 
     #[test]
-    fn outbound_and_redirect_urls_enforce_scheme_loopback_path_and_no_userinfo_or_fragment() {
+    fn outbound_and_callback_urls_enforce_unified_http_url_policy() {
         let https = OutboundUrl::parse("https://api.example.com/v1").unwrap();
         assert!(https.is_https() && !https.is_loopback_http());
         assert_eq!(https.authority(), "api.example.com");
         assert_eq!(https.origin(), "https://api.example.com");
+        assert_eq!(
+            OutboundUrl::new(Url::parse("https://api.example.com/v1").unwrap()).unwrap(),
+            https
+        );
 
         let v4 = OutboundUrl::parse("http://127.0.0.1:8080/mcp").unwrap();
         assert!(v4.is_loopback_http() && v4.authority() == "127.0.0.1:8080");
         let v6 = OutboundUrl::parse("http://[::1]:8080/mcp").unwrap();
         assert!(v6.is_loopback_http() && v6.authority() == "[::1]:8080");
+        // Non-shortened IPv6 loopback canonicalizes identically to `[::1]`.
+        let v6_long = OutboundUrl::parse("http://[0:0:0:0:0:0:0:1]:8080/mcp").unwrap();
+        assert_eq!(v6_long, v6);
+        assert_eq!(v6_long.as_str(), "http://[::1]:8080/mcp");
+        // HTTPS localhost remains permitted for OutboundUrl (only cleartext http://localhost is blocked).
+        assert!(OutboundUrl::parse("https://localhost:8443/mcp").is_ok());
 
         for bad in [
             "",
             "http://localhost:8080/mcp",
+            "http://localhost.:8080/mcp",
+            "https://localhost.:8443/mcp",
+            "http://127.1:8080/mcp",
+            "http://0177.0.0.1:8080/mcp",
+            "http://2130706433:8080/mcp",
+            "http://127.0.0.1.:8080/mcp",
             "http://127.0.0.2:8080",
             "http://example.com",
             "https://user:pass@example.com",
             "https://example.com/#frag",
+            "https://example.com/api?tenant=1",
             "https://example.com:0/mcp",
             "https://example.com/a/../b",
             "https://example.com/a/%2e%2e/b",
@@ -674,20 +645,48 @@ mod tests {
             "https://example.com/a/..;/b",
             "https://example.com/a//b",
             "https://example.com/a\\b",
+            "https://example.com/a%5Cb",
+            "https://example.com/a%5cb",
+            "https:example.com/a://b",
             "javascript://https://example.com",
             "ftp://example.com",
         ] {
             assert!(OutboundUrl::parse(bad).is_err(), "should reject {bad}");
         }
 
-        assert!(RedirectUrl::parse("http://localhost:3118/oauth/callback").is_ok());
-        assert!(RedirectUrl::parse("http://127.0.0.1:3118/cb").is_ok());
-        assert!(RedirectUrl::parse("http://[::1]:3118/cb").is_ok());
-        assert!(RedirectUrl::parse("http://evil.example.com/cb").is_err());
-        assert!(RedirectUrl::parse("https://user@example.com/cb").is_err());
-        assert!(RedirectUrl::parse("https://example.com/cb#f").is_err());
-        assert!(RedirectUrl::parse("https://example.com:0/cb").is_err());
-        assert!(RedirectUrl::parse("https://example.com/a/../cb").is_err());
+        assert!(UpstreamCallbackUrl::parse("http://localhost:3118/oauth/callback").is_ok());
+        assert!(UpstreamCallbackUrl::parse("http://127.0.0.1:3118/cb").is_ok());
+        let cb_v6 = UpstreamCallbackUrl::parse("http://[::1]:3118/cb").unwrap();
+        assert_eq!(
+            UpstreamCallbackUrl::parse("http://[0::1]:3118/cb").unwrap(),
+            cb_v6
+        );
+        assert_eq!(
+            UpstreamCallbackUrl::new(Url::parse("http://localhost:3118/cb").unwrap())
+                .unwrap()
+                .as_str(),
+            "http://localhost:3118/cb"
+        );
+        for bad in [
+            "http://evil.example.com/cb",
+            "http://localhost.:3118/cb",
+            "https://localhost.:3118/cb",
+            "http://127.1:3118/cb",
+            "http://0177.0.0.1:3118/cb",
+            "http://127.0.0.2:3118/cb",
+            "https://user@example.com/cb",
+            "https://example.com/cb#f",
+            "https://example.com/cb?q=1",
+            "https://example.com/cb%5Cx",
+            "https://example.com:0/cb",
+            "https://example.com/a/../cb",
+            "https:example.com/a://b",
+        ] {
+            assert!(
+                UpstreamCallbackUrl::parse(bad).is_err(),
+                "UpstreamCallbackUrl should reject {bad}"
+            );
+        }
 
         let id = CredentialId::parse("google").unwrap();
         let root = PublicBaseUrl::parse("https://auth.example.com/").unwrap();

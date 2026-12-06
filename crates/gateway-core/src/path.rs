@@ -25,6 +25,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::hex::hex_nibble;
+
 const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Error returned when parsing a [`CleanPath`].
@@ -69,16 +71,6 @@ fn is_raw_pchar_non_pct(b: u8) -> bool {
                 | b':'
                 | b'@'
         )
-}
-
-#[inline]
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn format_canonical(segs: &[String], trailing_slash: bool) -> String {

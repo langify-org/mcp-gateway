@@ -25,8 +25,8 @@ use tempfile::TempDir;
 use token_vault::{
     BeginOutcome, CredentialId, CredentialStateKind, FlowNonce, Guarded, OutboundRequest,
     OutboundResponse, Parsed, PendingError, RemoteRevocation, ShutdownHandle, TimeoutKind,
-    TransportError, UnixSecs, UpstreamId, VaultAdmin, VaultAdminError, VaultClient, VaultSpec,
-    empty_body, full_body, open, parse_endpoints_fingerprint_hex,
+    TransportError, UnixSecs, UpstreamId, VaultAdmin, VaultAdminError, VaultClient,
+    VaultConfigSnapshot, VaultSpec, empty_body, full_body, open, parse_endpoints_fingerprint_hex,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
@@ -1762,4 +1762,169 @@ credential = "notion"
     let proof2 = TestOperatorProof;
     assert_eq!(vc2.current_admin_epoch(), 6);
     assert_eq!(guarded_admin2.access(&proof2).admin_epoch(), 6);
+}
+
+#[tokio::test]
+async fn with_config_hot_swaps_upstreams_and_static_creds_while_preserving_oauth_slot_and_permits()
+{
+    let (as_st, _) = spawn_mock_as().await;
+    let (up_st, up_addr) = spawn_mock_upstream().await;
+    let tmp = TempDir::new().unwrap();
+    let sec = tmp.path().join("sec");
+    fs::create_dir_all(&sec).unwrap();
+    fs::write(sec.join("vault.key"), [0x66u8; 32]).unwrap();
+    fs::write(sec.join("api-v1.key"), "static-v1-secret").unwrap();
+    fs::write(sec.join("api-v2.key"), "static-v2-secret").unwrap();
+    let vault_dir = tmp.path().join("vault");
+
+    let cfg1 = format!(
+        r#"
+callback_base_url = "http://127.0.0.1:18092"
+
+[runtime]
+max_concurrent_rpc = 1
+max_concurrent_streams = 1
+
+[storage]
+dir = "{vault}"
+vault_key_file = "vault.key"
+
+[credentials.oauth]
+type = "oauth_dcr"
+auth_server = "{as_url}"
+scopes = ["read"]
+
+[credentials.static-api]
+type = "static"
+token_file = "api-v1.key"
+header = "X-Api-Key"
+prefix = ""
+
+[upstreams.oauth-up]
+url = "http://{up_addr}/v1/oauth"
+credential = "oauth"
+
+[upstreams.static-up]
+url = "http://{up_addr}/v1/static"
+credential = "static-api"
+"#,
+        vault = vault_dir.display(),
+        as_url = as_st.base_url,
+    );
+
+    let spec1: VaultSpec<Parsed> = toml::from_str(&cfg1).unwrap();
+    let (vc1, guarded_admin, _) = open::<TestOperatorProof>(spec1, Some(&sec), TEST_NOW).unwrap();
+    let proof = TestOperatorProof;
+    let oauth_id = CredentialId::parse("oauth").unwrap();
+    complete_dcr_login(guarded_admin.access(&proof), &as_st, &oauth_id).await;
+
+    let oauth_up = UpstreamId::parse("oauth-up").unwrap();
+    let static_up = UpstreamId::parse("static-up").unwrap();
+    let new_up = UpstreamId::parse("new-up").unwrap();
+
+    // Baseline traffic on vc1.
+    let (st1, _, j1) = resp_json(
+        vc1.send_rpc(&static_up, mode_req(Method::POST, None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(j1["path"], "/v1/static");
+    assert_eq!(j1["api_key"], "static-v1-secret");
+
+    // Build swapped VaultConfigSnapshot: rotated static token, new upstream path + extra_headers,
+    // identical OAuth credential binding (so live OAuth grant continues uninterrupted!).
+    let cfg2 = format!(
+        r#"
+callback_base_url = "http://127.0.0.1:18092"
+
+[runtime]
+max_concurrent_rpc = 8
+max_concurrent_streams = 8
+
+[storage]
+dir = "{vault}"
+vault_key_file = "vault.key"
+
+[credentials.oauth]
+type = "oauth_dcr"
+auth_server = "{as_url}"
+scopes = ["read"]
+
+[credentials.static-api]
+type = "static"
+token_file = "api-v2.key"
+header = "X-Api-Key"
+prefix = ""
+
+[upstreams.oauth-up]
+url = "http://{up_addr}/v2/oauth"
+credential = "oauth"
+extra_headers = {{ "X-Env" = "reloaded" }}
+
+[upstreams.new-up]
+url = "http://{up_addr}/v2/new"
+credential = "static-api"
+"#,
+        vault = vault_dir.display(),
+        as_url = as_st.base_url,
+    );
+    let spec2: VaultSpec<Parsed> = toml::from_str(&cfg2).unwrap();
+    let snap2 = Arc::new(VaultConfigSnapshot::load(spec2, Some(&sec)).unwrap());
+    let vc2 = vc1.with_config(snap2);
+    assert!(Arc::ptr_eq(vc1.runtime(), vc2.runtime()));
+
+    // 1. Live OAuth slot is preserved across `with_config` AND hits the new `/v2/oauth` path!
+    let (st_o, _, j_o) = resp_json(
+        vc2.send_rpc(&oauth_up, mode_req(Method::POST, None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_o, StatusCode::OK);
+    assert_eq!(j_o["path"], "/v2/oauth");
+    assert_eq!(j_o["env"], "reloaded");
+    assert!(j_o["auth"].as_str().unwrap().starts_with("Bearer acc-"));
+
+    // 2. Rotated static credential & brand-new upstream route work immediately!
+    let (st_n, _, j_n) = resp_json(
+        vc2.send_rpc(&new_up, mode_req(Method::POST, None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_n, StatusCode::OK);
+    assert_eq!(j_n["path"], "/v2/new");
+    assert_eq!(j_n["api_key"], "static-v2-secret");
+
+    // 3. Shared permit pool: holding the single `rpc_permits` via `vc1` blocks `vc2` with Overloaded!
+    let mut rpc_sse = vc1
+        .send_rpc(&oauth_up, mode_req(Method::POST, Some("sse-gated")))
+        .await
+        .unwrap();
+    let _ = rpc_sse.body_mut().frame().await.unwrap().unwrap();
+    assert_eq!(
+        vc2.send_rpc(&new_up, mode_req(Method::POST, None))
+            .await
+            .unwrap_err(),
+        TransportError::Overloaded {
+            upstream: new_up.clone(),
+        }
+    );
+    up_st.sse_release.notify_waiters();
+    let _ = rpc_sse.into_body().collect().await.unwrap();
+
+    // 4. Changing OAuth credential parameters (different binding_hash) fails closed with AuthRequired!
+    let cfg3 = cfg2.replace(r#"scopes = ["read"]"#, r#"scopes = ["read", "write"]"#);
+    let spec3: VaultSpec<Parsed> = toml::from_str(&cfg3).unwrap();
+    let vc3 = vc1.with_config(Arc::new(
+        VaultConfigSnapshot::load(spec3, Some(&sec)).unwrap(),
+    ));
+    assert_eq!(
+        vc3.send_rpc(&oauth_up, mode_req(Method::POST, None))
+            .await
+            .unwrap_err(),
+        TransportError::AuthRequired { upstream: oauth_up }
+    );
 }

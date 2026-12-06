@@ -34,6 +34,78 @@ pub struct SseEvent {
     pub id: Option<String>,
 }
 
+impl SseEvent {
+    /// Returns `true` for MCP Streamable HTTP priming events carrying an empty `data:`
+    /// payload (e.g. `id: 1\ndata:\n\n`) (`MAJ-01`).
+    #[must_use]
+    pub fn is_priming(&self) -> bool {
+        self.data.is_empty()
+    }
+}
+
+/// Unified classification of an SSE event carrying an MCP JSON-RPC 2.0 frame (`MAJ-01`).
+#[derive(Debug)]
+pub(crate) enum SseJsonRpcEvent {
+    /// Empty `data:` priming event (e.g. `id: 1\ndata:\n\n`) — skip cleanly.
+    Priming,
+    /// Valid JSON-RPC 2.0 notification (`method` present, no `id`).
+    Notification { method: String, message: Value },
+    /// Valid JSON-RPC 2.0 response (`id` present, no `method`, with `result` or `error` object).
+    Response {
+        message: Value,
+        is_result: bool,
+        is_error: bool,
+    },
+    /// Server-initiated JSON-RPC request (`method` and `id` both present).
+    ServerRequest { method: String },
+    /// Non-empty `data:` payload containing invalid JSON or a malformed JSON-RPC envelope.
+    Malformed(&'static str),
+}
+
+/// Classifies a parsed [`SseEvent`] consistently across `dispatch_one`, `subscriptions/listen`,
+/// and `2025-xx` SSE response decoding (`MAJ-01`).
+pub(crate) fn classify_sse_jsonrpc(ev: &SseEvent) -> SseJsonRpcEvent {
+    if ev.is_priming() {
+        return SseJsonRpcEvent::Priming;
+    }
+
+    let Ok(msg) = serde_json::from_str::<Value>(&ev.data) else {
+        return SseJsonRpcEvent::Malformed("upstream SSE frame contained invalid JSON");
+    };
+    if !msg.is_object() {
+        return SseJsonRpcEvent::Malformed("upstream SSE JSON-RPC frame must be an object");
+    }
+
+    let method = msg.get("method").and_then(Value::as_str).map(str::to_owned);
+    let has_id = msg.get("id").is_some();
+
+    match (method, has_id) {
+        (Some(method), true) => SseJsonRpcEvent::ServerRequest { method },
+        (Some(method), false) => SseJsonRpcEvent::Notification {
+            method,
+            message: msg,
+        },
+        (None, true) => {
+            let is_result = msg.get("result").is_some();
+            let is_error = msg.get("error").is_some_and(Value::is_object);
+            if !is_result && !is_error {
+                SseJsonRpcEvent::Malformed(
+                    "upstream SSE response frame contained neither result nor error",
+                )
+            } else {
+                SseJsonRpcEvent::Response {
+                    message: msg,
+                    is_result,
+                    is_error,
+                }
+            }
+        }
+        (None, false) => {
+            SseJsonRpcEvent::Malformed("upstream SSE frame missing both method and id")
+        }
+    }
+}
+
 /// Incremental WHATWG SSE parser supporting arbitrary chunk boundaries,
 /// `\r\n` / `\n` / `\r` line endings, comments, and multi-line `data:` fields.
 pub struct SseParser {
@@ -295,13 +367,12 @@ pub(crate) async fn read_first_jsonrpc_from_sse(
                 return Err(BodyReadError::TooLarge(max_bytes));
             }
             for ev in parser.push(&data)? {
-                if let Ok(val) = serde_json::from_str::<Value>(&ev.data)
-                    && val.get("method").is_none()
-                    && val.get("id").is_some()
-                    && (val.get("result").is_some()
-                        || val.get("error").is_some_and(Value::is_object))
-                {
-                    return Ok(Some(val));
+                match classify_sse_jsonrpc(&ev) {
+                    SseJsonRpcEvent::Response { message, .. } => return Ok(Some(message)),
+                    SseJsonRpcEvent::Priming
+                    | SseJsonRpcEvent::Notification { .. }
+                    | SseJsonRpcEvent::ServerRequest { .. }
+                    | SseJsonRpcEvent::Malformed(_) => {}
                 }
             }
         }
@@ -408,5 +479,37 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err2, BodyReadError::TooLarge(5)));
+    }
+
+    #[tokio::test]
+    async fn classify_sse_jsonrpc_skips_priming_and_flags_malformed_json() {
+        let mut parser = SseParser::new(1024);
+        let priming = parser.push(b"id: 1\ndata:\n\n").unwrap();
+        assert_eq!(priming.len(), 1);
+        assert!(priming[0].is_priming());
+        assert!(matches!(
+            classify_sse_jsonrpc(&priming[0]),
+            SseJsonRpcEvent::Priming
+        ));
+
+        let bad = parser.push(b"data: {broken\n\n").unwrap();
+        assert_eq!(bad.len(), 1);
+        assert!(!bad[0].is_priming());
+        assert!(matches!(
+            classify_sse_jsonrpc(&bad[0]),
+            SseJsonRpcEvent::Malformed(_)
+        ));
+
+        let sse_body = frames_body([
+            Bytes::from_static(b"id: 1\ndata:\n\n"),
+            Bytes::from_static(b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n"),
+            Bytes::from_static(b"data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\n"),
+        ]);
+        let msg = read_first_jsonrpc_from_sse(sse_body, 4096)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg["id"], 7);
+        assert_eq!(msg["result"]["ok"], true);
     }
 }

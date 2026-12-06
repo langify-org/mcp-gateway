@@ -1,10 +1,10 @@
 //! Stateless TV-Login `/authorize`, `/authorize/poll`, and operator `approve_code` methods.
 
-use gateway_core::{ClientId, EndpointName, UnixSecs};
+use gateway_core::{ClientId, EndpointName, UnixSecs, hex_encode_lower};
 
 use crate::capability::{OperatorProof, RedirectLocation};
 use crate::code::AuthCodeRecord;
-use crate::crypto::{encode_lower_hex, random_bytes, random_urlsafe};
+use crate::crypto::{random_bytes, random_urlsafe};
 use crate::flow::{
     APPROVAL_GRACE_TTL_SECS, ApprovalError, ApprovalReceipt, BegunFlow, CancelledFlow, FlowError,
     FlowId, FlowNonce, FlowPayload, FlowStatus, MatchedKey, PollOutcome, approved_digest,
@@ -227,7 +227,7 @@ impl AuthServer {
 
         let fid_bytes = random_bytes::<16>().map_err(|e| AuthorizeError::Entropy(e.to_string()))?;
         let flow_id =
-            FlowId::from_hex32(encode_lower_hex(&fid_bytes)).expect("16 bytes -> 32 hex chars");
+            FlowId::from_hex32(hex_encode_lower(&fid_bytes)).expect("16 bytes -> 32 hex chars");
         let flow_nonce_str =
             random_urlsafe(32).map_err(|e| AuthorizeError::Entropy(e.to_string()))?;
         let nonce_hash = hash_flow_nonce(flow_nonce_str.as_str());

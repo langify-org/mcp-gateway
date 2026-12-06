@@ -13,19 +13,23 @@
       forAllSystems = nixpkgs.lib.genAttrs systems;
       workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
+      workspaceSrc =
+        pkgs:
+        pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [
+            ./Cargo.toml
+            ./Cargo.lock
+            ./crates
+          ];
+        };
+
       mkPackage =
         pkgs:
         pkgs.rustPlatform.buildRustPackage {
           pname = "mcp-gateway";
           version = workspaceVersion;
-          src = pkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = pkgs.lib.fileset.unions [
-              ./Cargo.toml
-              ./Cargo.lock
-              ./crates
-            ];
-          };
+          src = workspaceSrc pkgs;
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [
             "-p"
@@ -38,6 +42,60 @@
             license = licenses.mit;
             mainProgram = "mcp-gateway";
           };
+        };
+
+      mkFmtCheck =
+        pkgs:
+        let
+          fmtSrc = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./crates
+              ./flake.nix
+              ./nix/module.nix
+            ];
+          };
+        in
+        pkgs.runCommand "mcp-gateway-fmt-check"
+          {
+            nativeBuildInputs = [
+              pkgs.cargo
+              pkgs.rustfmt
+              pkgs.nixfmt
+            ];
+          }
+          ''
+            cp -r ${fmtSrc} src
+            chmod -R u+w src
+            cd src
+            cargo fmt --all -- --check
+            nixfmt --check flake.nix nix/module.nix
+            touch "$out"
+          '';
+
+      mkLintCheck =
+        pkgs:
+        pkgs.rustPlatform.buildRustPackage {
+          pname = "mcp-gateway-lint";
+          version = workspaceVersion;
+          src = workspaceSrc pkgs;
+          cargoLock.lockFile = ./Cargo.lock;
+          nativeBuildInputs = [ pkgs.clippy ];
+          CARGO_PROFILE_DEV_DEBUG = "0";
+          doCheck = false;
+          buildPhase = ''
+            runHook preBuild
+            cargo clippy --workspace --all-targets --offline -- -D warnings
+            RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --offline
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            touch "$out"
+            runHook postInstall
+          '';
         };
 
       mkNixosModuleCheck =
@@ -191,10 +249,47 @@
           };
           failedAssertions = map (a: a.message) (nixpkgs.lib.filter (a: !a.assertion) eval.config.assertions);
           configToml = eval.config.environment.etc."mcp-gateway/config.toml".source;
+          evalWithBad =
+            override:
+            (nixpkgs.lib.nixosSystem {
+              inherit system;
+              modules = [
+                self.nixosModules.default
+                {
+                  system.stateVersion = "26.11";
+                  boot.loader.grub.enable = false;
+                  fileSystems."/" = {
+                    device = "/dev/null";
+                    fsType = "ext4";
+                  };
+                  services.mcp-gateway = override;
+                }
+              ];
+            }).config.assertions;
+          hasFailedAssertion = override: nixpkgs.lib.any (a: !a.assertion) (evalWithBad override);
         in
         assert nixpkgs.lib.assertMsg (failedAssertions == [ ]) (
           "NixOS module assertions failed:\n" + nixpkgs.lib.concatStringsSep "\n" failedAssertions
         );
+        assert nixpkgs.lib.assertMsg (
+          eval.config.systemd.services.mcp-gateway.serviceConfig.TimeoutStopSec == 30
+        ) "systemd TimeoutStopSec must be 30";
+        assert nixpkgs.lib.assertMsg (hasFailedAssertion {
+          enable = true;
+          stateDir = "/var/lib/mcp-gateway/../escape";
+        }) "stateDir containing '..' must fail assertion";
+        assert nixpkgs.lib.assertMsg (hasFailedAssertion {
+          enable = true;
+          settings.storage.dir = "/var/lib/mcp-gateway/..";
+        }) "settings.storage.dir ending with '/..' must fail assertion";
+        assert nixpkgs.lib.assertMsg (hasFailedAssertion {
+          enable = true;
+          credentials."bad:name" = "/run/secrets/mcp-gateway/a";
+        }) "LoadCredential name containing ':' must fail assertion";
+        assert nixpkgs.lib.assertMsg (hasFailedAssertion {
+          enable = true;
+          credentials."bad name" = "/run/secrets/mcp-gateway/a";
+        }) "LoadCredential name containing whitespace must fail assertion";
         pkgs.runCommand "mcp-gateway-nixos-module-check" { } ''
           ${nixpkgs.lib.getExe self.packages.${system}.default} check --config ${configToml} --offline
           mkdir -p "$out"
@@ -248,9 +343,17 @@
           };
       };
 
-      checks = forAllSystems (system: {
-        package = self.packages.${system}.default;
-        nixos-module = mkNixosModuleCheck system;
-      });
+      checks = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        {
+          package = self.packages.${system}.default;
+          nixos-module = mkNixosModuleCheck system;
+          fmt = mkFmtCheck pkgs;
+          lint = mkLintCheck pkgs;
+        }
+      );
     };
 }

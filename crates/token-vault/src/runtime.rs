@@ -43,7 +43,8 @@ use crate::secret::{
     random_urlsafe,
 };
 use crate::spec::{
-    ConfigError, CredentialSpec, EndpointMode, InjectAs, Loaded, OAuthCommon, VaultSpec,
+    ConfigError, CredentialSpec, EndpointMode, InjectAs, Loaded, OAuthCommon, RuntimeSpec,
+    UpstreamSpec, VaultSpec,
 };
 use crate::time::unix_now;
 
@@ -110,8 +111,8 @@ pub enum FlowNonceError {
 /// Opaque 256-bit CSPRNG token binding an upstream OAuth connect initiation
 /// ([`VaultAdmin::begin_connect`]) to its callback completion ([`VaultAdmin::finish_connect`]).
 ///
-/// Layer 2 (`mcp-gateway`) stores [`FlowNonce::encode`] in an `HttpOnly` cookie
-/// (`__Host-mcpgw_oauth_flow` / `mcpgw_oauth_flow`) and reconstructs it with
+/// Layer 2 (`mcp-gateway`) stores [`FlowNonce::encode`] in a per-credential `HttpOnly` cookie
+/// (`__Host-mcpgw_oauth_flow.<cred_id>` / `mcpgw_oauth_flow.<cred_id>`) and reconstructs it with
 /// [`FlowNonce::decode`]; `token-vault` itself has zero cookie logic.
 ///
 /// `!Clone`, zeroized on drop, redacted in `Debug`, and compared in constant time.
@@ -275,6 +276,7 @@ enum ClientKind {
 
 struct SlotHandle {
     id: CredentialId,
+    binding_hash: [u8; 32],
     slot: Mutex<Slot>,
     watch_tx: watch::Sender<u64>,
     kind: &'static str,
@@ -492,31 +494,267 @@ impl ShutdownHandle {
     }
 }
 
-/// Outbound HTTP/SSE transport handle keyed by global [`UpstreamId`].
-///
-/// Supports authenticated (OAuth 2.1 or static) and unauthenticated (`credential = None`)
-/// upstreams with separate [`rpc_permits`](Self::send_rpc) and
-/// [`stream_permits`](Self::open_stream) concurrency pools and typed
-/// [`gateway_core::TransportError`] returns (never emits HTTP `401` or synthetic JSON errors).
-#[derive(Clone)]
-pub struct VaultClient(Arc<VaultClientInner>);
+// =============================================================================
+// Public Split Architecture: `VaultConfigSnapshot`, `VaultRuntime`, `VaultClient`
+// =============================================================================
 
-struct VaultClientInner {
+/// Immutable outbound vault configuration snapshot (`runtime` timeouts & margins,
+/// `callback_base_url`, credentials, and upstreams).
+///
+/// Decoupled from [`VaultRuntime`] so callers (and v0.2 `ArcSwap` hot reload) can load and
+/// swap upstream/credential definitions via [`VaultClient::with_config`] or
+/// [`VaultClient::from_parts`] without re-opening `state.sealed` or `vault.lock` and without
+/// disturbing live OAuth slots or concurrency permit pools.
+pub struct VaultConfigSnapshot {
+    runtime: RuntimeSpec,
+    callback_base_url: PublicBaseUrl,
     upstreams: UpstreamTable,
     static_creds: BTreeMap<CredentialId, StaticCred>,
+    static_upstreams: BTreeMap<CredentialId, Vec<UpstreamId>>,
+    credential_kinds: BTreeMap<CredentialId, &'static str>,
+    oauth_bindings: BTreeMap<CredentialId, [u8; 32]>,
+}
+
+struct OAuthSlotSpec {
+    binding_hash: [u8; 32],
+    kind: &'static str,
+    common: OAuthCommon,
+    client: ClientKind,
+    redir: String,
+    manual_paste: bool,
+    upstreams: Vec<UpstreamId>,
+}
+
+struct LoadedConfigParts {
+    config: VaultConfigSnapshot,
+    oauth_specs: BTreeMap<CredentialId, OAuthSlotSpec>,
+}
+
+impl VaultConfigSnapshot {
+    /// Validates `spec` and loads all configured credential & `extra_header_files` secrets into
+    /// an immutable [`VaultConfigSnapshot`] **without** opening `storage.dir`, `state.sealed`,
+    /// or acquiring `vault.lock`.
+    ///
+    /// Designed to be composed with an already-open [`VaultRuntime`] via
+    /// [`VaultClient::with_config`] or [`VaultClient::from_parts`].
+    pub fn load(spec: VaultSpec<Parsed>, creds_dir: Option<&Path>) -> Result<Self, ConfigError> {
+        let loaded = spec.load_config(creds_dir)?;
+        let LoadedConfigParts { config, .. } = Self::from_loaded_parts(
+            loaded.runtime,
+            loaded.callback_base_url,
+            loaded.credentials,
+            loaded.upstreams,
+        )?;
+        Ok(config)
+    }
+
+    fn from_loaded_parts(
+        runtime: RuntimeSpec,
+        callback_base_url: PublicBaseUrl,
+        credentials: BTreeMap<CredentialId, CredentialSpec<Loaded>>,
+        raw_upstreams: BTreeMap<UpstreamId, UpstreamSpec<Loaded>>,
+    ) -> Result<LoadedConfigParts, ConfigError> {
+        let (upstreams, mut by_cred) = build_upstreams(&runtime, &credentials, raw_upstreams)?;
+        let mut static_creds = BTreeMap::new();
+        let mut static_upstreams = BTreeMap::new();
+        let mut credential_kinds = BTreeMap::new();
+        let mut oauth_bindings = BTreeMap::new();
+        let mut oauth_specs = BTreeMap::new();
+
+        for (id, cred) in credentials {
+            let ulist = by_cred.remove(&id).unwrap_or_default();
+            let kind_str = cred.kind_str();
+            credential_kinds.insert(id.clone(), kind_str);
+            let binding_hash = cred.binding_hash(&callback_base_url, &id);
+            let (kind, common, client) = match cred {
+                CredentialSpec::Static(st) => {
+                    let inject = st.inject_as();
+                    static_creds.insert(
+                        id.clone(),
+                        StaticCred {
+                            secret: st.token_file,
+                            inject,
+                        },
+                    );
+                    static_upstreams.insert(id, ulist);
+                    continue;
+                }
+                CredentialSpec::OAuthStatic {
+                    common,
+                    client_id,
+                    client_secret_file,
+                } => (
+                    "oauth_static",
+                    common,
+                    ClientKind::Static(client_id, client_secret_file),
+                ),
+                CredentialSpec::OAuthDcr {
+                    common,
+                    client_name,
+                } => ("oauth_dcr", common, ClientKind::Dcr(client_name)),
+            };
+            let redir = common
+                .effective_redirect_uri(&callback_base_url, &id)
+                .as_str()
+                .to_owned();
+            let manual_paste = common.is_manual_paste();
+            oauth_bindings.insert(id.clone(), binding_hash);
+            oauth_specs.insert(
+                id,
+                OAuthSlotSpec {
+                    binding_hash,
+                    kind,
+                    common,
+                    client,
+                    redir,
+                    manual_paste,
+                    upstreams: ulist,
+                },
+            );
+        }
+
+        let config = Self {
+            runtime,
+            callback_base_url,
+            upstreams,
+            static_creds,
+            static_upstreams,
+            credential_kinds,
+            oauth_bindings,
+        };
+        Ok(LoadedConfigParts {
+            config,
+            oauth_specs,
+        })
+    }
+
+    /// Returns the immutable transport & credential lifecycle tuning parameters.
+    #[must_use]
+    pub fn runtime(&self) -> &RuntimeSpec {
+        &self.runtime
+    }
+
+    /// Returns the public base URL used for computing default OAuth callback URIs.
+    #[must_use]
+    pub fn callback_base_url(&self) -> &PublicBaseUrl {
+        &self.callback_base_url
+    }
+
+    /// Returns `true` if `upstream` is configured in this snapshot.
+    #[must_use]
+    pub fn has_upstream(&self, upstream: &UpstreamId) -> bool {
+        self.upstreams.contains(upstream)
+    }
+
+    /// Returns all configured [`UpstreamId`]s in deterministic sorted order.
+    #[must_use]
+    pub fn upstreams(&self) -> Vec<UpstreamId> {
+        self.upstreams.ids()
+    }
+
+    /// Returns `true` if `credential` is configured in this snapshot.
+    #[must_use]
+    pub fn has_credential(&self, credential: &CredentialId) -> bool {
+        self.credential_kinds.contains_key(credential)
+    }
+
+    /// Returns all configured [`CredentialId`]s in deterministic sorted order.
+    #[must_use]
+    pub fn credentials(&self) -> Vec<CredentialId> {
+        self.credential_kinds.keys().cloned().collect()
+    }
+
+    /// Returns the configured [`CredentialId`] bound to `upstream`, if any.
+    #[must_use]
+    pub fn upstream_credential(&self, upstream: &UpstreamId) -> Option<&CredentialId> {
+        self.upstreams
+            .get(upstream)
+            .and_then(|entry| entry.credential.as_ref())
+    }
+}
+
+impl fmt::Debug for VaultConfigSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultConfigSnapshot")
+            .field("callback_base_url", &self.callback_base_url)
+            .field("upstreams", &self.upstreams.ids())
+            .field("credentials", &self.credentials())
+            .field("runtime", &self.runtime)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Long-lived stateful runtime owned by `token-vault`: sealed `OBV1` file + exclusive
+/// `vault.lock`, live OAuth singleflight slots, `rpc_permits` & `stream_permits` pools,
+/// pooled outbound `hyper` client, refresh tracker, and persisted `admin_epoch`.
+///
+/// Created exclusively by [`open::<P>`] and shared across [`VaultConfigSnapshot`] swaps via
+/// [`VaultClient::with_config`] / [`VaultClient::from_parts`].
+pub struct VaultRuntime {
+    vault: VaultStore,
     slots: BTreeMap<CredentialId, Arc<SlotHandle>>,
     outbound: OutboundClient,
     rpc_permits: Arc<Semaphore>,
     stream_permits: Arc<Semaphore>,
-    margin: u64,
+    tracker: Arc<RefreshTracker>,
     refresher: Arc<RefreshSink>,
     admin_epoch: Arc<AtomicU64>,
+}
+
+impl VaultRuntime {
+    /// Returns the current persisted vault `admin_epoch`.
+    #[must_use]
+    pub fn current_admin_epoch(&self) -> u64 {
+        self.admin_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of currently available permits in the `rpc_permits` pool.
+    #[must_use]
+    pub fn available_rpc_permits(&self) -> usize {
+        self.rpc_permits.available_permits()
+    }
+
+    /// Returns the number of currently available permits in the `stream_permits` pool.
+    #[must_use]
+    pub fn available_stream_permits(&self) -> usize {
+        self.stream_permits.available_permits()
+    }
+
+    /// Returns the OAuth [`CredentialId`]s backed by live runtime slots in sorted order.
+    #[must_use]
+    pub fn oauth_credentials(&self) -> Vec<CredentialId> {
+        self.slots.keys().cloned().collect()
+    }
+}
+
+impl fmt::Debug for VaultRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultRuntime")
+            .field("admin_epoch", &self.current_admin_epoch())
+            .field("oauth_slot_count", &self.slots.len())
+            .field("available_rpc_permits", &self.available_rpc_permits())
+            .field("available_stream_permits", &self.available_stream_permits())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Outbound HTTP/SSE transport handle keyed by global [`UpstreamId`].
+///
+/// Lightweight composed view of an immutable [`Arc<VaultConfigSnapshot>`] and a long-lived
+/// [`Arc<VaultRuntime>`]. Supports authenticated (OAuth 2.1 or static) and unauthenticated
+/// (`credential = None`) upstreams with separate [`rpc_permits`](Self::send_rpc) and
+/// [`stream_permits`](Self::open_stream) concurrency pools and typed
+/// [`gateway_core::TransportError`] returns (never emits HTTP `401` or synthetic JSON errors).
+#[derive(Clone)]
+pub struct VaultClient {
+    config: Arc<VaultConfigSnapshot>,
+    runtime: Arc<VaultRuntime>,
 }
 
 impl fmt::Debug for VaultClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VaultClient")
-            .field("upstreams", &self.0.upstreams.ids())
+            .field("upstreams", &self.config.upstreams.ids())
             .finish_non_exhaustive()
     }
 }
@@ -577,10 +815,40 @@ fn map_lifecycle_failure(
 }
 
 impl VaultClient {
+    /// Composes a [`VaultClient`] from an immutable [`VaultConfigSnapshot`] and a long-lived
+    /// [`VaultRuntime`] without re-opening `state.sealed` or `vault.lock`.
+    #[must_use]
+    pub fn from_parts(config: Arc<VaultConfigSnapshot>, runtime: Arc<VaultRuntime>) -> Self {
+        Self { config, runtime }
+    }
+
+    /// Returns the immutable [`VaultConfigSnapshot`] currently bound to this client view.
+    #[must_use]
+    pub fn config(&self) -> &Arc<VaultConfigSnapshot> {
+        &self.config
+    }
+
+    /// Returns the long-lived [`VaultRuntime`] (sealed vault lock, OAuth slots, permit pools,
+    /// outbound HTTP/TLS client) shared across config swaps.
+    #[must_use]
+    pub fn runtime(&self) -> &Arc<VaultRuntime> {
+        &self.runtime
+    }
+
+    /// Returns a lightweight client view bound to `config` while preserving the exact same
+    /// [`VaultRuntime`] (locks, OAuth slots, permit pools, and outbound connection pool).
+    #[must_use]
+    pub fn with_config(&self, config: Arc<VaultConfigSnapshot>) -> Self {
+        Self {
+            config,
+            runtime: Arc::clone(&self.runtime),
+        }
+    }
+
     #[doc(hidden)]
     pub fn set_refresh_timeout(&self, timeout: Duration) {
         let d = timeout.clamp(Duration::from_secs(1), Duration::from_secs(300));
-        for s in self.0.slots.values() {
+        for s in self.runtime.slots.values() {
             s.lock().set_watchdog_timeout(d);
         }
     }
@@ -588,13 +856,13 @@ impl VaultClient {
     /// Returns `true` if `upstream` is configured in this vault.
     #[must_use]
     pub fn has_upstream(&self, upstream: &UpstreamId) -> bool {
-        self.0.upstreams.contains(upstream)
+        self.config.has_upstream(upstream)
     }
 
     /// Returns all configured [`UpstreamId`]s in deterministic sorted order.
     #[must_use]
     pub fn upstreams(&self) -> Vec<UpstreamId> {
-        self.0.upstreams.ids()
+        self.config.upstreams()
     }
 
     /// Returns the current persisted vault `admin_epoch` (read-only bootstrap helper so
@@ -603,7 +871,7 @@ impl VaultClient {
     /// `Guarded<VaultAdmin, P>::access(&proof).bump_admin_epoch()`.
     #[must_use]
     pub fn current_admin_epoch(&self) -> u64 {
-        self.0.admin_epoch.load(Ordering::Acquire)
+        self.runtime.current_admin_epoch()
     }
 
     /// Sends an RPC request using the dedicated `rpc_permits` pool.
@@ -653,8 +921,8 @@ impl VaultClient {
         pool: DispatchPool,
     ) -> Result<OutboundResponse, TransportError> {
         let sem = match pool {
-            DispatchPool::Rpc => Arc::clone(&self.0.rpc_permits),
-            DispatchPool::Stream { .. } => Arc::clone(&self.0.stream_permits),
+            DispatchPool::Rpc => Arc::clone(&self.runtime.rpc_permits),
+            DispatchPool::Stream { .. } => Arc::clone(&self.runtime.stream_permits),
         };
         let Ok(permit) = sem.try_acquire_owned() else {
             return Err(Post::Overloaded.into_transport_error(upstream.clone(), None, None));
@@ -671,7 +939,7 @@ impl VaultClient {
         let armed = Req::from_outbound(req)
             .sanitize()
             .map_err(|pre| pre.into_transport_error(upstream.clone()))?
-            .route(upstream, &self.0.upstreams)
+            .route(upstream, &self.config.upstreams)
             .map_err(|pre| pre.into_transport_error(upstream.clone()))?
             .arm()
             .map_err(|post| {
@@ -730,7 +998,7 @@ impl VaultClient {
     ) -> Result<http::Response<hyper::body::Incoming>, TransportError> {
         let upstream = req.upstream.id.clone();
         let header_timeout = req.upstream.timeouts.header;
-        self.0
+        self.runtime
             .outbound
             .send_upstream_request(req, auth, header_timeout)
             .await
@@ -741,7 +1009,7 @@ impl VaultClient {
         let mut rest = Vec::new();
         for eff in slot.step(ev) {
             match eff {
-                Effect::SpawnRefresh(job) => self.0.refresher.spawn(Arc::clone(slot), job),
+                Effect::SpawnRefresh(job) => self.runtime.refresher.spawn(Arc::clone(slot), job),
                 Effect::WakeWaiters => slot.notify(),
                 other => rest.push(other),
             }
@@ -761,7 +1029,7 @@ impl VaultClient {
             return finalize_upstream_response(resp, permit, policy)
                 .map_err(|post| post.into_transport_error(upstream_id, None, None));
         };
-        if let Some(sc) = self.0.static_creds.get(cred_id) {
+        if let Some(sc) = self.config.static_creds.get(cred_id) {
             let auth = UpstreamAuthRef::Static {
                 secret: &sc.secret,
                 inject: &sc.inject,
@@ -770,13 +1038,16 @@ impl VaultClient {
             return finalize_upstream_response(resp, permit, policy)
                 .map_err(|post| post.into_transport_error(upstream_id, None, None));
         }
-        let slot = self.0.slots.get(cred_id).ok_or_else(|| {
+        let slot = self.runtime.slots.get(cred_id).ok_or_else(|| {
             Post::UpstreamUnreachable.into_transport_error(
                 upstream_id.clone(),
                 None,
                 Some("configured credential missing at runtime".to_owned()),
             )
         })?;
+        if self.config.oauth_bindings.get(cred_id) != Some(&slot.binding_hash) {
+            return Err(Post::NeedsLogin.into_transport_error(upstream_id, None, None));
+        }
 
         if armed
             .body
@@ -845,7 +1116,7 @@ impl VaultClient {
         let dl = tokio::time::Instant::now() + WATCH_TIMEOUT;
         loop {
             let reply = self
-                .step_slot(slot, Event::Lease(self.0.margin))
+                .step_slot(slot, Event::Lease(self.config.runtime.refresh_margin_secs))
                 .into_iter()
                 .find_map(|e| {
                     if let Effect::LeaseReply(r) = e {
@@ -880,7 +1151,7 @@ impl VaultClient {
     fn dispatch_401(&self, slot: &Arc<SlotHandle>, held_gen: u64) -> ReplayEffect {
         let ev = Event::Upstream401 {
             held_gen,
-            margin: self.0.margin,
+            margin: self.config.runtime.refresh_margin_secs,
         };
         self.step_slot(slot, ev)
             .into_iter()
@@ -943,17 +1214,10 @@ pub struct VaultAdmin {
 }
 
 struct VaultAdminInner {
-    callback_base_url: PublicBaseUrl,
-    admin_epoch: Arc<AtomicU64>,
+    config: Arc<VaultConfigSnapshot>,
+    runtime: Arc<VaultRuntime>,
     flow_key: Zeroizing<[u8; 32]>,
     pending: Mutex<BTreeMap<CredentialId, PendingTable>>,
-    static_upstreams: BTreeMap<CredentialId, Vec<UpstreamId>>,
-    slots: BTreeMap<CredentialId, Arc<SlotHandle>>,
-    vault: VaultStore,
-    outbound: OutboundClient,
-    tracker: Arc<RefreshTracker>,
-    margin: u64,
-    pending_ttl: u64,
 }
 
 impl fmt::Debug for VaultAdmin {
@@ -966,25 +1230,25 @@ impl VaultAdmin {
     /// Returns the public base URL used for computing default OAuth callback URIs.
     #[must_use]
     pub fn callback_base_url(&self) -> &PublicBaseUrl {
-        &self.inner.callback_base_url
+        self.inner.config.callback_base_url()
     }
 
     /// Returns the current persisted neutral `admin_epoch` (backed by OBV1 `session_epoch`).
     #[must_use]
     pub fn admin_epoch(&self) -> u64 {
-        self.inner.admin_epoch.load(Ordering::Acquire)
+        self.inner.runtime.current_admin_epoch()
     }
 
     /// Atomically increments and persists `admin_epoch` (`OBV1` `session_epoch`) to
     /// `state.sealed` before updating the in-memory epoch, enabling server-side UI
     /// session revocation on `POST /logout` across restarts.
     pub async fn bump_admin_epoch(&self) -> Result<u64, VaultAdminError> {
-        let in_flight = self.inner.tracker.track();
-        let inner = Arc::clone(&self.inner);
+        let in_flight = self.inner.runtime.tracker.track();
+        let runtime = Arc::clone(&self.inner.runtime);
         let new_epoch = tokio::spawn(async move {
             let _guard = in_flight;
-            let new_ep = inner.vault.bump_and_save_admin_epoch().await?;
-            inner.admin_epoch.fetch_max(new_ep, Ordering::AcqRel);
+            let new_ep = runtime.vault.bump_and_save_admin_epoch().await?;
+            runtime.admin_epoch.fetch_max(new_ep, Ordering::AcqRel);
             tracing::info!(
                 target: AUDIT_TARGET,
                 admin_epoch = new_ep,
@@ -1011,9 +1275,11 @@ impl VaultAdmin {
     #[must_use]
     pub fn list_credentials(&self) -> Vec<CredentialStatus> {
         let now = Instant::now();
-        let mut creds =
-            Vec::with_capacity(self.inner.static_upstreams.len() + self.inner.slots.len());
-        for (id, upstreams) in &self.inner.static_upstreams {
+        let margin = self.inner.config.runtime.refresh_margin_secs;
+        let mut creds = Vec::with_capacity(
+            self.inner.config.static_upstreams.len() + self.inner.runtime.slots.len(),
+        );
+        for (id, upstreams) in &self.inner.config.static_upstreams {
             creds.push(CredentialStatus {
                 id: id.clone(),
                 kind: "static",
@@ -1028,14 +1294,14 @@ impl VaultAdmin {
                 manual_paste: false,
             });
         }
-        for (id, h) in &self.inner.slots {
+        for (id, h) in &self.inner.runtime.slots {
             let mut s = h.lock();
             let woke = s.check_watchdog(now);
             let st = CredentialStatus {
                 id: id.clone(),
                 kind: h.kind,
                 upstreams: h.upstreams.clone(),
-                state: s.state_kind(now, self.inner.margin),
+                state: s.state_kind(now, margin),
                 expires_at: s
                     .chain()
                     .grant()
@@ -1059,8 +1325,8 @@ impl VaultAdmin {
     }
 
     fn oauth_slot(&self, id: &CredentialId) -> Result<&Arc<SlotHandle>, VaultAdminError> {
-        self.inner.slots.get(id).ok_or_else(|| {
-            if self.inner.static_upstreams.contains_key(id) {
+        self.inner.runtime.slots.get(id).ok_or_else(|| {
+            if self.inner.config.static_upstreams.contains_key(id) {
                 VaultAdminError::NotOAuthCredential(id.clone())
             } else {
                 VaultAdminError::UnknownCredential(id.clone())
@@ -1078,11 +1344,11 @@ impl VaultAdmin {
         effects: Vec<Effect>,
         feed_persisted: bool,
     ) -> Result<EffectReport, VaultAdminError> {
-        let in_flight = self.inner.tracker.track();
+        let in_flight = self.inner.runtime.tracker.track();
         let (slot, vault, out) = (
             Arc::clone(slot),
-            self.inner.vault.clone(),
-            self.inner.outbound.clone(),
+            self.inner.runtime.vault.clone(),
+            self.inner.runtime.outbound.clone(),
         );
         tokio::spawn(async move {
             let _guard = in_flight;
@@ -1117,7 +1383,7 @@ impl VaultAdmin {
             slot.common.endpoint_mode(),
             Some(EndpointMode::Explicit { .. })
         );
-        let ep = oauth::discover(&self.inner.outbound, &slot.common).await?;
+        let ep = oauth::discover(&self.inner.runtime.outbound, &slot.common).await?;
         let fp = ep.fingerprint();
         let same = cur_ep.as_ref().is_some_and(|e| e.fingerprint() == fp);
         if is_disc && !same && confirmed_fp != Some(fp) {
@@ -1138,7 +1404,7 @@ impl VaultAdmin {
                             .as_ref()
                             .ok_or(VaultAdminError::MissingRegistrationEndpoint)?;
                         oauth::register_client(
-                            &self.inner.outbound,
+                            &self.inner.runtime.outbound,
                             url,
                             name,
                             &slot.redir,
@@ -1194,7 +1460,8 @@ impl VaultAdmin {
                 issuer,
                 redirect_uri: slot.redir.clone(),
                 birth_epoch,
-                expires_mono: now + Duration::from_secs(self.inner.pending_ttl),
+                expires_mono: now
+                    + Duration::from_secs(self.inner.config.runtime.upstream_oauth_ttl_secs),
             };
             map.entry(id.clone()).or_default().insert(entry, now);
         }
@@ -1235,7 +1502,7 @@ impl VaultAdmin {
             .to_owned();
         let res = slot.common.resource.as_ref();
         let tokens = oauth::exchange_code(
-            &self.inner.outbound,
+            &self.inner.runtime.outbound,
             ExchangeCodeParams {
                 endpoints: &entry.issuer.endpoints,
                 client_id: &cid,
@@ -1319,22 +1586,23 @@ impl VaultAdmin {
 type CredUpstreams = BTreeMap<CredentialId, Vec<UpstreamId>>;
 
 fn build_upstreams(
-    loaded: &mut VaultSpec<Loaded>,
+    runtime: &RuntimeSpec,
+    credentials: &BTreeMap<CredentialId, CredentialSpec<Loaded>>,
+    raw_upstreams: BTreeMap<UpstreamId, UpstreamSpec<Loaded>>,
 ) -> Result<(UpstreamTable, CredUpstreams), ConfigError> {
     let mut by_cred = CredUpstreams::new();
     let mut entries = BTreeMap::new();
     let bad = |e: &dyn fmt::Display| ConfigError::Invalid(e.to_string());
 
-    let default_header = Duration::from_secs(loaded.runtime.rpc_header_timeout_secs);
-    let default_json_total = Duration::from_secs(loaded.runtime.rpc_json_total_timeout_secs);
-    let default_stream_idle = Duration::from_secs(loaded.runtime.stream_idle_timeout_secs);
+    let default_header = Duration::from_secs(runtime.rpc_header_timeout_secs);
+    let default_json_total = Duration::from_secs(runtime.rpc_json_total_timeout_secs);
+    let default_stream_idle = Duration::from_secs(runtime.stream_idle_timeout_secs);
 
-    let raw_upstreams = std::mem::take(&mut loaded.upstreams);
     for (uid, up) in raw_upstreams {
         let inject_header = match &up.credential {
             Some(cid) => {
                 by_cred.entry(cid.clone()).or_default().push(uid.clone());
-                Some(loaded.credentials[cid].inject_as().header)
+                Some(credentials[cid].inject_as().header)
             }
             None => None,
         };
@@ -1393,7 +1661,8 @@ fn build_upstreams(
 /// `creds_dir`, hydrates stored OAuth grants relative to `now`, and returns the disjoint
 /// runtime handles:
 ///
-/// - [`VaultClient`]: outbound `send_rpc` / `open_stream` data plane
+/// - [`VaultClient`]: lightweight composed view of [`VaultConfigSnapshot`] + [`VaultRuntime`]
+///   for the outbound `send_rpc` / `open_stream` data plane
 /// - [`Guarded<VaultAdmin, P>`]: capability-gated control plane (bare `VaultAdmin` is `!Clone`
 ///   and never escapes `token-vault`)
 /// - [`ShutdownHandle`]: drains detached background refreshes and vault writes on shutdown
@@ -1402,65 +1671,41 @@ pub fn open<P>(
     creds_dir: Option<&Path>,
     now: UnixSecs,
 ) -> Result<(VaultClient, Guarded<VaultAdmin, P>, ShutdownHandle), OpenError> {
-    let mut loaded = spec.load(creds_dir)?;
+    let loaded = spec.load(creds_dir)?;
     let outbound = OutboundClient::new(Duration::from_secs(loaded.runtime.connect_timeout_secs))?;
-    let (upstreams, mut by_cred) = build_upstreams(&mut loaded)?;
-    let base = &loaded.callback_base_url;
-    let bindings: BTreeMap<_, _> = loaded
-        .credentials
-        .iter()
-        .filter(|(_, c)| !matches!(c, CredentialSpec::Static(_)))
-        .map(|(id, c)| (id.clone(), c.binding_hash(base, id)))
-        .collect();
-    let vkey = loaded.storage.vault_key_file;
-    let (vault, initial_admin_epoch, mut chains) =
-        VaultStore::open(loaded.storage.dir, &vkey, &bindings, Instant::now(), now)?;
+    let LoadedConfigParts {
+        config,
+        oauth_specs,
+    } = VaultConfigSnapshot::from_loaded_parts(
+        loaded.runtime,
+        loaded.callback_base_url,
+        loaded.credentials,
+        loaded.upstreams,
+    )?;
 
-    let (mut static_creds, mut static_upstreams, mut slots) =
-        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-    for (id, cred) in loaded.credentials {
-        let ulist = by_cred.remove(&id).unwrap_or_default();
-        let (kind, common, client) = match cred {
-            CredentialSpec::Static(st) => {
-                let inject = st.inject_as();
-                static_creds.insert(
-                    id.clone(),
-                    StaticCred {
-                        secret: st.token_file,
-                        inject,
-                    },
-                );
-                static_upstreams.insert(id, ulist);
-                continue;
-            }
-            CredentialSpec::OAuthStatic {
-                common,
-                client_id,
-                client_secret_file,
-            } => (
-                "oauth_static",
-                common,
-                ClientKind::Static(client_id, client_secret_file),
-            ),
-            CredentialSpec::OAuthDcr {
-                common,
-                client_name,
-            } => ("oauth_dcr", common, ClientKind::Dcr(client_name)),
-        };
+    let (vault, initial_admin_epoch, mut chains) = VaultStore::open(
+        loaded.storage.dir,
+        &loaded.storage.vault_key_file,
+        &config.oauth_bindings,
+        Instant::now(),
+        now,
+    )?;
+
+    let mut slots = BTreeMap::new();
+    for (id, spec) in oauth_specs {
         let chain = chains.remove(&id).unwrap_or(Chain::Unpinned);
-        let redir = common.effective_redirect_uri(base, &id).as_str().to_owned();
-        let manual_paste = common.is_manual_paste();
         let (watch_tx, _) = watch::channel(0u64);
         let handle = SlotHandle {
-            slot: Mutex::new(Slot::new(bindings[&id], chain)),
+            slot: Mutex::new(Slot::new(spec.binding_hash, chain)),
             watch_tx,
             id: id.clone(),
-            kind,
-            common,
-            client,
-            redir,
-            manual_paste,
-            upstreams: ulist,
+            binding_hash: spec.binding_hash,
+            kind: spec.kind,
+            common: spec.common,
+            client: spec.client,
+            redir: spec.redir,
+            manual_paste: spec.manual_paste,
+            upstreams: spec.upstreams,
         };
         slots.insert(id, Arc::new(handle));
     }
@@ -1475,34 +1720,29 @@ pub fn open<P>(
         tracker: Arc::clone(&tracker),
     });
     let admin_epoch = Arc::new(AtomicU64::new(initial_admin_epoch));
-    let rpc_permits = Arc::new(Semaphore::new(loaded.runtime.max_concurrent_rpc.max(1)));
-    let stream_permits = Arc::new(Semaphore::new(loaded.runtime.max_concurrent_streams.max(1)));
+    let rpc_permits = Arc::new(Semaphore::new(config.runtime.max_concurrent_rpc.max(1)));
+    let stream_permits = Arc::new(Semaphore::new(config.runtime.max_concurrent_streams.max(1)));
 
-    let client = VaultClient(Arc::new(VaultClientInner {
-        upstreams,
-        static_creds,
-        slots: slots.clone(),
-        outbound: outbound.clone(),
+    let config = Arc::new(config);
+    let runtime = Arc::new(VaultRuntime {
+        vault,
+        slots,
+        outbound,
         rpc_permits,
         stream_permits,
-        margin: loaded.runtime.refresh_margin_secs,
+        tracker: Arc::clone(&tracker),
         refresher,
-        admin_epoch: Arc::clone(&admin_epoch),
-    }));
+        admin_epoch,
+    });
+
+    let client = VaultClient::from_parts(Arc::clone(&config), Arc::clone(&runtime));
 
     let admin = VaultAdmin {
         inner: Arc::new(VaultAdminInner {
-            callback_base_url: loaded.callback_base_url,
-            admin_epoch,
+            config,
+            runtime,
             flow_key: random_key_bytes::<32>()?,
             pending: Mutex::new(BTreeMap::new()),
-            static_upstreams,
-            slots,
-            vault,
-            outbound,
-            tracker: Arc::clone(&tracker),
-            margin: loaded.runtime.refresh_margin_secs,
-            pending_ttl: loaded.runtime.upstream_oauth_ttl_secs,
         }),
     };
 
@@ -1511,7 +1751,13 @@ pub fn open<P>(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use tempfile::tempdir;
+
     use super::*;
+
+    struct TestProof;
 
     #[test]
     fn flow_nonce_encodes_decodes_canonically_redacts_debug_and_compares_ct() {
@@ -1541,5 +1787,144 @@ mod tests {
                 "should reject FlowNonce {bad:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn with_config_swaps_upstreams_while_sharing_runtime_lock_and_permit_pools() {
+        let tmp = tempdir().unwrap();
+        let sec = tmp.path().join("sec");
+        fs::create_dir_all(&sec).unwrap();
+        fs::write(sec.join("vault.key"), [0x22u8; 32]).unwrap();
+        fs::write(sec.join("s1.token"), "super-secret-static-token-v1").unwrap();
+        fs::write(sec.join("s2.token"), "super-secret-static-token-v2").unwrap();
+        let vault_dir = tmp.path().join("vault");
+
+        let cfg1 = format!(
+            r#"
+callback_base_url = "http://127.0.0.1:18092"
+
+[runtime]
+refresh_margin_secs = 300
+max_concurrent_rpc = 1
+max_concurrent_streams = 1
+
+[storage]
+dir = "{vault}"
+vault_key_file = "vault.key"
+
+[credentials.static_a]
+type = "static"
+token_file = "s1.token"
+
+[upstreams.svc-a]
+url = "https://a.example.com/mcp"
+credential = "static_a"
+"#,
+            vault = vault_dir.display(),
+        );
+
+        let spec1: VaultSpec<Parsed> = toml::from_str(&cfg1).unwrap();
+        let (client1, _admin, _shutdown) =
+            open::<TestProof>(spec1, Some(&sec), UnixSecs::new(1_750_000_000)).unwrap();
+
+        let svc_a = UpstreamId::parse("svc-a").unwrap();
+        let svc_b = UpstreamId::parse("svc-b").unwrap();
+        let cred_a = CredentialId::parse("static_a").unwrap();
+        let cred_b = CredentialId::parse("static_b").unwrap();
+
+        assert!(client1.has_upstream(&svc_a));
+        assert!(!client1.has_upstream(&svc_b));
+        assert_eq!(client1.config().runtime().refresh_margin_secs, 300);
+        assert_eq!(client1.config().upstream_credential(&svc_a), Some(&cred_a));
+        assert_eq!(client1.runtime().available_rpc_permits(), 1);
+        assert_eq!(client1.runtime().available_stream_permits(), 1);
+
+        // Re-opening the same vault directory while `VaultRuntime` holds `vault.lock` MUST fail.
+        let cfg2 = format!(
+            r#"
+callback_base_url = "http://127.0.0.1:18092"
+
+[runtime]
+refresh_margin_secs = 120
+max_concurrent_rpc = 4
+max_concurrent_streams = 4
+
+[storage]
+dir = "{vault}"
+vault_key_file = "vault.key"
+
+[credentials.static_b]
+type = "static"
+token_file = "s2.token"
+
+[upstreams.svc-b]
+url = "https://b.example.com/mcp"
+credential = "static_b"
+"#,
+            vault = vault_dir.display(),
+        );
+        let spec2_locked: VaultSpec<Parsed> = toml::from_str(&cfg2).unwrap();
+        assert!(matches!(
+            open::<TestProof>(spec2_locked, Some(&sec), UnixSecs::new(1_750_000_000)),
+            Err(OpenError::Vault(_))
+        ));
+
+        // Loading a fresh VaultConfigSnapshot succeeds WITHOUT touching `vault.lock`, and
+        // `with_config` / `from_parts` swap upstreams while preserving the exact `VaultRuntime`!
+        let spec2: VaultSpec<Parsed> = toml::from_str(&cfg2).unwrap();
+        let snap2 = Arc::new(VaultConfigSnapshot::load(spec2, Some(&sec)).unwrap());
+        let client2 = client1.with_config(Arc::clone(&snap2));
+        let client3 = VaultClient::from_parts(Arc::clone(&snap2), Arc::clone(client1.runtime()));
+
+        assert!(Arc::ptr_eq(client1.runtime(), client2.runtime()));
+        assert!(Arc::ptr_eq(client1.runtime(), client3.runtime()));
+        assert!(!Arc::ptr_eq(client1.config(), client2.config()));
+        assert!(Arc::ptr_eq(client2.config(), client3.config()));
+
+        // Swapped client sees new upstreams & margin, while original view stays immutable.
+        assert!(client1.has_upstream(&svc_a) && !client1.has_upstream(&svc_b));
+        assert!(!client2.has_upstream(&svc_a) && client2.has_upstream(&svc_b));
+        assert_eq!(client2.upstreams(), vec![svc_b.clone()]);
+        assert_eq!(client2.config().runtime().refresh_margin_secs, 120);
+        assert_eq!(client2.config().credentials(), vec![cred_b.clone()]);
+        assert_eq!(client2.config().upstream_credential(&svc_b), Some(&cred_b));
+
+        // Permit pools are shared: saturating `rpc_permits` on `client1`'s runtime causes
+        // `client2.send_rpc` to observe 0 permits and return `TransportError::Overloaded`!
+        let held_rpc = Arc::clone(&client1.runtime().rpc_permits)
+            .try_acquire_owned()
+            .unwrap();
+        assert_eq!(client2.runtime().available_rpc_permits(), 0);
+        assert_eq!(
+            client2
+                .send_rpc(&svc_b, OutboundRequest::get(http::HeaderMap::new()))
+                .await
+                .unwrap_err(),
+            TransportError::Overloaded {
+                upstream: svc_b.clone(),
+            }
+        );
+        drop(held_rpc);
+        assert_eq!(client2.runtime().available_rpc_permits(), 1);
+
+        let held_stream = Arc::clone(&client1.runtime().stream_permits)
+            .try_acquire_owned()
+            .unwrap();
+        assert_eq!(client2.runtime().available_stream_permits(), 0);
+        assert_eq!(
+            client2
+                .open_stream(&svc_b, OutboundRequest::get(http::HeaderMap::new()))
+                .await
+                .unwrap_err(),
+            TransportError::Overloaded { upstream: svc_b }
+        );
+        drop(held_stream);
+        assert_eq!(client2.runtime().available_stream_permits(), 1);
+
+        // Debug representations must never leak secret token material.
+        let dbg_cfg = format!("{:?}", client2.config());
+        let dbg_rt = format!("{:?}", client2.runtime());
+        assert!(!dbg_cfg.contains("super-secret-static-token"));
+        assert!(!dbg_rt.contains("super-secret-static-token"));
     }
 }

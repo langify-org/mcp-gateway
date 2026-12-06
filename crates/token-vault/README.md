@@ -17,7 +17,7 @@ Layer 1 の上流クレデンシャル TCB（Trusted Computing Base）。外部 
 
 | ハンドル | 主な操作 | 役割 |
 |---|---|---|
-| `VaultClient` | `send_rpc`, `open_stream`, `open_stream_with_idle_timeout`, `has_upstream`, `upstreams`, `current_admin_epoch` | `UpstreamId` 宛ての認証注入送信と `TransportError` 返却 |
+| `VaultClient` | `send_rpc`, `open_stream`, `open_stream_with_idle_timeout`, `has_upstream`, `upstreams`, `current_admin_epoch`, `config`, `runtime`, `from_parts`, `with_config` | `Arc<VaultConfigSnapshot>` + `Arc<VaultRuntime>` の軽量合成ビュー（`UpstreamId` 宛ての認証注入送信と `TransportError` 返却） |
 | `Guarded<VaultAdmin, P>` | `admin_epoch`, `bump_admin_epoch`, `status`, `list_credentials`, `begin_connect`, `finish_connect`, `finish_connect_from_url`, `disconnect` | `!Clone` な管理ハンドル（`&P` ケイパビリティ証明提示でのみ借用可能） |
 | `ShutdownHandle` | `drain(timeout)` | `SIGTERM` 時の進行中リフレッシュ・永続化・失効の完了待機 |
 

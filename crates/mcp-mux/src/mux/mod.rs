@@ -28,7 +28,7 @@ use serde_json::{Map, Value, json};
 use crate::compat2025::{
     DEFAULT_AUTO_PROBE_COMPAT_TTL, DEFAULT_AUTO_PROBE_NEGATIVE_TTL, ProtocolMode,
 };
-use crate::headers::{extract_mcp_param_headers, is_json_content_type};
+use crate::headers::is_json_content_type;
 use crate::policy::{AllowAllPolicy, ToolPolicy};
 use crate::protocol::{
     ERR_INVALID_REQUEST, ERR_PARSE_ERROR, MuxBody, accepted_response, err_method_not_allowed,
@@ -63,6 +63,22 @@ pub const DEFAULT_DOWNSTREAM_SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(3
 
 /// Default maximum reconnect attempts per unexpectedly dropped upstream subscription (§4.3).
 pub const DEFAULT_SUBSCRIPTION_MAX_RECONNECT_ATTEMPTS: usize = 5;
+
+/// Default stability window after which consecutive subscription reconnect counters reset (`MAJ-02`).
+pub const DEFAULT_SUBSCRIPTION_RECONNECT_STABILITY_WINDOW: Duration = Duration::from_secs(60);
+
+/// Default cumulative lifetime reconnect budget per upstream subscription (`MAJ-02`, `SEC-L06`).
+pub const DEFAULT_SUBSCRIPTION_MAX_TOTAL_RECONNECTS: usize = 20;
+
+/// Default maximum total targets (`resourceSubscriptions.len() + taskIds.len()`) per
+/// `subscriptions/listen` request (`SEC-L06`).
+pub const DEFAULT_MAX_SUBSCRIPTION_TARGETS: usize = 256;
+
+/// Default maximum duration of a single `dispatch_one` RPC SSE stream (`SEC-M01`).
+pub const DEFAULT_MAX_RPC_SSE_DURATION: Duration = Duration::from_secs(3600);
+
+/// Bounded timeout for best-effort asynchronous `notifications/cancelled` forwarding (`MIN-02`).
+const CANCEL_FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Default base exponential backoff delay when reconnecting a dropped upstream subscription.
 pub const DEFAULT_SUBSCRIPTION_RECONNECT_BASE_BACKOFF: Duration = Duration::from_millis(500);
@@ -142,10 +158,21 @@ pub struct McpMuxConfig {
     pub downstream_sse_write_timeout: Duration,
     /// Maximum bounded reconnect attempts per dropped upstream subscription stream.
     pub subscription_max_reconnect_attempts: usize,
+    /// Stability window a reconnected upstream stream must stay alive before resetting
+    /// the consecutive reconnect attempt counter (`MAJ-02`).
+    pub subscription_reconnect_stability_window: Duration,
+    /// Cumulative lifetime reconnect budget per upstream subscription (`MAJ-02`, `SEC-L06`).
+    pub subscription_max_total_reconnects: usize,
     /// Initial backoff delay for upstream subscription reconnection.
     pub subscription_reconnect_base_backoff: Duration,
     /// Maximum capped backoff delay for upstream subscription reconnection.
     pub subscription_reconnect_max_backoff: Duration,
+    /// Maximum total target count (`resourceSubscriptions.len() + taskIds.len()`) per
+    /// `subscriptions/listen` request (`SEC-L06`).
+    pub max_subscription_targets: usize,
+    /// Maximum duration of a single `dispatch_one` RPC SSE stream, further bounded by
+    /// `CallContext::remaining_lifetime()` (`SEC-M01`).
+    pub max_rpc_sse_duration: Duration,
     /// Maximum concurrent `subscriptions/listen` streams per [`gateway_core::GrantId`].
     pub max_subscriptions_per_caller: usize,
     /// Maximum concurrent `subscriptions/listen` streams across the entire endpoint.
@@ -187,6 +214,16 @@ impl fmt::Debug for McpMuxConfig {
                 &self.subscription_max_reconnect_attempts,
             )
             .field(
+                "subscription_reconnect_stability_window",
+                &self.subscription_reconnect_stability_window,
+            )
+            .field(
+                "subscription_max_total_reconnects",
+                &self.subscription_max_total_reconnects,
+            )
+            .field("max_subscription_targets", &self.max_subscription_targets)
+            .field("max_rpc_sse_duration", &self.max_rpc_sse_duration)
+            .field(
                 "max_subscriptions_per_caller",
                 &self.max_subscriptions_per_caller,
             )
@@ -221,8 +258,13 @@ impl Default for McpMuxConfig {
             subscription_ack_timeout: DEFAULT_SUBSCRIPTION_ACK_TIMEOUT,
             downstream_sse_write_timeout: DEFAULT_DOWNSTREAM_SSE_WRITE_TIMEOUT,
             subscription_max_reconnect_attempts: DEFAULT_SUBSCRIPTION_MAX_RECONNECT_ATTEMPTS,
+            subscription_reconnect_stability_window:
+                DEFAULT_SUBSCRIPTION_RECONNECT_STABILITY_WINDOW,
+            subscription_max_total_reconnects: DEFAULT_SUBSCRIPTION_MAX_TOTAL_RECONNECTS,
             subscription_reconnect_base_backoff: DEFAULT_SUBSCRIPTION_RECONNECT_BASE_BACKOFF,
             subscription_reconnect_max_backoff: DEFAULT_SUBSCRIPTION_RECONNECT_MAX_BACKOFF,
+            max_subscription_targets: DEFAULT_MAX_SUBSCRIPTION_TARGETS,
+            max_rpc_sse_duration: DEFAULT_MAX_RPC_SSE_DURATION,
             max_subscriptions_per_caller: DEFAULT_MAX_SUBSCRIPTIONS_PER_CALLER,
             max_concurrent_subscriptions: DEFAULT_MAX_CONCURRENT_SUBSCRIPTIONS,
             max_pagination_pages: MAX_PAGINATION_PAGES,
@@ -488,10 +530,13 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
 
         let params = obj.get("params");
 
-        // 5. Validate headers (duplicate rejection, canonical Base64 Mcp-Name), protocol
-        //    version (allow_legacy_2025), and required _meta.
-        let client_proto = match self.validate_envelope(&headers, method, params, &id_opt) {
-            Ok(proto) => proto,
+        // 5. Validate headers (duplicate rejection, canonical Base64 Mcp-Name, Mcp-Param-* bounds),
+        //    protocol version (allow_legacy_2025), and required _meta.
+        let envelope::ValidatedEnvelope {
+            client_proto,
+            mcp_param_headers,
+        } = match self.validate_envelope(&headers, method, params, &id_opt) {
+            Ok(validated) => validated,
             Err(resp) => return resp,
         };
 
@@ -501,14 +546,14 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
         };
 
         // 7. Dispatch requests by method.
-        //    NOTE (§4.2): Mcp-Param-* headers are extracted and forwarded ONLY on dispatch_one!
+        //    NOTE (§4.2): Mcp-Param-* headers are forwarded ONLY on dispatch_one!
         match method {
-            "server/discover" => self.handle_discover(req_id, params).await,
+            "server/discover" => self.handle_discover(ctx, req_id, params).await,
             "initialize" => {
                 if client_proto.is_2026() {
                     err_method_not_found(req_id, method)
                 } else {
-                    self.handle_initialize_2025(req_id, params).await
+                    self.handle_initialize_2025(ctx, req_id, params).await
                 }
             }
             "ping" => {
@@ -552,9 +597,15 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
             | "tasks/update"
             | "tasks/cancel"
             | "tasks/result" => {
-                let extra_headers = extract_mcp_param_headers(&headers);
-                self.handle_dispatch_one(ctx, req_id, method, params, extra_headers, client_proto)
-                    .await
+                self.handle_dispatch_one(
+                    ctx,
+                    req_id,
+                    method,
+                    params,
+                    mcp_param_headers,
+                    client_proto,
+                )
+                .await
             }
             "subscriptions/listen" => {
                 let cfg = &self.inner.snapshot.config;
@@ -570,10 +621,13 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
                         ack_timeout: cfg.subscription_ack_timeout,
                         downstream_sse_write_timeout: cfg.downstream_sse_write_timeout,
                         max_reconnect_attempts: cfg.subscription_max_reconnect_attempts,
+                        reconnect_stability_window: cfg.subscription_reconnect_stability_window,
+                        max_total_reconnects: cfg.subscription_max_total_reconnects,
                         reconnect_base_backoff: cfg.subscription_reconnect_base_backoff,
                         reconnect_max_backoff: cfg.subscription_reconnect_max_backoff,
                         max_subscriptions_per_caller: cfg.max_subscriptions_per_caller,
                         max_concurrent_subscriptions: cfg.max_concurrent_subscriptions,
+                        max_subscription_targets: cfg.max_subscription_targets,
                         max_event_bytes: cfg.max_upstream_response_bytes,
                     },
                 )
@@ -595,11 +649,17 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
                 .and_then(|p| p.get("requestId"))
         {
             let cancelled_targets = self.inner.runtime.in_flight().cancel(&ctx.grant_id, req_id);
+            // MIN-02: Forward cancellations asynchronously with a bounded 5s timeout so
+            // 202 Accepted returns immediately without stalling on slow upstreams.
             for (upstream, upstream_req_id) in cancelled_targets {
-                self.inner
-                    .client
-                    .send_cancelled(&upstream, upstream_req_id)
+                let client = self.inner.client.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        CANCEL_FORWARD_TIMEOUT,
+                        client.send_cancelled(&upstream, upstream_req_id),
+                    )
                     .await;
+                });
             }
         }
         accepted_response()

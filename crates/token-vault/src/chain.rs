@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use gateway_core::{UnixSecs, clamp_expiry_secs};
+use gateway_core::{UnixSecs, clamp_expiry_secs, hex_encode_lower};
 use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 use crate::refined::{CredentialId, OutboundUrl, canonical_sha256, safe_mono_add};
 use crate::sealed::{SealedError, SealedFile};
 use crate::secret::{
-    Access, ExposeWitness, Refresh, Secret, SecretError, VaultKey, hex_encode, random_key_bytes,
+    Access, ExposeWitness, Refresh, Secret, SecretError, VaultKey, random_key_bytes,
 };
 use crate::spec::{EndpointMode, OAuthCommon};
 
@@ -64,7 +64,7 @@ impl PinnedEndpoints {
         canonical_sha256(b"oauth-broker/endpoints/v2", self)
     }
     pub(crate) fn fingerprint_hex(&self) -> String {
-        hex_encode(&self.fingerprint())
+        hex_encode_lower(&self.fingerprint())
     }
     pub(crate) fn summary(&self) -> EndpointsSummary {
         let s = |u: &Option<OutboundUrl>| u.as_ref().map(|x| x.as_str().to_owned());

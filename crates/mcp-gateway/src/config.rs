@@ -753,9 +753,27 @@ impl GatewayConfig {
                 warnings.push(ConfigWarning::new(
                     "shared_upstream",
                     format!(
-                        "upstream '{uid}' is shared across {} endpoints ({}); tasks/* and \
-                         Compat2025 upstream sessions share a trust domain across these endpoints",
+                        "upstream '{uid}' is shared across {} endpoints ({}); Compat2025 \
+                         sessions are isolated per (endpoint, upstream) and tasks/* are isolated \
+                         per GrantId via TaskOwnershipTable, while upstream credentials and \
+                         upstream-side state remain shared across these endpoints",
                         eps.len(),
+                        names.join(", ")
+                    ),
+                ));
+            }
+        }
+
+        for (ep_name, ep_spec) in &auth.endpoints {
+            if ep_spec.clients.len() > 1 {
+                let names: Vec<&str> = ep_spec.clients.iter().map(ClientId::as_str).collect();
+                warnings.push(ConfigWarning::new(
+                    "multi_client_endpoint",
+                    format!(
+                        "endpoint '{ep_name}' authorizes {} clients ({}); these clients share \
+                         upstream credentials and Compat2025 sessions on this endpoint (while \
+                         tasks/* are isolated per GrantId via TaskOwnershipTable)",
+                        ep_spec.clients.len(),
                         names.join(", ")
                     ),
                 ));
@@ -1160,11 +1178,11 @@ max_concurrent_subscriptions = 16
 "#;
         let summary = check_config(parse_config_str(toml).unwrap(), None, true).unwrap();
         assert!(
-            summary
-                .warnings
-                .iter()
-                .any(|w| w.code == "shared_upstream" && w.message.contains("cal")),
-            "expected shared_upstream warning, got: {:?}",
+            summary.warnings.iter().any(|w| w.code == "shared_upstream"
+                && w.message.contains("cal")
+                && w.message.contains("isolated per (endpoint, upstream)")
+                && w.message.contains("upstream credentials")),
+            "expected accurate shared_upstream warning, got: {:?}",
             summary.warnings
         );
         assert!(
@@ -1173,6 +1191,33 @@ max_concurrent_subscriptions = 16
                 .iter()
                 .any(|w| w.code == "cross_origin_credential" && w.message.contains("oauth-shared")),
             "expected cross_origin_credential warning, got: {:?}",
+            summary.warnings
+        );
+    }
+
+    #[test]
+    fn emits_warning_when_endpoint_authorizes_multiple_clients() {
+        let mut toml = valid_base_toml().replace(
+            r#"clients = ["assistant"]"#,
+            r#"clients = ["assistant", "ide-client"]"#,
+        );
+        toml.push_str(
+            r#"
+[clients.ide-client]
+client_secret_file = "ide.secret"
+redirect_uris = ["https://ide.example.com/callback"]
+"#,
+        );
+        let summary = check_config(parse_config_str(&toml).unwrap(), None, true).unwrap();
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|w| w.code == "multi_client_endpoint"
+                    && w.message.contains("default")
+                    && w.message.contains("TaskOwnershipTable")
+                    && w.message.contains("upstream credentials")),
+            "expected multi_client_endpoint warning, got: {:?}",
             summary.warnings
         );
     }
