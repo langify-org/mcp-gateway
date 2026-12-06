@@ -1,11 +1,11 @@
 use std::borrow::Borrow;
 use std::convert::Infallible;
 use std::fmt;
-use std::marker::PhantomData;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+use gateway_core::{CleanPath, PathError, Predicate, PublicBaseUrl, Refined, clamp_expiry_secs};
 use serde::ser::{
     self, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
     SerializeTupleStruct, SerializeTupleVariant,
@@ -14,32 +14,17 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
-pub const MAX_EXPIRY_SECS: u64 = 10 * 365 * 86_400;
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum PathError {
-    #[error("path must start with '/'")]
-    MissingLeadingSlash,
-    #[error("path contains forbidden character")]
-    InvalidSyntax,
-    #[error("path segment is not valid UTF-8 after percent-decoding")]
-    InvalidUtf8,
-    #[error("path contains forbidden traversal or separator segment")]
-    TraversalOrSeparator,
-}
-
+/// Validation error for `token-vault`-specific refined value types.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RefinedError {
-    #[error("invalid identifier (expected 1..=64 ASCII [a-zA-Z0-9_-])")]
-    InvalidIdent,
+    #[error("invalid credential id (expected 1..=64 ASCII [a-zA-Z0-9_-])")]
+    InvalidCredentialId,
     #[error("invalid URL: {0}")]
     InvalidUrl(&'static str),
     #[error("invalid URL syntax: {0}")]
     UrlParse(#[from] url::ParseError),
     #[error("invalid path: {0}")]
     Path(#[from] PathError),
-    #[error("invalid route prefix: {0}")]
-    InvalidRoutePrefix(&'static str),
 }
 
 impl From<Infallible> for RefinedError {
@@ -48,113 +33,43 @@ impl From<Infallible> for RefinedError {
     }
 }
 
-pub trait Predicate<T>: Sized {
-    fn validate(value: T) -> Result<T, RefinedError>;
-    fn parse_raw(raw: &str) -> Result<T, RefinedError>
-    where
-        T: FromStr,
-        T::Err: Into<RefinedError>,
-    {
-        Self::validate(raw.parse::<T>().map_err(Into::into)?)
-    }
-}
+/// Predicate for [`CredentialId`]: `1..=64` ASCII `[a-zA-Z0-9_-]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CredentialIdPred;
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Refined<T, P: Predicate<T>>(T, PhantomData<fn() -> P>);
+/// Predicate for [`OutboundUrl`]: `https://` or exact loopback IP (`http://127.0.0.1` / `http://[::1]`),
+/// no userinfo, no fragment, no port `0`, and [`CleanPath`]-validated path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OutboundUrlPred;
 
-impl<T, P: Predicate<T>> Refined<T, P> {
-    pub fn new(value: T) -> Result<Self, RefinedError> {
-        P::validate(value).map(|v| Self(v, PhantomData))
-    }
-    pub fn inner(&self) -> &T {
-        &self.0
-    }
-    pub fn into_inner(self) -> T {
-        self.0
-    }
-}
-impl<T: fmt::Debug, P: Predicate<T>> fmt::Debug for Refined<T, P> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-impl<T: fmt::Display, P: Predicate<T>> fmt::Display for Refined<T, P> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-impl<T, P: Predicate<T>> AsRef<T> for Refined<T, P> {
-    fn as_ref(&self) -> &T {
-        &self.0
-    }
-}
-impl<P: Predicate<String>> Borrow<str> for Refined<String, P> {
-    fn borrow(&self) -> &str {
-        &self.0
-    }
-}
-impl<P: Predicate<String>> Refined<String, P> {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-impl<T: FromStr, P: Predicate<T>> FromStr for Refined<T, P>
-where
-    T::Err: Into<RefinedError>,
-{
-    type Err = RefinedError;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        P::parse_raw(s).map(|v| Self(v, PhantomData))
-    }
-}
-impl<T: fmt::Display, P: Predicate<T>> Serialize for Refined<T, P> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(&self.0)
-    }
-}
-impl<'de, T: FromStr, P: Predicate<T>> Deserialize<'de> for Refined<T, P>
-where
-    T::Err: Into<RefinedError>,
-{
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Self::from_str(&String::deserialize(d)?).map_err(serde::de::Error::custom)
-    }
-}
+/// Predicate for [`RedirectUrl`]: `https://` or loopback (`127.0.0.1`, `[::1]`, `localhost`),
+/// no userinfo, no fragment, no port `0`, and [`CleanPath`]-validated path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RedirectUrlPred;
 
-macro_rules! pred {
-    ($($n:ident),*) => {
-        $(#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub struct $n;)*
-    };
-}
-pred!(
-    IdentPred,
-    OutboundUrlPred,
-    RedirectUrlPred,
-    PublicBaseUrlPred,
-    RoutePrefixPred
-);
+/// Nominal identifier for an upstream credential (`[credentials.<id>]`).
+pub type CredentialId = Refined<String, CredentialIdPred>;
 
-pub type CredentialId = Refined<String, IdentPred>;
-pub type OutboundUrl = Refined<Url, OutboundUrlPred>;
-pub type RedirectUrl = Refined<Url, RedirectUrlPred>;
-pub type PublicBaseUrl = Refined<Url, PublicBaseUrlPred>;
-pub type RoutePrefix = Refined<CleanPath, RoutePrefixPred>;
+impl Predicate<String> for CredentialIdPred {
+    type Error = RefinedError;
 
-impl Predicate<String> for IdentPred {
-    fn validate(v: String) -> Result<String, RefinedError> {
+    fn validate(v: String) -> Result<String, Self::Error> {
         let ok = (1..=64).contains(&v.len())
             && v.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
-        ok.then_some(v).ok_or(RefinedError::InvalidIdent)
+        ok.then_some(v).ok_or(RefinedError::InvalidCredentialId)
     }
 }
 
-fn check_url(u: &Url, allow_localhost: bool) -> Result<(), RefinedError> {
+fn check_parsed_url(u: &Url, allow_localhost: bool) -> Result<(), RefinedError> {
     if !u.username().is_empty() || u.password().is_some() {
         return Err(RefinedError::InvalidUrl("userinfo forbidden"));
     }
     if u.fragment().is_some() {
         return Err(RefinedError::InvalidUrl("fragment forbidden"));
+    }
+    if u.port() == Some(0) {
+        return Err(RefinedError::InvalidUrl("port 0 forbidden"));
     }
     let host = u.host().ok_or(RefinedError::InvalidUrl("host required"))?;
     match u.scheme() {
@@ -169,319 +84,316 @@ fn check_url(u: &Url, allow_localhost: bool) -> Result<(), RefinedError> {
     }
 }
 
-impl Predicate<Url> for OutboundUrlPred {
-    fn validate(v: Url) -> Result<Url, RefinedError> {
-        check_url(&v, false).map(|()| v)
-    }
-}
-impl Predicate<Url> for RedirectUrlPred {
-    fn validate(v: Url) -> Result<Url, RefinedError> {
-        check_url(&v, true).map(|()| v)
-    }
-}
 /// Validates raw URL syntax BEFORE `url::Url::parse` runs WHATWG normalization,
-/// catching `..`, `%2e`, `..;`, `\\`, `//`, `#`, `@`, control chars, and whitespace
-/// that `Url::parse` would otherwise silently collapse.
-fn precheck_raw_url_path(raw: &str, allow_query: bool) -> Result<CleanPath, RefinedError> {
+/// enforcing a strict `https://` or `http://` scheme prefix and validating the raw
+/// path via `gateway_core::CleanPath` so traversal segments and malformed `%` escapes
+/// cannot be silently collapsed.
+fn parse_raw_http_url(raw: &str, allow_localhost: bool) -> Result<Url, RefinedError> {
+    if raw.is_empty() {
+        return Err(RefinedError::InvalidUrl("empty URL"));
+    }
     if raw
         .bytes()
         .any(|b| b < 0x20 || b == 0x7f || b == b'\\' || b == b'#' || b.is_ascii_whitespace())
     {
         return Err(RefinedError::InvalidUrl("forbidden character in URL"));
     }
-    let Some(scheme_end) = raw.find("://") else {
-        return Err(RefinedError::InvalidUrl("missing '://'"));
+    let rest = if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://") {
+        &raw[8..]
+    } else if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://") {
+        &raw[7..]
+    } else {
+        return Err(RefinedError::InvalidUrl(
+            "scheme must be https:// or http://",
+        ));
     };
-    let rest = &raw[scheme_end + 3..];
     let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
     let authority = &rest[..auth_end];
-    if authority.is_empty() || authority.contains('@') {
-        return Err(RefinedError::InvalidUrl("empty host or userinfo forbidden"));
+    if authority.is_empty() {
+        return Err(RefinedError::InvalidUrl("host required"));
+    }
+    if authority.contains('@') {
+        return Err(RefinedError::InvalidUrl("userinfo forbidden"));
     }
     let after_auth = &rest[auth_end..];
-    let (raw_path, has_query) = match after_auth.find('?') {
-        Some(q) => (&after_auth[..q], true),
-        None => (after_auth, false),
+    let raw_path = match after_auth.find('?') {
+        Some(q) => &after_auth[..q],
+        None => after_auth,
     };
-    if has_query && !allow_query {
-        return Err(RefinedError::InvalidUrl("query forbidden"));
-    }
-    if raw_path.is_empty() {
-        Ok(CleanPath::root())
+    let clean_path = if raw_path.is_empty() {
+        CleanPath::root()
     } else {
-        Ok(CleanPath::parse(raw_path)?)
+        CleanPath::parse(raw_path)?
+    };
+    let mut u = Url::parse(raw)?;
+    check_parsed_url(&u, allow_localhost)?;
+    u.set_path(clean_path.as_str());
+    if u.path() != clean_path.as_str() {
+        return Err(RefinedError::InvalidUrl("path failed canonical round-trip"));
+    }
+    Ok(u)
+}
+
+fn validate_parsed_http_url(mut v: Url, allow_localhost: bool) -> Result<Url, RefinedError> {
+    check_parsed_url(&v, allow_localhost)?;
+    let clean = CleanPath::parse(v.path())?;
+    v.set_path(clean.as_str());
+    if v.path() != clean.as_str() {
+        return Err(RefinedError::InvalidUrl("path failed canonical round-trip"));
+    }
+    Ok(v)
+}
+
+impl Predicate<Url> for OutboundUrlPred {
+    type Error = RefinedError;
+
+    fn validate(v: Url) -> Result<Url, Self::Error> {
+        validate_parsed_http_url(v, false)
+    }
+
+    fn parse_raw(raw: &str) -> Result<Url, Self::Error> {
+        parse_raw_http_url(raw, false)
     }
 }
 
-impl Predicate<Url> for PublicBaseUrlPred {
-    fn validate(mut v: Url) -> Result<Url, RefinedError> {
-        check_url(&v, false)?;
-        if v.query().is_some() {
-            return Err(RefinedError::InvalidUrl("query forbidden"));
-        }
-        CleanPath::parse(v.path())?;
-        let trimmed = v.path().trim_end_matches('/').to_owned();
-        v.set_path(if trimmed.is_empty() { "/" } else { &trimmed });
-        Ok(v)
+impl Predicate<Url> for RedirectUrlPred {
+    type Error = RefinedError;
+
+    fn validate(v: Url) -> Result<Url, Self::Error> {
+        validate_parsed_http_url(v, true)
     }
 
-    fn parse_raw(raw: &str) -> Result<Url, RefinedError> {
-        let clean = precheck_raw_url_path(raw, false)?;
-        let mut u = Url::parse(raw)?;
-        check_url(&u, false)?;
-        if u.query().is_some() {
-            return Err(RefinedError::InvalidUrl("query forbidden"));
-        }
-        let canon_path = if clean.is_empty() {
-            "/".to_owned()
-        } else {
-            format!("/{}", clean.segments().join("/"))
-        };
-        u.set_path(&canon_path);
-        Ok(u)
+    fn parse_raw(raw: &str) -> Result<Url, Self::Error> {
+        parse_raw_http_url(raw, true)
     }
 }
 
-impl<P: Predicate<Url>> Refined<Url, P> {
+/// Strictly validated outbound upstream or OAuth server URL (`https://`, `http://127.0.0.1`,
+/// or `http://[::1]`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OutboundUrl(Refined<Url, OutboundUrlPred>);
+
+impl OutboundUrl {
+    /// Parses and validates an [`OutboundUrl`] from a raw string.
+    pub fn parse(raw: &str) -> Result<Self, RefinedError> {
+        Refined::parse(raw).map(Self)
+    }
+
+    /// Validates an already-parsed [`url::Url`] as an [`OutboundUrl`].
+    pub fn new(url: Url) -> Result<Self, RefinedError> {
+        Refined::new(url).map(Self)
+    }
+
+    #[must_use]
+    pub fn as_url(&self) -> &Url {
+        self.0.inner()
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.inner().as_str()
+    }
+
+    #[must_use]
     pub fn is_https(&self) -> bool {
-        self.0.scheme() == "https"
+        self.0.inner().scheme() == "https"
     }
+
+    #[must_use]
     pub fn is_loopback_http(&self) -> bool {
-        self.0.scheme() == "http"
+        self.0.inner().scheme() == "http"
     }
+
+    #[must_use]
     pub fn authority(&self) -> String {
-        let host = self.0.host_str().unwrap_or_default();
-        self.0
-            .port()
+        let u = self.0.inner();
+        let host = u.host_str().unwrap_or_default();
+        u.port()
             .map_or_else(|| host.to_owned(), |p| format!("{host}:{p}"))
     }
+
+    #[must_use]
     pub fn origin(&self) -> String {
-        self.0.origin().ascii_serialization()
-    }
-    pub fn as_url(&self) -> &Url {
-        &self.0
-    }
-}
-impl OutboundUrl {
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-}
-impl RedirectUrl {
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-}
-impl PublicBaseUrl {
-    pub fn base_path(&self) -> &str {
-        self.0.path().trim_end_matches('/')
-    }
-    pub fn as_str(&self) -> &str {
-        self.0.as_str().trim_end_matches('/')
-    }
-    pub fn callback_url(&self, id: &CredentialId) -> RedirectUrl {
-        let raw = format!("{}{}/auth/callback/{id}", self.origin(), self.base_path());
-        RedirectUrl::from_str(&raw).expect("valid callback RedirectUrl")
+        self.0.inner().origin().ascii_serialization()
     }
 }
 
-fn is_rfc3986_unreserved(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+impl AsRef<str> for OutboundUrl {
+    fn as_ref(&self) -> &str {
+        self.as_str()
     }
 }
 
-/// Canonicalizes percent-encoded RFC 3986 unreserved characters (`A-Za-z0-9-._~`) to
-/// literals while preserving reserved/non-ASCII percent-escapes verbatim.
-fn normalize_unreserved_pct(seg: &str) -> String {
-    let bytes = seg.as_bytes();
-    let mut out = String::with_capacity(seg.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            let decoded = (hi << 4) | lo;
-            if is_rfc3986_unreserved(decoded) {
-                out.push(decoded as char);
-                i += 3;
-                continue;
-            }
-        }
-        let ch = seg[i..].chars().next().expect("valid utf-8 boundary");
-        out.push(ch);
-        i += ch.len_utf8();
+impl Borrow<str> for OutboundUrl {
+    fn borrow(&self) -> &str {
+        self.as_str()
     }
-    out
 }
 
-/// Validated URL path preserving trailing slashes while rejecting traversal, `//`, and `..;`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CleanPath {
-    segs: Vec<String>,
-    trailing_slash: bool,
+impl fmt::Display for OutboundUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
-impl CleanPath {
-    pub fn root() -> Self {
-        Self {
-            segs: Vec::new(),
-            trailing_slash: false,
-        }
-    }
-    pub fn parse(raw: &str) -> Result<Self, PathError> {
-        if !raw.starts_with('/') {
-            return Err(PathError::MissingLeadingSlash);
-        }
-        if raw
-            .bytes()
-            .any(|b| matches!(b, b'\\' | 0 | b'?' | b'#' | 0x7f) || b < 0x20)
-        {
-            return Err(PathError::InvalidSyntax);
-        }
-        if raw == "/" {
-            return Ok(Self::root());
-        }
-        let trailing_slash = raw.ends_with('/');
-        let body = if trailing_slash {
-            &raw[1..raw.len() - 1]
-        } else {
-            &raw[1..]
-        };
-        if body.is_empty() {
-            return Err(PathError::TraversalOrSeparator);
-        }
-        let mut segs = Vec::new();
-        for seg in body.split('/') {
-            if seg.is_empty() {
-                return Err(PathError::TraversalOrSeparator);
-            }
-            let dec = percent_encoding::percent_decode_str(seg)
-                .decode_utf8()
-                .map_err(|_| PathError::InvalidUtf8)?;
-            let base = dec.split(';').next().unwrap_or(&dec);
-            if matches!(&*dec, "." | "..")
-                || matches!(base, "." | "..")
-                || dec.bytes().any(|b| matches!(b, b'/' | b'\\' | 0))
-            {
-                return Err(PathError::TraversalOrSeparator);
-            }
-            segs.push(normalize_unreserved_pct(seg));
-        }
-        Ok(Self {
-            segs,
-            trailing_slash,
-        })
-    }
-    pub fn strip_prefix(&self, prefix: &CleanPath) -> Option<CleanPath> {
-        let rem = self.segs.strip_prefix(prefix.segs.as_slice())?;
-        if prefix.trailing_slash && rem.is_empty() && !self.trailing_slash {
-            return None;
-        }
-        Some(Self {
-            segs: rem.to_vec(),
-            trailing_slash: self.trailing_slash,
-        })
-    }
-    pub fn join(&self, rem: &CleanPath) -> CleanPath {
-        let trailing_slash = if !rem.segs.is_empty() || rem.trailing_slash {
-            rem.trailing_slash
-        } else {
-            self.trailing_slash
-        };
-        Self {
-            segs: [self.segs.as_slice(), rem.segs.as_slice()].concat(),
-            trailing_slash,
-        }
-    }
-    pub fn to_url_path(&self) -> String {
-        if self.segs.is_empty() {
-            "/".to_owned()
-        } else if self.trailing_slash {
-            format!("/{}/", self.segs.join("/"))
-        } else {
-            format!("/{}", self.segs.join("/"))
-        }
-    }
-    pub fn has_trailing_slash(&self) -> bool {
-        self.trailing_slash
-    }
-    pub fn segments(&self) -> &[String] {
-        &self.segs
-    }
-    pub fn len(&self) -> usize {
-        self.segs.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.segs.is_empty()
-    }
-}
-impl FromStr for CleanPath {
-    type Err = PathError;
+impl FromStr for OutboundUrl {
+    type Err = RefinedError;
+
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::parse(s)
     }
 }
-impl fmt::Display for CleanPath {
+
+impl TryFrom<&str> for OutboundUrl {
+    type Error = RefinedError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<String> for OutboundUrl {
+    type Error = RefinedError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+/// Serializes identically to `Url::Display` (`serialize_str`) to preserve byte-identical
+/// `OBV1` `binding_hash` digests.
+impl Serialize for OutboundUrl {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self.as_url())
+    }
+}
+
+impl<'de> Deserialize<'de> for OutboundUrl {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Strictly validated upstream OAuth redirect URI (`https://`, `http://127.0.0.1`,
+/// `http://[::1]`, or `http://localhost`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RedirectUrl(Refined<Url, RedirectUrlPred>);
+
+impl RedirectUrl {
+    /// Parses and validates a [`RedirectUrl`] from a raw string.
+    pub fn parse(raw: &str) -> Result<Self, RefinedError> {
+        Refined::parse(raw).map(Self)
+    }
+
+    /// Validates an already-parsed [`url::Url`] as a [`RedirectUrl`].
+    pub fn new(url: Url) -> Result<Self, RefinedError> {
+        Refined::new(url).map(Self)
+    }
+
+    #[must_use]
+    pub fn as_url(&self) -> &Url {
+        self.0.inner()
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.inner().as_str()
+    }
+
+    #[must_use]
+    pub fn is_https(&self) -> bool {
+        self.0.inner().scheme() == "https"
+    }
+
+    #[must_use]
+    pub fn is_loopback_http(&self) -> bool {
+        self.0.inner().scheme() == "http"
+    }
+
+    #[must_use]
+    pub fn authority(&self) -> String {
+        let u = self.0.inner();
+        let host = u.host_str().unwrap_or_default();
+        u.port()
+            .map_or_else(|| host.to_owned(), |p| format!("{host}:{p}"))
+    }
+
+    #[must_use]
+    pub fn origin(&self) -> String {
+        self.0.inner().origin().ascii_serialization()
+    }
+}
+
+impl AsRef<str> for RedirectUrl {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Borrow<str> for RedirectUrl {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for RedirectUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_url_path())
+        self.0.fmt(f)
     }
 }
 
-impl Predicate<CleanPath> for RoutePrefixPred {
-    fn validate(v: CleanPath) -> Result<CleanPath, RefinedError> {
-        if v.has_trailing_slash() {
-            return Err(RefinedError::InvalidRoutePrefix("trailing slash forbidden"));
-        }
-        if v.segments().first().is_some_and(|s| s == "healthz") {
-            return Err(RefinedError::InvalidRoutePrefix("/healthz is reserved"));
-        }
-        if v.segments()
-            .iter()
-            .any(|s| s.chars().any(|c| c.is_whitespace() || c.is_control()))
-        {
-            return Err(RefinedError::InvalidRoutePrefix(
-                "whitespace or control chars forbidden",
-            ));
-        }
-        Ok(v)
-    }
-    fn parse_raw(raw: &str) -> Result<CleanPath, RefinedError> {
-        if !raw.starts_with('/') {
-            return Err(PathError::MissingLeadingSlash.into());
-        }
-        if (raw.len() > 1 && raw.ends_with('/'))
-            || raw.contains("//")
-            || raw.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
-            return Err(RefinedError::InvalidRoutePrefix("invalid syntax"));
-        }
-        Self::validate(CleanPath::parse(raw)?)
-    }
-}
-impl RoutePrefix {
-    pub fn as_clean_path(&self) -> &CleanPath {
-        &self.0
-    }
-    pub fn to_url_path(&self) -> String {
-        self.0.to_url_path()
+impl FromStr for RedirectUrl {
+    type Err = RefinedError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
     }
 }
 
-pub(crate) fn clamp_expiry_secs(raw: u64) -> u64 {
-    raw.min(MAX_EXPIRY_SECS)
+impl TryFrom<&str> for RedirectUrl {
+    type Error = RefinedError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
 }
-pub(crate) fn clamp_token_lifetime_secs(raw: u64) -> u64 {
-    raw.clamp(1, MAX_EXPIRY_SECS)
+
+impl TryFrom<String> for RedirectUrl {
+    type Error = RefinedError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
 }
+
+/// Serializes identically to `Url::Display` (`serialize_str`) to preserve byte-identical
+/// `OBV1` `binding_hash` digests.
+impl Serialize for RedirectUrl {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self.as_url())
+    }
+}
+
+impl<'de> Deserialize<'de> for RedirectUrl {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Computes the default upstream OAuth callback URI (`{base}/auth/callback/{id}`),
+/// matching `oauth-broker` `OBV1` `binding_hash` byte-for-byte.
+#[must_use]
+pub fn callback_url(base: &PublicBaseUrl, id: &CredentialId) -> RedirectUrl {
+    let raw = format!(
+        "{}{}/auth/callback/{id}",
+        base.origin(),
+        base.base_path_prefix()
+    );
+    RedirectUrl::parse(&raw).expect("PublicBaseUrl + CredentialId always forms a valid RedirectUrl")
+}
+
 pub(crate) fn safe_mono_add(base: Instant, secs: u64) -> Instant {
     base.checked_add(Duration::from_secs(clamp_expiry_secs(secs)))
         .unwrap_or(base)
@@ -723,219 +635,76 @@ impl SerializeMap for &mut CanonicalHasher<'_> {
 mod tests {
     use std::collections::BTreeMap;
 
+    use gateway_core::MAX_EXPIRY_SECS;
+
     use super::*;
 
     #[test]
-    fn ident_pred_accepts_and_rejects() {
-        assert!(CredentialId::from_str("google-work_1").is_ok());
-        assert!(CredentialId::from_str(&"a".repeat(64)).is_ok());
+    fn credential_id_accepts_and_rejects() {
+        assert!(CredentialId::parse("google-work_1").is_ok());
+        assert!(CredentialId::parse(&"a".repeat(64)).is_ok());
         for bad in ["", &"a".repeat(65), "bad/id", "bad id", "bad.id"] {
-            assert!(CredentialId::from_str(bad).is_err());
+            assert!(CredentialId::parse(bad).is_err());
         }
     }
 
     #[test]
-    fn urls_enforce_scheme_loopback_and_no_userinfo_or_fragment() {
-        let https = OutboundUrl::from_str("https://api.example.com/v1").unwrap();
+    fn outbound_and_redirect_urls_enforce_scheme_loopback_path_and_no_userinfo_or_fragment() {
+        let https = OutboundUrl::parse("https://api.example.com/v1").unwrap();
         assert!(https.is_https() && !https.is_loopback_http());
         assert_eq!(https.authority(), "api.example.com");
         assert_eq!(https.origin(), "https://api.example.com");
 
-        let v4 = OutboundUrl::from_str("http://127.0.0.1:8080/mcp").unwrap();
+        let v4 = OutboundUrl::parse("http://127.0.0.1:8080/mcp").unwrap();
         assert!(v4.is_loopback_http() && v4.authority() == "127.0.0.1:8080");
-        let v6 = OutboundUrl::from_str("http://[::1]:8080/mcp").unwrap();
+        let v6 = OutboundUrl::parse("http://[::1]:8080/mcp").unwrap();
         assert!(v6.is_loopback_http() && v6.authority() == "[::1]:8080");
 
         for bad in [
+            "",
             "http://localhost:8080/mcp",
             "http://127.0.0.2:8080",
             "http://example.com",
             "https://user:pass@example.com",
             "https://example.com/#frag",
+            "https://example.com:0/mcp",
+            "https://example.com/a/../b",
+            "https://example.com/a/%2e%2e/b",
+            "https://example.com/a/%%32e%%32e/b",
+            "https://example.com/a/..;/b",
+            "https://example.com/a//b",
+            "https://example.com/a\\b",
+            "javascript://https://example.com",
             "ftp://example.com",
         ] {
-            assert!(OutboundUrl::from_str(bad).is_err(), "should reject {bad}");
+            assert!(OutboundUrl::parse(bad).is_err(), "should reject {bad}");
         }
 
-        assert!(RedirectUrl::from_str("http://localhost:3118/oauth/callback").is_ok());
-        assert!(RedirectUrl::from_str("http://127.0.0.1:3118/cb").is_ok());
-        assert!(RedirectUrl::from_str("http://[::1]:3118/cb").is_ok());
-        assert!(RedirectUrl::from_str("http://evil.example.com/cb").is_err());
-        assert!(RedirectUrl::from_str("https://user@example.com/cb").is_err());
-        assert!(RedirectUrl::from_str("https://example.com/cb#f").is_err());
+        assert!(RedirectUrl::parse("http://localhost:3118/oauth/callback").is_ok());
+        assert!(RedirectUrl::parse("http://127.0.0.1:3118/cb").is_ok());
+        assert!(RedirectUrl::parse("http://[::1]:3118/cb").is_ok());
+        assert!(RedirectUrl::parse("http://evil.example.com/cb").is_err());
+        assert!(RedirectUrl::parse("https://user@example.com/cb").is_err());
+        assert!(RedirectUrl::parse("https://example.com/cb#f").is_err());
+        assert!(RedirectUrl::parse("https://example.com:0/cb").is_err());
+        assert!(RedirectUrl::parse("https://example.com/a/../cb").is_err());
 
-        let id = CredentialId::from_str("google").unwrap();
-        let root = PublicBaseUrl::from_str("https://auth.example.com/").unwrap();
-        assert_eq!(root.base_path(), "");
-        assert_eq!(root.as_str(), "https://auth.example.com");
+        let id = CredentialId::parse("google").unwrap();
+        let root = PublicBaseUrl::parse("https://auth.example.com/").unwrap();
         assert_eq!(
-            root.callback_url(&id).as_str(),
+            callback_url(&root, &id).as_str(),
             "https://auth.example.com/auth/callback/google"
         );
-
-        let sub = PublicBaseUrl::from_str("https://auth.example.com/broker/").unwrap();
-        assert_eq!(sub.base_path(), "/broker");
+        let sub = PublicBaseUrl::parse("https://auth.example.com/broker/").unwrap();
         assert_eq!(
-            sub.callback_url(&id).as_str(),
+            callback_url(&sub, &id).as_str(),
             "https://auth.example.com/broker/auth/callback/google"
         );
-        assert!(PublicBaseUrl::from_str("https://auth.example.com/?q=1").is_err());
-        assert!(PublicBaseUrl::from_str("http://localhost:8092").is_err());
-        assert!(PublicBaseUrl::from_str("http://127.0.0.1:8092/admin").is_ok());
-        assert!(PublicBaseUrl::from_str("http://[::1]:8092/admin/").is_ok());
-        for bad in [
-            "https://auth.example.com/a/../b",
-            "https://auth.example.com/a/%2e%2e/b",
-            "https://auth.example.com/a/..;/b",
-            "https://auth.example.com/a//b",
-            "https://auth.example.com/a\\b",
-            "https://auth.example.com/a#frag",
-            "https://user@auth.example.com/a",
-            "https://auth.example.com/a b",
-        ] {
-            assert!(
-                PublicBaseUrl::from_str(bad).is_err(),
-                "PublicBaseUrl should reject raw {bad}"
-            );
-        }
     }
 
     #[test]
-    fn clean_path_rejects_traversal_encodings_and_separators() {
-        for bad in [
-            "",
-            "relative/path",
-            "/a/..",
-            "/a/.",
-            "/%2e%2e",
-            "/%2E%2E/secret",
-            "/.%2E/secret",
-            "/%2e./secret",
-            "/%2e/secret",
-            "/a%2fb",
-            "/a%2Fb",
-            "/a%5cb",
-            "/a%5Cb",
-            "/a\\b",
-            "/..\\secret",
-            "/a\0b",
-            "/a%00b",
-            "/%ff/bad-utf8",
-            "/%c0%af/overlong",
-            "/a?query=1",
-            "/a#frag",
-            "//",
-            "///",
-            "/svc//foo",
-            "/a//",
-            "//a",
-            "/svc/..;/secret",
-            "/svc/.;/secret",
-            "/svc/%2e%2e%3b/secret",
-            "/svc/%2e%2e;x=1/secret",
-        ] {
-            assert!(CleanPath::parse(bad).is_err(), "should reject {bad:?}");
-        }
-        assert_eq!(
-            CleanPath::parse("/files/my%20doc%2B1")
-                .unwrap()
-                .to_url_path(),
-            "/files/my%20doc%2B1"
-        );
-        assert_eq!(
-            CleanPath::parse("/api/%61dmin/x").unwrap().to_url_path(),
-            "/api/admin/x"
-        );
-        assert_eq!(
-            CleanPath::parse("/%41%30%2d%2E%5f%7E/%E6%97%A5/%2561")
-                .unwrap()
-                .to_url_path(),
-            "/A0-._~/%E6%97%A5/%2561"
-        );
-        assert_eq!(
-            CleanPath::parse("/svc/items;v=1/").unwrap().to_url_path(),
-            "/svc/items;v=1/"
-        );
-    }
-
-    #[test]
-    fn clean_path_satisfies_monoid_laws_and_preserves_trailing_slashes() {
-        let root = CleanPath::root();
-        let a = CleanPath::parse("/api/v1").unwrap();
-        let b = CleanPath::parse("/items/42").unwrap();
-        let c = CleanPath::parse("/meta/").unwrap();
-        assert_eq!(root.join(&a), a);
-        assert_eq!(a.join(&root), a);
-        assert_eq!(root.join(&c), c);
-        assert_eq!(c.join(&root), c);
-        assert_eq!(root.to_url_path(), "/");
-        assert_eq!(a.join(&b).join(&c), a.join(&b.join(&c)));
-
-        let joined = a.join(&b);
-        assert_eq!(joined.to_url_path(), "/api/v1/items/42");
-        assert_eq!(joined.strip_prefix(&a), Some(b));
-        assert_eq!(joined.strip_prefix(&root), Some(joined.clone()));
-        assert_eq!(a.strip_prefix(&joined), None);
-        assert_eq!(
-            CleanPath::parse("/api2")
-                .unwrap()
-                .strip_prefix(&CleanPath::parse("/api").unwrap()),
-            None
-        );
-
-        let svc = CleanPath::parse("/svc").unwrap();
-        let base = CleanPath::parse("/base").unwrap();
-        let rem_users = CleanPath::parse("/svc/users/")
-            .unwrap()
-            .strip_prefix(&svc)
-            .unwrap();
-        assert_eq!(base.join(&rem_users).to_url_path(), "/base/users/");
-
-        let rem_root_slash = CleanPath::parse("/svc/")
-            .unwrap()
-            .strip_prefix(&svc)
-            .unwrap();
-        assert_eq!(base.join(&rem_root_slash).to_url_path(), "/base/");
-        assert_eq!(root.join(&rem_root_slash).to_url_path(), "/");
-
-        let base_slash = CleanPath::parse("/base/").unwrap();
-        let rem_exact = CleanPath::parse("/svc")
-            .unwrap()
-            .strip_prefix(&svc)
-            .unwrap();
-        assert_eq!(base_slash.join(&rem_exact).to_url_path(), "/base/");
-        let rem_no_slash = CleanPath::parse("/svc/users")
-            .unwrap()
-            .strip_prefix(&svc)
-            .unwrap();
-        assert_eq!(base_slash.join(&rem_no_slash).to_url_path(), "/base/users");
-    }
-
-    #[test]
-    fn route_prefix_validation() {
-        assert!(RoutePrefix::from_str("/").is_ok());
-        assert!(RoutePrefix::from_str("/google/drive").is_ok());
-        for bad in [
-            "/google/",
-            "/a//b",
-            "/healthz",
-            "/healthz/live",
-            "/a b",
-            "/a?x=1",
-            "/a#x",
-        ] {
-            assert!(RoutePrefix::from_str(bad).is_err(), "should reject {bad}");
-        }
-    }
-
-    #[test]
-    fn expiry_clamping_never_panics_and_floors_token_lifetime() {
+    fn safe_mono_add_clamps_without_panicking() {
         let now = Instant::now();
-        assert_eq!(clamp_expiry_secs(0), 0);
-        assert_eq!(clamp_expiry_secs(u64::MAX), MAX_EXPIRY_SECS);
-        assert_eq!(clamp_expiry_secs(3600), 3600);
-        assert_eq!(clamp_token_lifetime_secs(0), 1);
-        assert_eq!(clamp_token_lifetime_secs(u64::MAX), MAX_EXPIRY_SECS);
         let deadline = safe_mono_add(now, u64::MAX);
         assert_eq!(deadline.duration_since(now).as_secs(), MAX_EXPIRY_SECS);
     }

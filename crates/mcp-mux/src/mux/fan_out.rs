@@ -1,24 +1,29 @@
-//! Parallel list aggregation with bounded pagination, deterministic sorting,
-//! partial-failure isolation, and cache-hint semilattice merge (`M7`, `M8`).
+//! Parallel list aggregation (`fan_out`) with bounded pagination, cursor-cycle detection,
+//! fail-closed aggregate item/byte budgets, [`crate::ToolPolicy`] filtering, partial-failure
+//! observability (`_meta["x-mcpgw/failedUpstreams"]`), and deterministic sorting (§4.3).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use http::header::{HeaderName, HeaderValue};
+use gateway_core::UpstreamId;
 use http::{Response, StatusCode};
 use serde_json::{Map, Value, json};
 use tokio::task::JoinSet;
 use tracing::warn;
 
 use crate::cache::CacheHint;
-use crate::codec::{UpstreamId, encode_name, encode_uri};
-use crate::protocol::{ClientProtocol, META_SERVER_INFO, MuxBody, jsonrpc_result_response};
-use crate::transport::UpstreamTransport;
-use crate::upstream::{UpstreamCallError, UpstreamManager, UpstreamRpcSpec};
+use crate::codec::{TOOL_NAME_WARN_LEN, encode_name, encode_uri};
+use crate::policy::{PolicyContext, ToolPolicy};
+use crate::protocol::{
+    ClientProtocol, ERR_INTERNAL_ERROR, META_FAILED_UPSTREAMS, META_SERVER_INFO, MuxBody,
+    jsonrpc_error_response, jsonrpc_result_response,
+};
+use crate::transport::{CallContext, UpstreamTransport};
+use crate::upstream::{UpstreamCallError, UpstreamClient, UpstreamRpcSpec};
 
 use super::McpMux;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FanOutKind {
     Tools,
     Prompts,
@@ -51,7 +56,23 @@ impl FanOutKind {
     fn rewrite_item(self, upstream: &UpstreamId, item: &mut Value) -> Option<String> {
         let obj = item.as_object_mut()?;
         match self {
-            Self::Tools | Self::Prompts => {
+            Self::Tools => {
+                let name = obj.get("name")?.as_str()?;
+                let encoded = encode_name(upstream, name);
+                let char_len = encoded.chars().count();
+                if char_len > TOOL_NAME_WARN_LEN {
+                    warn!(
+                        upstream = %upstream,
+                        qualified_name = %encoded,
+                        len = char_len,
+                        threshold = TOOL_NAME_WARN_LEN,
+                        "qualified tool name exceeds 64 characters"
+                    );
+                }
+                obj.insert("name".to_owned(), Value::String(encoded.clone()));
+                Some(encoded)
+            }
+            Self::Prompts => {
                 let name = obj.get("name")?.as_str()?;
                 let encoded = encode_name(upstream, name);
                 obj.insert("name".to_owned(), Value::String(encoded.clone()));
@@ -79,59 +100,140 @@ impl FanOutKind {
     }
 }
 
+struct UpstreamPagesOutcome {
+    items: Vec<(String, Value, usize)>,
+    hint: CacheHint,
+    incomplete: bool,
+}
+
 impl<T: UpstreamTransport + 'static> McpMux<T> {
-    /// Parallel list aggregation with bounded pagination (`MAX_PAGINATION_PAGES = 16`),
-    /// deterministic sorting, partial-failure isolation, and cache-hint semilattice merge (`M7`, `M8`).
+    /// Parallel list aggregation across all configured upstreams (§4.3).
+    ///
+    /// - Never broadcasts `Mcp-Param-*` headers (§4.2).
+    /// - Applies [`ToolPolicy::filter_tools`] on `tools/list` prior to name qualification.
+    /// - Enforces bounded pagination (`max_pagination_pages`, default 16) + cursor cycle detection.
+    /// - Fail-closes with `-32603` / HTTP `502` if aggregate item count exceeds `max_fan_out_items`
+    ///   (4096) or aggregate serialized bytes exceed `max_fan_out_bytes` (8 MiB).
+    /// - Sets `ttlMs = 0`, `cacheScope = "private"`, and `_meta["x-mcpgw/failedUpstreams"]` on
+    ///   partial failure or 16-page/cycle truncation; returns an error response when ALL upstreams fail.
     pub(super) async fn handle_fan_out(
         &self,
+        ctx: &CallContext,
         kind: FanOutKind,
         req_id: Value,
         params: Option<&Value>,
-        extra_headers: Vec<(HeaderName, HeaderValue)>,
         client_proto: ClientProtocol,
     ) -> Response<MuxBody> {
         let base_meta = params
             .and_then(Value::as_object)
             .and_then(|p| p.get("_meta"))
             .cloned();
-        let max_pages = self.inner.config.max_pagination_pages;
+        let cfg = &self.inner.snapshot.config;
+        let max_pages = cfg.max_pagination_pages;
+        let max_items = cfg.max_fan_out_items;
+        let max_bytes = cfg.max_fan_out_bytes;
+        let policy_ctx = PolicyContext::from(ctx);
 
-        // JoinSet aborts all remaining upstream page fetches immediately if this request is dropped (M10).
+        // JoinSet aborts all remaining upstream page fetches immediately if this request is dropped
+        // or if the aggregate budget cap is exceeded.
         let mut tasks = JoinSet::new();
-        for u in &self.inner.upstreams {
-            let mgr = Arc::clone(&self.inner.manager);
+        for u in self.inner.snapshot.upstreams() {
+            let cli = self.inner.client.clone();
             let upstream = u.clone();
             let meta = base_meta.clone();
-            let extra = extra_headers.clone();
-            let id_clone = req_id.clone();
+            let policy = Arc::clone(&cfg.tool_policy);
+            let pctx = policy_ctx.clone();
 
             tasks.spawn(async move {
-                fetch_upstream_pages(mgr, upstream, kind, id_clone, meta, extra, max_pages).await
+                fetch_upstream_pages(cli, upstream, kind, meta, max_pages, policy, pctx).await
             });
         }
 
         let mut all_items: Vec<(String, Value)> = Vec::new();
+        let mut total_bytes: usize = 0;
         let mut hints: Vec<CacheHint> = Vec::new();
-        let mut had_failure = false;
+        let mut failed_upstreams: BTreeSet<UpstreamId> = BTreeSet::new();
+        let mut hard_errors: Vec<(UpstreamId, UpstreamCallError)> = Vec::new();
+        let mut succeeded_upstreams: usize = 0;
+        let mut had_task_panic = false;
 
         while let Some(res) = tasks.join_next().await {
             let Ok((upstream, outcome)) = res else {
-                had_failure = true;
+                had_task_panic = true;
                 continue;
             };
             match outcome {
-                Ok((items, hint)) => {
-                    all_items.extend(items);
-                    hints.push(hint);
+                Ok(pages) => {
+                    succeeded_upstreams += 1;
+                    if pages.incomplete {
+                        failed_upstreams.insert(upstream);
+                    }
+                    for (key, item, byte_len) in pages.items {
+                        if all_items.len() >= max_items {
+                            return jsonrpc_error_response(
+                                StatusCode::BAD_GATEWAY,
+                                req_id,
+                                ERR_INTERNAL_ERROR,
+                                format!(
+                                    "fan-out item count exceeded aggregate cap of {max_items} items"
+                                ),
+                                None,
+                            );
+                        }
+                        let Some(next_bytes) = total_bytes.checked_add(byte_len) else {
+                            return jsonrpc_error_response(
+                                StatusCode::BAD_GATEWAY,
+                                req_id,
+                                ERR_INTERNAL_ERROR,
+                                format!(
+                                    "fan-out payload size exceeded aggregate cap of {max_bytes} bytes"
+                                ),
+                                None,
+                            );
+                        };
+                        if next_bytes > max_bytes {
+                            return jsonrpc_error_response(
+                                StatusCode::BAD_GATEWAY,
+                                req_id,
+                                ERR_INTERNAL_ERROR,
+                                format!(
+                                    "fan-out payload size exceeded aggregate cap of {max_bytes} bytes"
+                                ),
+                                None,
+                            );
+                        }
+                        total_bytes = next_bytes;
+                        all_items.push((key, item));
+                    }
+                    hints.push(pages.hint);
                 }
                 Err(e) => {
-                    had_failure = true;
-                    warn!(upstream = %upstream, method = kind.method(), error = %e, "upstream failed during fan_out");
+                    warn!(
+                        upstream = %upstream,
+                        method = kind.method(),
+                        error = %e,
+                        "upstream failed during fan_out"
+                    );
+                    failed_upstreams.insert(upstream.clone());
+                    hard_errors.push((upstream, e));
                 }
             }
         }
 
-        // Deterministic sort by qualified primary key, breaking ties by canonical JSON string (M8).
+        // If configured upstreams are non-empty and ALL upstreams failed hard -> return error (§4.3).
+        if !self.inner.snapshot.upstreams().is_empty()
+            && succeeded_upstreams == 0
+            && !hard_errors.is_empty()
+        {
+            hard_errors.sort_by(|(a, _), (b, _)| a.cmp(b));
+            let (_, first_err) = hard_errors
+                .into_iter()
+                .next()
+                .expect("non-empty hard_errors");
+            return first_err.into_response(req_id);
+        }
+
+        // Deterministic sort by qualified primary key, breaking ties by canonical JSON string.
         all_items.sort_by(|(ka, va), (kb, vb)| {
             ka.cmp(kb).then_with(|| {
                 let sa = serde_json::to_string(va).unwrap_or_default();
@@ -142,8 +244,10 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
 
         let items_json: Vec<Value> = all_items.into_iter().map(|(_, v)| v).collect();
         let mut merged_hint = CacheHint::merge_all(hints);
-        if had_failure {
-            merged_hint.ttl_ms = 0;
+        let degraded = had_task_panic || !failed_upstreams.is_empty();
+        if degraded {
+            // §4.3: partial failure or 16-page cap reached -> ttlMs = 0 AND cacheScope = "private"!
+            merged_hint = CacheHint::CONSERVATIVE;
         }
 
         let mut result = Map::new();
@@ -154,15 +258,39 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
                 Value::String("complete".to_owned()),
             );
             merged_hint.apply_to_result(&mut result);
-            result.insert(
-                "_meta".to_owned(),
+
+            let mut meta = Map::new();
+            meta.insert(
+                META_SERVER_INFO.to_owned(),
                 json!({
-                    META_SERVER_INFO: {
-                        "name": self.inner.config.server_info.name,
-                        "version": self.inner.config.server_info.version,
-                    }
+                    "name": cfg.server_info.name,
+                    "version": cfg.server_info.version,
                 }),
             );
+            if !failed_upstreams.is_empty() {
+                meta.insert(
+                    META_FAILED_UPSTREAMS.to_owned(),
+                    Value::Array(
+                        failed_upstreams
+                            .into_iter()
+                            .map(|u| Value::String(u.as_str().to_owned()))
+                            .collect(),
+                    ),
+                );
+            }
+            result.insert("_meta".to_owned(), Value::Object(meta));
+        } else if !failed_upstreams.is_empty() {
+            let mut meta = Map::new();
+            meta.insert(
+                META_FAILED_UPSTREAMS.to_owned(),
+                Value::Array(
+                    failed_upstreams
+                        .into_iter()
+                        .map(|u| Value::String(u.as_str().to_owned()))
+                        .collect(),
+                ),
+            );
+            result.insert("_meta".to_owned(), Value::Object(meta));
         }
 
         jsonrpc_result_response(StatusCode::OK, &req_id, Value::Object(result), false)
@@ -170,21 +298,19 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
 }
 
 async fn fetch_upstream_pages<T: UpstreamTransport>(
-    manager: Arc<UpstreamManager<T>>,
+    client: UpstreamClient<T>,
     upstream: UpstreamId,
     kind: FanOutKind,
-    req_id: Value,
     base_meta: Option<Value>,
-    extra_headers: Vec<(HeaderName, HeaderValue)>,
     max_pages: usize,
-) -> (
-    UpstreamId,
-    Result<(Vec<(String, Value)>, CacheHint), UpstreamCallError>,
-) {
-    let mut items: Vec<(String, Value)> = Vec::new();
+    policy: Arc<dyn ToolPolicy>,
+    policy_ctx: PolicyContext,
+) -> (UpstreamId, Result<UpstreamPagesOutcome, UpstreamCallError>) {
+    let mut items: Vec<(String, Value, usize)> = Vec::new();
     let mut hint_acc: Option<CacheHint> = None;
     let mut cursor: Option<String> = None;
     let mut seen_cursors: HashSet<String> = HashSet::new();
+    let mut incomplete = false;
 
     for page in 0..max_pages {
         let mut params = Map::new();
@@ -196,14 +322,14 @@ async fn fetch_upstream_pages<T: UpstreamTransport>(
         }
 
         let spec = UpstreamRpcSpec {
-            id: req_id.clone(),
             method: kind.method().to_owned(),
             params,
             mcp_name: None,
-            extra_headers: extra_headers.clone(),
+            // §4.2: NEVER broadcast Mcp-Param-* headers on fan_out!
+            extra_headers: Vec::new(),
         };
 
-        let mut result = match manager.call_jsonrpc(&upstream, &spec).await {
+        let mut result = match client.call_jsonrpc(&upstream, &spec).await {
             Ok(r) => r,
             Err(e) => return (upstream, Err(e)),
         };
@@ -218,9 +344,16 @@ async fn fetch_upstream_pages<T: UpstreamTransport>(
             .get_mut(kind.array_key())
             .and_then(Value::as_array_mut)
         {
-            for mut item in arr.drain(..) {
+            let raw_items: Vec<Value> = std::mem::take(arr);
+            let filtered_items = if kind == FanOutKind::Tools {
+                policy.filter_tools(&policy_ctx, &upstream, raw_items)
+            } else {
+                raw_items
+            };
+            for mut item in filtered_items {
                 if let Some(key) = kind.rewrite_item(&upstream, &mut item) {
-                    items.push((key, item));
+                    let byte_len = serde_json::to_vec(&item).map_or(0, |v| v.len());
+                    items.push((key, item, byte_len));
                 }
             }
         }
@@ -238,16 +371,18 @@ async fn fetch_upstream_pages<T: UpstreamTransport>(
                         upstream = %upstream,
                         method = kind.method(),
                         max_pages,
-                        "bounded pagination limit reached; truncating further pages"
+                        "bounded pagination limit reached; marking upstream incomplete"
                     );
+                    incomplete = true;
                     break;
                 }
                 if !seen_cursors.insert(nc.clone()) {
                     warn!(
                         upstream = %upstream,
                         method = kind.method(),
-                        "duplicate nextCursor cycle detected; stopping pagination"
+                        "duplicate nextCursor cycle detected; marking upstream incomplete"
                     );
+                    incomplete = true;
                     break;
                 }
                 cursor = Some(nc);
@@ -256,6 +391,17 @@ async fn fetch_upstream_pages<T: UpstreamTransport>(
         }
     }
 
-    let final_hint = hint_acc.unwrap_or(CacheHint::CONSERVATIVE);
-    (upstream, Ok((items, final_hint)))
+    let final_hint = if incomplete {
+        CacheHint::CONSERVATIVE
+    } else {
+        hint_acc.unwrap_or(CacheHint::CONSERVATIVE)
+    };
+    (
+        upstream,
+        Ok(UpstreamPagesOutcome {
+            items,
+            hint: final_hint,
+            incomplete,
+        }),
+    )
 }

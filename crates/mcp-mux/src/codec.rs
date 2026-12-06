@@ -1,135 +1,26 @@
-//! Namespace codecs and refined `UpstreamId` (`M2`, `M3`, `M4`).
+//! Escape-free bijective namespace codecs built over [`gateway_core::UpstreamId`] (§4.1).
 //!
 //! Two escape-free bijections separate upstream namespaces without ambiguity:
 //! - [`encode_name`] / [`decode_name`]: `(u, id) <-> "{u}__{id}"`
-//! - [`encode_uri`] / [`decode_uri`]: `(u, uri) <-> "mcp://{u}/{uri}"`
+//! - [`encode_uri`] / [`decode_uri`]: `(u, uri) <-> "x-mcpgw:{u}/{uri}"`
+//!
+//! Because [`UpstreamId`] forbids `_`, `/`, `:`, and `.`, splitting on the first `"__"`
+//! or on the first `'/'` after `"x-mcpgw:"` is an exact bijection that prevents
+//! cross-upstream namespace spoofing and avoids WHATWG URL host normalization or
+//! dot-segment (`..`) collapsing.
 
-use std::borrow::Borrow;
-use std::fmt;
-use std::str::FromStr;
-
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-/// Maximum length of an [`UpstreamId`] in bytes/characters.
-pub const MAX_UPSTREAM_ID_LEN: usize = 32;
+pub use gateway_core::{IdentError, MAX_UPSTREAM_ID_LEN, UpstreamId};
 
 /// Delimiter separating `UpstreamId` from the inner identifier in [`encode_name`].
 pub const NAME_DELIMITER: &str = "__";
 
-/// Scheme prefix used by [`encode_uri`].
-pub const URI_SCHEME_PREFIX: &str = "mcp://";
+/// Private RFC 3986 opaque-path scheme prefix used by [`encode_uri`] (§4.1).
+pub const URI_SCHEME_PREFIX: &str = "x-mcpgw:";
 
-/// Error returned when parsing an [`UpstreamId`] or decoding a qualified identifier.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum CodecError {
-    #[error("upstream id must be non-empty")]
-    Empty,
-    #[error("upstream id exceeds {MAX_UPSTREAM_ID_LEN} characters")]
-    TooLong,
-    #[error("upstream id must start and end with ASCII lowercase letter or digit")]
-    InvalidBoundary,
-    #[error("upstream id contains invalid character (allowed: [a-z0-9-])")]
-    InvalidCharacter,
-}
+/// Qualified tool name length threshold above which `mcp-mux` emits a structured `WARN` log (§4.1).
+pub const TOOL_NAME_WARN_LEN: usize = 64;
 
-/// Refined upstream identifier (`M2`).
-///
-/// Invariants (enforced at construction; inner field is private):
-/// - Length is in `1..=32`
-/// - Every byte is in `[a-z0-9-]`
-/// - First and last bytes are in `[a-z0-9]`
-///
-/// Corollaries:
-/// - Contains no `_`, `/`, or `.`, so it is simultaneously a valid RFC 3986
-///   host label and disjoint from the `__` delimiter used by [`encode_name`].
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct UpstreamId(String);
-
-impl UpstreamId {
-    /// Parses and validates an `UpstreamId`.
-    pub fn parse(raw: &str) -> Result<Self, CodecError> {
-        let bytes = raw.as_bytes();
-        if bytes.is_empty() {
-            return Err(CodecError::Empty);
-        }
-        if bytes.len() > MAX_UPSTREAM_ID_LEN {
-            return Err(CodecError::TooLong);
-        }
-        let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-        if !is_alnum(bytes[0]) || !is_alnum(bytes[bytes.len() - 1]) {
-            return Err(CodecError::InvalidBoundary);
-        }
-        for &b in bytes {
-            if !(is_alnum(b) || b == b'-') {
-                return Err(CodecError::InvalidCharacter);
-            }
-        }
-        Ok(Self(raw.to_owned()))
-    }
-
-    /// Returns the validated identifier string slice.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl AsRef<str> for UpstreamId {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl Borrow<str> for UpstreamId {
-    fn borrow(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for UpstreamId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl FromStr for UpstreamId {
-    type Err = CodecError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
-    }
-}
-
-impl TryFrom<&str> for UpstreamId {
-    type Error = CodecError;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::parse(value)
-    }
-}
-
-impl TryFrom<String> for UpstreamId {
-    type Error = CodecError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::parse(&value)
-    }
-}
-
-impl Serialize for UpstreamId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for UpstreamId {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
-
-/// Qualified identifier pair `(u, id)` encoded as `"{u}__{id}"` (`M3`).
+/// Qualified identifier pair `(u, id)` encoded as `"{u}__{id}"`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct QualifiedName {
     upstream: UpstreamId,
@@ -147,6 +38,7 @@ impl QualifiedName {
     }
 
     /// Parses a qualified string `"{u}__{id}"`.
+    #[must_use]
     pub fn decode(qualified: &str) -> Option<Self> {
         let (u, id) = decode_name(qualified)?;
         Some(Self {
@@ -174,7 +66,7 @@ impl QualifiedName {
     }
 }
 
-/// Qualified URI pair `(u, uri)` encoded as `"mcp://{u}/{uri}"` (`M4`).
+/// Qualified URI pair `(u, uri)` encoded as `"x-mcpgw:{u}/{uri}"`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct QualifiedUri {
     upstream: UpstreamId,
@@ -191,7 +83,8 @@ impl QualifiedUri {
         Some(Self { upstream, inner })
     }
 
-    /// Parses a qualified URI `"mcp://{u}/{uri}"`.
+    /// Parses a qualified URI `"x-mcpgw:{u}/{uri}"`.
+    #[must_use]
     pub fn decode(qualified: &str) -> Option<Self> {
         let (u, uri) = decode_uri(qualified)?;
         Some(Self {
@@ -200,7 +93,7 @@ impl QualifiedUri {
         })
     }
 
-    /// Encodes into `"mcp://{u}/{uri}"`.
+    /// Encodes into `"x-mcpgw:{u}/{uri}"`.
     #[must_use]
     pub fn encode(&self) -> String {
         encode_uri(&self.upstream, &self.inner)
@@ -219,7 +112,7 @@ impl QualifiedUri {
     }
 }
 
-/// Encodes `(upstream, id)` as `"{upstream}__{id}"` (`M3`).
+/// Encodes `(upstream, id)` as `"{upstream}__{id}"`.
 ///
 /// Used for `tools/*`, `prompts/*`, `tasks/*` (`taskId`), `completion(ref/prompt)`,
 /// and `Mcp-Name` on `tools/call` & `prompts/get`.
@@ -232,12 +125,13 @@ pub fn encode_name(upstream: &UpstreamId, id: &str) -> String {
     out
 }
 
-/// Decodes `"{upstream}__{id}"` back into `(UpstreamId, &str)` (`M3`).
+/// Decodes `"{upstream}__{id}"` back into `(UpstreamId, &str)`.
 ///
-/// Because `UpstreamId` forbids `_`, splitting on the first `"__"` always recovers
-/// the exact upstream boundary even when `id` starts with `_` or contains `"__"`.
-/// Returns `None` if the delimiter is missing, the prefix is not a valid
-/// [`UpstreamId`], or `id` is empty.
+/// Because [`UpstreamId`] forbids `_`, splitting on the first `"__"` always recovers
+/// the exact upstream boundary even when `id` starts with `_` or contains `"__"`
+/// (e.g., upstream `a` returning `b__x` encodes to `a__b__x` and decodes back to `(a, "b__x")`).
+/// Returns `None` if the delimiter is missing, the prefix is not a valid [`UpstreamId`],
+/// or `id` is empty.
 #[must_use]
 pub fn decode_name(qualified: &str) -> Option<(UpstreamId, &str)> {
     let (prefix, rest) = qualified.split_once(NAME_DELIMITER)?;
@@ -248,11 +142,14 @@ pub fn decode_name(qualified: &str) -> Option<(UpstreamId, &str)> {
     Some((upstream, rest))
 }
 
-/// Encodes `(upstream, uri)` as `"mcp://{upstream}/{uri}"` (`M4`).
+/// Encodes `(upstream, uri)` as `"x-mcpgw:{upstream}/{uri}"`.
+///
+/// Uses a private RFC 3986 non-special opaque-path scheme (`x-mcpgw:`) so WHATWG URL
+/// parsers do not normalize authority labels or collapse inner `..` dot segments.
 ///
 /// Used for `resources/*`, `resources/templates/list`, `subscriptions/listen`,
-/// `completion(ref/resource)`, embedded resource URIs, and `Mcp-Name` on
-/// `resources/read`.
+/// `completion(ref/resource)`, embedded resource URIs, `resource_link.uri`, and
+/// `Mcp-Name` on `resources/read`.
 #[must_use]
 pub fn encode_uri(upstream: &UpstreamId, uri: &str) -> String {
     let mut out =
@@ -264,20 +161,21 @@ pub fn encode_uri(upstream: &UpstreamId, uri: &str) -> String {
     out
 }
 
-/// Decodes `"mcp://{upstream}/{uri}"` back into `(UpstreamId, &str)` (`M4`).
+/// Decodes `"x-mcpgw:{upstream}/{uri}"` back into `(UpstreamId, &str)`.
 ///
-/// Because `UpstreamId` forbids `/`, splitting on the first `'/'` after `"mcp://"`
-/// always recovers the exact upstream boundary even when `uri` starts with `'/'`
-/// or is itself an `mcp://...` URI. Returns `None` if the prefix is missing,
-/// the host label is not a valid [`UpstreamId`], or `uri` is empty.
+/// Because [`UpstreamId`] forbids `/`, splitting on the first `'/'` after `"x-mcpgw:"`
+/// always recovers the exact upstream boundary, including for nested multi-hop
+/// `"x-mcpgw:a/x-mcpgw:b/..."` URIs and URIs starting with `'/'`. Returns `None` if
+/// the prefix is missing, the upstream segment is not a valid [`UpstreamId`], or
+/// `uri` is empty.
 #[must_use]
 pub fn decode_uri(qualified: &str) -> Option<(UpstreamId, &str)> {
     let rest = qualified.strip_prefix(URI_SCHEME_PREFIX)?;
-    let (host, inner) = rest.split_once('/')?;
+    let (upstream_seg, inner) = rest.split_once('/')?;
     if inner.is_empty() {
         return None;
     }
-    let upstream = UpstreamId::parse(host).ok()?;
+    let upstream = UpstreamId::parse(upstream_seg).ok()?;
     Some((upstream, inner))
 }
 
@@ -288,52 +186,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn m2_upstream_id_exhaustive_boundaries() {
-        // Valid: 1 char, 32 chars, digits, internal hyphens
-        assert!(UpstreamId::parse("a").is_ok());
-        assert!(UpstreamId::parse("0").is_ok());
-        assert!(UpstreamId::parse("z9").is_ok());
-        assert!(UpstreamId::parse("google-calendar-1").is_ok());
-        assert!(UpstreamId::parse("a--b").is_ok());
-        let max_len = "a".repeat(32);
-        assert!(UpstreamId::parse(&max_len).is_ok());
-
-        // Invalid: empty, >32, boundary hyphens, forbidden characters
-        assert_eq!(UpstreamId::parse(""), Err(CodecError::Empty));
-        assert_eq!(UpstreamId::parse(&"a".repeat(33)), Err(CodecError::TooLong));
-        assert_eq!(UpstreamId::parse("-"), Err(CodecError::InvalidBoundary));
-        assert_eq!(UpstreamId::parse("-a"), Err(CodecError::InvalidBoundary));
-        assert_eq!(UpstreamId::parse("a-"), Err(CodecError::InvalidBoundary));
-        assert_eq!(UpstreamId::parse("A"), Err(CodecError::InvalidBoundary));
-        assert_eq!(UpstreamId::parse("aB"), Err(CodecError::InvalidBoundary));
-        assert_eq!(UpstreamId::parse("aBc"), Err(CodecError::InvalidCharacter));
-        assert_eq!(UpstreamId::parse("a_b"), Err(CodecError::InvalidCharacter));
-        assert_eq!(UpstreamId::parse("a__b"), Err(CodecError::InvalidCharacter));
-        assert_eq!(UpstreamId::parse("a/b"), Err(CodecError::InvalidCharacter));
-        assert_eq!(UpstreamId::parse("a.b"), Err(CodecError::InvalidCharacter));
-        assert_eq!(UpstreamId::parse("a:b"), Err(CodecError::InvalidCharacter));
-        assert_eq!(UpstreamId::parse("a b"), Err(CodecError::InvalidCharacter));
-        assert_eq!(
-            UpstreamId::parse("a%20b"),
-            Err(CodecError::InvalidCharacter)
-        );
-
-        // Exhaustive single ASCII byte check
-        for b in 0u8..=127 {
-            let s = String::from(b as char);
-            let ok = b.is_ascii_lowercase() || b.is_ascii_digit();
-            assert_eq!(UpstreamId::parse(&s).is_ok(), ok, "byte {b:#x}");
-        }
-
-        // Serde deserialization enforces refinement
-        let ok: Result<UpstreamId, _> = serde_json::from_str("\"cal-1\"");
-        assert!(ok.is_ok());
-        let bad: Result<UpstreamId, _> = serde_json::from_str("\"bad_id\"");
-        assert!(bad.is_err());
-    }
-
-    #[test]
-    fn m3_qualified_name_bijection_and_rejections() {
+    fn qualified_name_bijection_non_spoofability_and_rejections() {
         let upstreams = ["a", "0", "cal-1", "my-very-long-upstream-id-1234567"];
         let ids = [
             "list_events",
@@ -341,6 +194,7 @@ mod tests {
             "__double_leading",
             "___triple",
             "has__delimiter__inside",
+            "b__x",
             "a/b/c",
             "日本語ツール",
             "spaces and symbols!@#$%^&*()",
@@ -363,6 +217,13 @@ mod tests {
             }
         }
 
+        // Explicit namespace non-spoofability witness:
+        // upstream `a` returning `b__x` encodes to `a__b__x` and MUST decode back to `(a, "b__x")`.
+        let a = UpstreamId::parse("a").unwrap();
+        let spoof_encoded = encode_name(&a, "b__x");
+        assert_eq!(spoof_encoded, "a__b__x");
+        assert_eq!(decode_name(&spoof_encoded), Some((a, "b__x")));
+
         // Rejections
         assert_eq!(decode_name(""), None);
         assert_eq!(decode_name("no_delimiter"), None);
@@ -377,7 +238,7 @@ mod tests {
         assert_eq!(decode_name(&format!("{}__tool", "a".repeat(33))), None);
     }
 
-    /// Minimal RFC 6570 Level 1-3 template expander for mechanically witnessing `M4`.
+    /// Minimal RFC 6570 Level 1-3 template expander for mechanically witnessing commutativity.
     fn expand_rfc6570(template: &str, vars: &BTreeMap<&str, &str>) -> String {
         let mut out = String::new();
         let mut chars = template.chars().peekable();
@@ -404,13 +265,7 @@ mod tests {
             for name in list.split(',') {
                 if let Some(&val) = vars.get(name) {
                     match op {
-                        '\0' => {
-                            if !first {
-                                out.push(',');
-                            }
-                            out.push_str(val);
-                        }
-                        '+' => {
+                        '\0' | '+' => {
                             if !first {
                                 out.push(',');
                             }
@@ -440,27 +295,29 @@ mod tests {
     }
 
     #[test]
-    fn m4_qualified_uri_bijection_rfc3986_and_rfc6570_commutativity() {
+    fn qualified_uri_bijection_multihop_dot_preservation_and_rfc6570_commutativity() {
         let upstreams = ["a", "github-1", "s3-prod-us-east-1"];
         let uris = [
             "file:///etc/hosts",
             "https://api.example.com/v1/items/42?expand=true#section",
+            "https://example.com/a/../b/./c?x=1#frag",
             "db://prod/users/alice",
             "/leading/slash",
-            "mcp://nested/uri/value",
+            "x-mcpgw:nested/file:///inner/path",
             "urn:isbn:0451450523",
             "custom://host:8080/p/@me?a=1&b=2",
+            "file:///日本語/ドキュメント.md",
+            "http://[::1]:8080/x",
         ];
 
         for u_str in upstreams {
             let u = UpstreamId::parse(u_str).unwrap();
             for uri in uris {
                 let encoded = encode_uri(&u, uri);
-                assert!(encoded.starts_with("mcp://"));
-                // Verify RFC 3986 structure: scheme "mcp", authority == u, path starts with '/'
-                let after_scheme = encoded.strip_prefix("mcp://").unwrap();
-                let (authority, rest) = after_scheme.split_once('/').unwrap();
-                assert_eq!(authority, u.as_str());
+                assert!(encoded.starts_with("x-mcpgw:"));
+                let after_scheme = encoded.strip_prefix("x-mcpgw:").unwrap();
+                let (seg, rest) = after_scheme.split_once('/').unwrap();
+                assert_eq!(seg, u.as_str());
                 assert_eq!(rest, uri);
 
                 let (du, duri) = decode_uri(&encoded).expect("round-trip decode");
@@ -474,6 +331,19 @@ mod tests {
                 assert_eq!(q.encode(), encoded);
             }
         }
+
+        // Multi-hop nesting bijection: x-mcpgw:a/x-mcpgw:b/https://example.com/a/../b
+        let a = UpstreamId::parse("a").unwrap();
+        let b = UpstreamId::parse("b").unwrap();
+        let hop1 = encode_uri(&b, "https://example.com/a/../b");
+        let hop2 = encode_uri(&a, &hop1);
+        assert_eq!(hop2, "x-mcpgw:a/x-mcpgw:b/https://example.com/a/../b");
+        let (u1, inner1) = decode_uri(&hop2).unwrap();
+        assert_eq!(u1, a);
+        assert_eq!(inner1, hop1);
+        let (u2, inner2) = decode_uri(inner1).unwrap();
+        assert_eq!(u2, b);
+        assert_eq!(inner2, "https://example.com/a/../b");
 
         // RFC 6570 template expansion commutativity:
         // expand(encode_uri(u, tmpl), vars) == encode_uri(u, expand(tmpl, vars))
@@ -504,16 +374,18 @@ mod tests {
             }
         }
 
-        // Rejections
+        // Rejections (including old mcp:// scheme!)
         assert_eq!(decode_uri(""), None);
         assert_eq!(decode_uri("http://u/foo"), None);
-        assert_eq!(decode_uri("mcp://"), None);
-        assert_eq!(decode_uri("mcp://u"), None);
-        assert_eq!(decode_uri("mcp://u/"), None);
-        assert_eq!(decode_uri("mcp:///foo"), None);
-        assert_eq!(decode_uri("mcp://BadUpper/foo"), None);
-        assert_eq!(decode_uri("mcp://has_under/foo"), None);
-        assert_eq!(decode_uri("mcp://has.dot/foo"), None);
-        assert_eq!(decode_uri("mcp://-bad/foo"), None);
+        assert_eq!(decode_uri("mcp://u/foo"), None);
+        assert_eq!(decode_uri("x-mcpgw:"), None);
+        assert_eq!(decode_uri("x-mcpgw:u"), None);
+        assert_eq!(decode_uri("x-mcpgw:u/"), None);
+        assert_eq!(decode_uri("x-mcpgw:/foo"), None);
+        assert_eq!(decode_uri("x-mcpgw://u/foo"), None);
+        assert_eq!(decode_uri("x-mcpgw:BadUpper/foo"), None);
+        assert_eq!(decode_uri("x-mcpgw:has_under/foo"), None);
+        assert_eq!(decode_uri("x-mcpgw:has.dot/foo"), None);
+        assert_eq!(decode_uri("x-mcpgw:-bad/foo"), None);
     }
 }

@@ -1,13 +1,17 @@
-//! Zero-JS Maud operator Web UI and `/api/status` bound to `server.ui_listen`.
+//! Zero-JS Maud operator Web UI and `/api/status` bound to `server.ui_listen` (§5.1, §5.3, §6.1).
 //!
-//! Uses `token_vault::Operator` exclusively; every Vault operation requires an unforgeable
-//! `&SessionProof` minted by `Operator`. Enforces `Host` verification, Fetch Metadata /
-//! `Origin` CSRF validation, strict zero-JS CSP, and bounded form body reads.
+//! Enforces Invariant `C2` (`SingleOperatorAdminBoundary`):
+//! - Every `VaultAdmin` operation is accessed strictly through `Guarded<VaultAdmin, OperatorProof>::access(&proof)`.
+//! - Every TV-Login approval (`approve_code`, `clear_pending_approvals`, `pending_approval_count`)
+//!   statically requires `&OperatorProof`.
+//! - `POST /logout` bumps `admin_epoch` in the OBV1 vault via `VaultAdmin::bump_admin_epoch()` and
+//!   synchronizes `AuthServer::set_admin_epoch(new_epoch)` for immediate server-side session revocation.
 
 mod views;
 
 use std::future::Future;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use axum::extract::{Form, Path, Query, State};
 use axum::http::StatusCode;
@@ -17,33 +21,41 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
+use gateway_auth::{
+    ApprovalError, AuthServer, OperatorAuthError, OperatorProof, session_cookie_name,
+};
+use gateway_core::{ClientId, EndpointName, Guarded, UnixSecs};
 use serde::Deserialize;
 use serde_json::json;
 use token_vault::{
-    BeginOutcome, CredentialId, FlowBinding, LoginError, Operator, OperatorError, PendingError,
-    RemoteRevocation, SESSION_TTL_SECS, SessionProof, UiPublicInfo,
-    parse_endpoints_fingerprint_hex,
+    BeginOutcome, CredentialId, FlowNonce, PendingError, RemoteRevocation, VaultAdmin,
+    VaultAdminError, parse_endpoints_fingerprint_hex,
 };
 
+use crate::config::UiPublicSettings;
 use crate::html::html_resp;
 use crate::http_guards::{
-    BrowserGuardConfig, bearer_token, browser_guard, healthz, join_base_path, matching_cookies,
-    security_headers, see_other,
+    BrowserGuardConfig, SecurityHeadersConfig, bearer_token, browser_guard, healthz,
+    join_base_path, matching_cookies, security_headers, see_other,
 };
-
-const FLOW_MAX_AGE_SECS: u64 = 900;
+use crate::state::{GatewayConfigSnapshot, GatewayRuntimeState, auth_server, unix_now};
 
 #[derive(Clone)]
 pub(super) struct UiState {
-    operator: Operator,
+    auth: AuthServer,
+    vault_admin: Arc<Guarded<VaultAdmin, OperatorProof>>,
+    ui_cfg: UiPublicSettings,
     base_path: String,
 }
 
 impl UiState {
-    fn new(operator: Operator) -> Self {
-        let base_path = operator.ui_config().public_base_url.base_path().to_owned();
+    fn new(snapshot: Arc<GatewayConfigSnapshot>, runtime: Arc<GatewayRuntimeState>) -> Self {
+        let auth = auth_server(&snapshot, &runtime);
+        let base_path = snapshot.ui.public_base_url.base_path_prefix().to_owned();
         Self {
-            operator,
+            auth,
+            vault_admin: Arc::clone(&runtime.vault_admin),
+            ui_cfg: snapshot.ui.clone(),
             base_path,
         }
     }
@@ -52,31 +64,60 @@ impl UiState {
         join_base_path(&self.base_path, suffix)
     }
 
-    pub(super) fn cfg(&self) -> &UiPublicInfo {
-        self.operator.ui_config()
+    pub(super) fn cfg(&self) -> &UiPublicSettings {
+        &self.ui_cfg
+    }
+
+    pub(super) fn auth(&self) -> &AuthServer {
+        &self.auth
+    }
+
+    fn is_https(&self) -> bool {
+        self.ui_cfg.public_base_url.is_https()
+    }
+
+    fn cookie_path(&self) -> &str {
+        if self.is_https() || self.base_path.is_empty() {
+            "/"
+        } else {
+            &self.base_path
+        }
+    }
+
+    fn session_cookie_name(&self) -> &'static str {
+        session_cookie_name(self.is_https())
+    }
+
+    fn oauth_flow_cookie_name(&self) -> &'static str {
+        if self.is_https() {
+            "__Host-mcpgw_oauth_flow"
+        } else {
+            "mcpgw_oauth_flow"
+        }
     }
 
     fn with_cookie(&self, mut resp: Response, name: &str, val: &str, max_age: u64) -> Response {
-        let cfg = self.cfg();
-        let secure = if cfg.is_https { "; Secure" } else { "" };
+        let secure = if self.is_https() { "; Secure" } else { "" };
         let hdr = HeaderValue::from_str(&format!(
             "{name}={val}; HttpOnly; SameSite=Lax; Path={}; Max-Age={max_age}{secure}",
-            cfg.cookie_path
+            self.cookie_path()
         ))
-        .expect("valid cookie header");
+        .expect("valid UI Set-Cookie header");
         resp.headers_mut().append(header::SET_COOKIE, hdr);
         resp
     }
 
-    fn session_cookie_proof(&self, headers: &HeaderMap) -> Option<SessionProof> {
-        matching_cookies(headers, self.cfg().session_cookie_name)
-            .find_map(|v| self.operator.check_session(v))
+    fn session_cookie_proof(&self, headers: &HeaderMap, now: UnixSecs) -> Option<OperatorProof> {
+        matching_cookies(headers, self.session_cookie_name())
+            .find_map(|v| self.auth.verify_operator_session(v, now).ok())
     }
 
-    fn browser_session(&self, headers: &HeaderMap) -> Option<SessionProof> {
-        self.operator
-            .unauthenticated_proof()
-            .or_else(|| self.session_cookie_proof(headers))
+    fn browser_proof(&self, headers: &HeaderMap, now: UnixSecs) -> Option<OperatorProof> {
+        if self.ui_cfg.allow_unauthenticated {
+            self.auth.issue_unauthenticated_operator_proof().ok()
+        } else {
+            self.session_cookie_proof(headers, now)
+        }
     }
 
     fn notice(&self, notice: Notice) -> Response {
@@ -87,44 +128,45 @@ impl UiState {
         html_resp(status, views::render_error_page(self, msg))
     }
 
-    fn op_err(&self, err: OperatorError) -> Response {
-        self.err_page(op_err_status(&err), &err.to_string())
+    fn vault_err(&self, err: VaultAdminError) -> Response {
+        self.err_page(vault_err_status(&err), &err.to_string())
     }
 
     fn require_cred(
         &self,
         headers: &HeaderMap,
         raw_id: &str,
-    ) -> Result<(SessionProof, CredentialId), Response> {
-        let Some(session) = self.browser_session(headers) else {
+        now: UnixSecs,
+    ) -> Result<(OperatorProof, CredentialId), Response> {
+        let Some(proof) = self.browser_proof(headers, now) else {
             return Err(see_other(&self.path("/login")));
         };
         let id = CredentialId::from_str(raw_id)
             .map_err(|_| self.err_page(StatusCode::BAD_REQUEST, "Invalid credential ID."))?;
-        Ok((session, id))
+        Ok((proof, id))
     }
 }
 
-/// Builds the operator UI + `/api/status` router bound to `server.ui_listen`.
-pub fn router(operator: Operator) -> Router {
-    let info = operator.ui_config();
-    let is_https = info.is_https;
-    let guard_cfg = BrowserGuardConfig::new(
-        info.public_base_url.authority(),
-        info.public_base_url.origin(),
-        is_https,
-    )
-    .with_healthz_host_exemption(info.public_base_url.base_path());
+/// Builds the private operator UI + `/api/status` router bound to `server.ui_listen`.
+pub fn router(snapshot: Arc<GatewayConfigSnapshot>, runtime: Arc<GatewayRuntimeState>) -> Router {
+    let base = &snapshot.ui.public_base_url;
+    let is_https = base.is_https();
+    let guard_cfg = BrowserGuardConfig::new(base.authority(), base.origin(), is_https)
+        .with_healthz_host_exemption(base.base_path_prefix());
+    let sec_cfg = SecurityHeadersConfig::new(is_https, "same-origin");
 
-    let state = UiState::new(operator);
+    let state = UiState::new(snapshot, runtime);
     let mut app = Router::new()
         .route(&state.path("/healthz"), get(healthz))
         .route(&state.path("/api/status"), get(api_status))
         .route(&state.path("/login"), get(login_get).post(login_post))
         .route(&state.path("/logout"), post(logout_post))
         .route(&state.path("/"), get(dashboard))
+        .route(&state.path("/approvals"), post(approvals_post))
+        .route(&state.path("/approvals/clear"), post(approvals_clear_post))
         .route(&state.path("/auth/start/{id}"), post(auth_start))
         .route(&state.path("/auth/callback/{id}"), get(auth_callback))
+        .route(&state.path("/oauth/callback/{id}"), get(auth_callback))
         .route(&state.path("/auth/paste/{id}"), post(auth_paste))
         .route(&state.path("/auth/revoke/{id}"), post(auth_revoke));
 
@@ -136,42 +178,42 @@ pub fn router(operator: Operator) -> Router {
 
     app.with_state(state)
         .layer(middleware::from_fn_with_state(guard_cfg, browser_guard))
-        .layer(middleware::from_fn_with_state(is_https, security_headers))
-}
-
-fn looks_like_flow_token(s: &str) -> bool {
-    s.len() == 43
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        .layer(middleware::from_fn_with_state(sec_cfg, security_headers))
 }
 
 async fn try_flow_cookies<F, Fut>(
     state: &UiState,
     headers: &HeaderMap,
     mut attempt: F,
-) -> Result<Result<(), OperatorError>, Response>
+) -> Result<Result<(), VaultAdminError>, Response>
 where
-    F: FnMut(FlowBinding) -> Fut,
-    Fut: Future<Output = Result<(), OperatorError>>,
+    F: FnMut(FlowNonce) -> Fut,
+    Fut: Future<Output = Result<(), VaultAdminError>>,
 {
-    let cookies: Vec<&str> = matching_cookies(headers, state.cfg().flow_cookie_name).collect();
+    let cookies: Vec<&str> = matching_cookies(headers, state.oauth_flow_cookie_name()).collect();
     if cookies.is_empty() {
         return Err(state.err_page(
             StatusCode::BAD_REQUEST,
             "Missing authorization flow cookie. Please start login again from the dashboard.",
         ));
     }
-    let mut last_err = None;
+    let mut last_err: Option<VaultAdminError> = None;
     for raw in cookies {
-        match attempt(state.operator.parse_flow_cookie(raw)).await {
+        let Ok(nonce) = FlowNonce::decode(raw) else {
+            last_err = Some(VaultAdminError::Pending(PendingError::FlowNonceMismatch));
+            continue;
+        };
+        match attempt(nonce).await {
             Ok(()) => return Ok(Ok(())),
-            Err(err @ OperatorError::Pending(PendingError::FlowCookieMismatch)) => {
+            Err(err @ VaultAdminError::Pending(PendingError::FlowNonceMismatch)) => {
                 last_err = Some(err);
             }
             Err(err) => return Ok(Err(err)),
         }
     }
-    Ok(Err(last_err.expect("non-empty flow cookies")))
+    Ok(Err(last_err.unwrap_or(VaultAdminError::Pending(
+        PendingError::FlowNonceMismatch,
+    ))))
 }
 
 fn json_resp(status: StatusCode, hdr: (HeaderName, &'static str), code: &str) -> Response {
@@ -184,13 +226,16 @@ fn json_resp(status: StatusCode, hdr: (HeaderName, &'static str), code: &str) ->
 }
 
 async fn api_status(State(state): State<UiState>, headers: HeaderMap) -> Response {
-    if let Some(session) = state.browser_session(&headers) {
-        return Json(state.operator.status(&session)).into_response();
+    let now = unix_now();
+    if let Some(proof) = state.browser_proof(&headers, now) {
+        let report = state.vault_admin.access(&proof).status();
+        return Json(report).into_response();
     }
     if let Some(tok) = bearer_token(&headers)
-        && let Ok(session) = state.operator.check_operator_bearer(tok)
+        && let Ok((proof, _)) = state.auth.verify_operator_token(tok, now)
     {
-        return Json(state.operator.status(&session)).into_response();
+        let report = state.vault_admin.access(&proof).status();
+        return Json(report).into_response();
     }
     json_resp(
         StatusCode::UNAUTHORIZED,
@@ -200,7 +245,7 @@ async fn api_status(State(state): State<UiState>, headers: HeaderMap) -> Respons
 }
 
 async fn login_get(State(state): State<UiState>, headers: HeaderMap) -> Response {
-    if state.browser_session(&headers).is_some() {
+    if state.browser_proof(&headers, unix_now()).is_some() {
         return see_other(&state.path("/"));
     }
     html_resp(StatusCode::OK, views::render_login(&state, None))
@@ -212,39 +257,51 @@ struct LoginForm {
 }
 
 async fn login_post(State(state): State<UiState>, Form(form): Form<LoginForm>) -> Response {
-    let cfg = state.cfg();
-    if cfg.is_unauthenticated {
+    if state.ui_cfg.allow_unauthenticated {
         return see_other(&state.path("/"));
     }
-    match state.operator.login(&form.token) {
-        Ok((val, _)) => state.with_cookie(
+    match state.auth.verify_operator_token(&form.token, unix_now()) {
+        Ok((_proof, cookie)) => state.with_cookie(
             see_other(&state.path("/")),
-            cfg.session_cookie_name,
-            &val,
-            SESSION_TTL_SECS,
+            state.session_cookie_name(),
+            cookie.as_str(),
+            cookie.max_age_secs(),
         ),
-        Err(LoginError::InvalidToken) => html_resp(
+        Err(OperatorAuthError::InvalidToken) => html_resp(
             StatusCode::UNAUTHORIZED,
             views::render_login(&state, Some("Invalid operator token.")),
         ),
-        Err(LoginError::UnauthenticatedMode) => see_other(&state.path("/")),
+        Err(OperatorAuthError::TokenAuthDisabled) => see_other(&state.path("/")),
+        Err(_) => html_resp(
+            StatusCode::UNAUTHORIZED,
+            views::render_login(&state, Some("Authentication failed.")),
+        ),
     }
 }
 
 async fn logout_post(State(state): State<UiState>, headers: HeaderMap) -> Response {
-    let cfg = state.cfg();
-    let resp = if !cfg.is_unauthenticated {
-        if let Some(session) = state.session_cookie_proof(&headers)
-            && let Err(err) = state.operator.logout(&session).await
-        {
-            tracing::warn!(error = %err, "failed to persist logout session epoch");
-            return state.with_cookie(state.op_err(err), cfg.session_cookie_name, "", 0);
+    if state.ui_cfg.allow_unauthenticated {
+        return see_other(&state.path("/"));
+    }
+    let now = unix_now();
+    if let Some(proof) = state.session_cookie_proof(&headers, now) {
+        match state.vault_admin.access(&proof).bump_admin_epoch().await {
+            Ok(new_epoch) => {
+                // Synchronize gateway-auth's monotonic admin_epoch lower bound immediately (M-3).
+                state.auth.set_admin_epoch(new_epoch);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to persist logout admin_epoch");
+                return state.with_cookie(state.vault_err(err), state.session_cookie_name(), "", 0);
+            }
         }
-        see_other(&state.path("/login"))
-    } else {
-        see_other(&state.path("/"))
-    };
-    state.with_cookie(resp, cfg.session_cookie_name, "", 0)
+    }
+    state.with_cookie(
+        see_other(&state.path("/login")),
+        state.session_cookie_name(),
+        "",
+        0,
+    )
 }
 
 #[derive(Deserialize, Default)]
@@ -258,15 +315,83 @@ async fn dashboard(
     headers: HeaderMap,
     Query(query): Query<DashboardQuery>,
 ) -> Response {
-    let Some(session) = state.browser_session(&headers) else {
+    let now = unix_now();
+    let Some(proof) = state.browser_proof(&headers, now) else {
         return see_other(&state.path("/login"));
     };
     let notice = query.notice.as_deref().and_then(Notice::from_code);
-    let report = state.operator.status(&session);
+    let report = state.vault_admin.access(&proof).status();
+    let pending_approvals = state.auth.pending_approval_count(&proof, now);
     html_resp(
         StatusCode::OK,
-        views::render_dashboard(&state, &report.credentials, notice),
+        views::render_dashboard(&state, &report.credentials, pending_approvals, notice, None),
     )
+}
+
+#[derive(Deserialize)]
+struct ApprovalForm {
+    code: String,
+    client_id: String,
+    endpoint: String,
+}
+
+async fn approvals_post(
+    State(state): State<UiState>,
+    headers: HeaderMap,
+    Form(form): Form<ApprovalForm>,
+) -> Response {
+    let now = unix_now();
+    let Some(proof) = state.browser_proof(&headers, now) else {
+        return see_other(&state.path("/login"));
+    };
+
+    let res = (|| -> Result<(), (StatusCode, String)> {
+        let client_id = ClientId::parse(&form.client_id)
+            .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid client_id.".to_owned()))?;
+        let endpoint = EndpointName::parse(&form.endpoint)
+            .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid endpoint.".to_owned()))?;
+        state
+            .auth
+            .approve_code(&proof, &form.code, &client_id, &endpoint, now)
+            .map(|_| ())
+            .map_err(|err| {
+                let status = match err {
+                    ApprovalError::TableFull => StatusCode::CONFLICT,
+                    ApprovalError::InvalidCodeFormat
+                    | ApprovalError::UnknownClient
+                    | ApprovalError::UnknownEndpoint
+                    | ApprovalError::ClientNotAuthorized => StatusCode::BAD_REQUEST,
+                };
+                (status, err.to_string())
+            })
+    })();
+
+    match res {
+        Ok(()) => state.notice(Notice::Approved),
+        Err((status, msg)) => {
+            let report = state.vault_admin.access(&proof).status();
+            let pending_approvals = state.auth.pending_approval_count(&proof, now);
+            html_resp(
+                status,
+                views::render_dashboard(
+                    &state,
+                    &report.credentials,
+                    pending_approvals,
+                    None,
+                    Some(&msg),
+                ),
+            )
+        }
+    }
+}
+
+async fn approvals_clear_post(State(state): State<UiState>, headers: HeaderMap) -> Response {
+    let now = unix_now();
+    let Some(proof) = state.browser_proof(&headers, now) else {
+        return see_other(&state.path("/login"));
+    };
+    let _ = state.auth.clear_pending_approvals(&proof);
+    state.notice(Notice::ApprovalsCleared)
 }
 
 fn extract_confirm_fingerprint(body: &[u8]) -> Result<Option<[u8; 32]>, &'static str> {
@@ -290,47 +415,56 @@ async fn auth_start(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Response> {
-    let (session, cred_id) = state.require_cred(&headers, &raw_id)?;
+    let (proof, cred_id) = state.require_cred(&headers, &raw_id, unix_now())?;
     let confirmed_fp = extract_confirm_fingerprint(&body)
         .map_err(|msg| state.err_page(StatusCode::BAD_REQUEST, msg))?;
-    let cfg = state.cfg();
-    let (flow_raw, flow_binding) = match matching_cookies(&headers, cfg.flow_cookie_name)
-        .filter(|v| looks_like_flow_token(v))
-        .last()
-    {
-        Some(raw) => (raw.to_owned(), state.operator.parse_flow_cookie(raw)),
-        None => state
-            .operator
-            .mint_flow_cookie()
-            .map_err(|e| state.op_err(e))?,
-    };
-    let resp = match state
-        .operator
-        .begin(&session, &cred_id, &flow_binding, confirmed_fp)
+
+    match state
+        .vault_admin
+        .access(&proof)
+        .begin_connect(&cred_id, confirmed_fp)
         .await
-        .map_err(|e| state.op_err(e))?
+        .map_err(|e| state.vault_err(e))?
     {
         BeginOutcome::Confirm {
             endpoints,
             changed,
             fingerprint_hex,
-        } => html_resp(
+        } => Ok(html_resp(
             StatusCode::OK,
             views::render_confirm(&state, &cred_id, &endpoints, changed, &fingerprint_hex),
-        ),
+        )),
         BeginOutcome::Redirect {
             authorize_url,
+            flow_nonce,
             manual_paste_redirect_uri: None,
-        } => see_other(&authorize_url),
+        } => {
+            let encoded = flow_nonce.encode();
+            Ok(state.with_cookie(
+                see_other(&authorize_url),
+                state.oauth_flow_cookie_name(),
+                &encoded,
+                state.ui_cfg.upstream_oauth_ttl_secs,
+            ))
+        }
         BeginOutcome::Redirect {
             authorize_url,
+            flow_nonce,
             manual_paste_redirect_uri: Some(redir),
-        } => html_resp(
-            StatusCode::OK,
-            views::render_manual_paste(&state, &cred_id, Some((&authorize_url, &redir)), None),
-        ),
-    };
-    Ok(state.with_cookie(resp, cfg.flow_cookie_name, &flow_raw, FLOW_MAX_AGE_SECS))
+        } => {
+            let encoded = flow_nonce.encode();
+            let resp = html_resp(
+                StatusCode::OK,
+                views::render_manual_paste(&state, &cred_id, Some((&authorize_url, &redir)), None),
+            );
+            Ok(state.with_cookie(
+                resp,
+                state.oauth_flow_cookie_name(),
+                &encoded,
+                state.ui_cfg.upstream_oauth_ttl_secs,
+            ))
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -347,7 +481,7 @@ async fn auth_callback(
     headers: HeaderMap,
     Query(q): Query<CallbackQuery>,
 ) -> Result<Response, Response> {
-    let (session, cred_id) = state.require_cred(&headers, &raw_id)?;
+    let (proof, cred_id) = state.require_cred(&headers, &raw_id, unix_now())?;
     if q.error.is_some() {
         return Err(state.err_page(
             StatusCode::BAD_REQUEST,
@@ -364,13 +498,21 @@ async fn auth_callback(
         ));
     };
     let iss = q.iss.as_deref();
-    try_flow_cookies(&state, &headers, |binding| {
-        let (op, s, id, c, st) = (&state.operator, &session, &cred_id, &code, &oauth_state);
-        async move { op.complete(s, id, &binding, c, st, iss).await }
+    try_flow_cookies(&state, &headers, |nonce| {
+        let admin = state.vault_admin.access(&proof);
+        let (id, c, st) = (&cred_id, &code, &oauth_state);
+        async move { admin.finish_connect(id, c, st, iss, &nonce).await }
     })
     .await?
-    .map_err(|e| state.op_err(e))?;
-    Ok(state.notice(Notice::Connected))
+    .map_err(|e| state.vault_err(e))?;
+
+    // Clear flow cookie ONLY on verified completion!
+    Ok(state.with_cookie(
+        state.notice(Notice::Connected),
+        state.oauth_flow_cookie_name(),
+        "",
+        0,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -384,37 +526,43 @@ async fn auth_paste(
     headers: HeaderMap,
     Form(form): Form<PasteForm>,
 ) -> Result<Response, Response> {
-    let (session, cred_id) = state.require_cred(&headers, &raw_id)?;
-    let res = try_flow_cookies(&state, &headers, |binding| {
-        let (op, s, id, url) = (&state.operator, &session, &cred_id, &form.callback_url);
-        async move { op.complete_from_url(s, id, &binding, url).await }
+    let (proof, cred_id) = state.require_cred(&headers, &raw_id, unix_now())?;
+    let res = try_flow_cookies(&state, &headers, |nonce| {
+        let admin = state.vault_admin.access(&proof);
+        let (id, url) = (&cred_id, &form.callback_url);
+        async move { admin.finish_connect_from_url(id, url, &nonce).await }
     })
     .await?;
     match res {
-        Ok(()) => Ok(state.notice(Notice::Connected)),
+        Ok(()) => Ok(state.with_cookie(
+            state.notice(Notice::Connected),
+            state.oauth_flow_cookie_name(),
+            "",
+            0,
+        )),
         Err(err) if is_retryable_paste_error(&err) => Ok(html_resp(
             StatusCode::BAD_REQUEST,
             views::render_manual_paste(&state, &cred_id, None, Some(&err.to_string())),
         )),
-        Err(err) => Err(state.op_err(err)),
+        Err(err) => Err(state.vault_err(err)),
     }
 }
 
-fn is_retryable_paste_error(err: &OperatorError) -> bool {
+fn is_retryable_paste_error(err: &VaultAdminError) -> bool {
     match err {
-        OperatorError::Pending(PendingError::UnknownState | PendingError::FlowCookieMismatch)
-        | OperatorError::InvalidCallback(_) => true,
-        OperatorError::Pending(
+        VaultAdminError::Pending(PendingError::UnknownState | PendingError::FlowNonceMismatch)
+        | VaultAdminError::InvalidCallback(_) => true,
+        VaultAdminError::Pending(
             PendingError::Expired | PendingError::StaleEpoch | PendingError::TooManyPending,
         )
-        | OperatorError::AuthorizationDenied(_)
-        | OperatorError::UnknownCredential(_)
-        | OperatorError::NotOAuthCredential(_)
-        | OperatorError::MissingRegistrationEndpoint
-        | OperatorError::OAuth(_)
-        | OperatorError::StaleFlow
-        | OperatorError::Vault(_)
-        | OperatorError::Entropy(_) => false,
+        | VaultAdminError::AuthorizationDenied(_)
+        | VaultAdminError::UnknownCredential(_)
+        | VaultAdminError::NotOAuthCredential(_)
+        | VaultAdminError::MissingRegistrationEndpoint
+        | VaultAdminError::OAuth(_)
+        | VaultAdminError::StaleFlow
+        | VaultAdminError::Vault(_)
+        | VaultAdminError::Entropy(_) => false,
     }
 }
 
@@ -423,23 +571,28 @@ async fn auth_revoke(
     Path(raw_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    let (session, cred_id) = state.require_cred(&headers, &raw_id)?;
+    let (proof, cred_id) = state.require_cred(&headers, &raw_id, unix_now())?;
     let remote = state
-        .operator
-        .revoke(&session, &cred_id)
+        .vault_admin
+        .access(&proof)
+        .disconnect(&cred_id)
         .await
-        .map_err(|e| state.op_err(e))?;
+        .map_err(|e| state.vault_err(e))?;
     Ok(state.notice(Notice::Revoke(remote)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Notice {
+    Approved,
+    ApprovalsCleared,
     Connected,
     Revoke(RemoteRevocation),
 }
 
 impl Notice {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
+        Self::Approved,
+        Self::ApprovalsCleared,
         Self::Connected,
         Self::Revoke(RemoteRevocation::Confirmed),
         Self::Revoke(RemoteRevocation::NothingToRevoke),
@@ -449,6 +602,8 @@ impl Notice {
 
     fn code(self) -> &'static str {
         match self {
+            Self::Approved => "approved",
+            Self::ApprovalsCleared => "approvals-cleared",
             Self::Connected => "connected",
             Self::Revoke(RemoteRevocation::Confirmed) => "revoked",
             Self::Revoke(RemoteRevocation::NothingToRevoke) => "cleared",
@@ -463,6 +618,11 @@ impl Notice {
 
     pub(super) fn banner(self) -> (&'static str, &'static str) {
         match self {
+            Self::Approved => (
+                "banner ok",
+                "Confirmation code approved (valid for 120 seconds for one redemption).",
+            ),
+            Self::ApprovalsCleared => ("banner ok", "All pending TV-Login approvals cleared."),
             Self::Connected => ("banner ok", "Credential connected successfully."),
             Self::Revoke(RemoteRevocation::Confirmed) => (
                 "banner ok",
@@ -484,18 +644,20 @@ impl Notice {
     }
 }
 
-fn op_err_status(err: &OperatorError) -> StatusCode {
+fn vault_err_status(err: &VaultAdminError) -> StatusCode {
     match err {
-        OperatorError::UnknownCredential(_) => StatusCode::NOT_FOUND,
-        OperatorError::NotOAuthCredential(_)
-        | OperatorError::Pending(_)
-        | OperatorError::StaleFlow
-        | OperatorError::InvalidCallback(_)
-        | OperatorError::AuthorizationDenied(_) => StatusCode::BAD_REQUEST,
-        OperatorError::MissingRegistrationEndpoint | OperatorError::OAuth(_) => {
+        VaultAdminError::UnknownCredential(_) => StatusCode::NOT_FOUND,
+        VaultAdminError::NotOAuthCredential(_)
+        | VaultAdminError::Pending(_)
+        | VaultAdminError::StaleFlow
+        | VaultAdminError::InvalidCallback(_)
+        | VaultAdminError::AuthorizationDenied(_) => StatusCode::BAD_REQUEST,
+        VaultAdminError::MissingRegistrationEndpoint | VaultAdminError::OAuth(_) => {
             StatusCode::BAD_GATEWAY
         }
-        OperatorError::Vault(_) | OperatorError::Entropy(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        VaultAdminError::Vault(_) | VaultAdminError::Entropy(_) => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
     }
 }
 
@@ -504,40 +666,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn operator_error_typed_classification() {
-        assert!(is_retryable_paste_error(&OperatorError::Pending(
+    fn vault_admin_error_typed_classification() {
+        assert!(is_retryable_paste_error(&VaultAdminError::Pending(
             PendingError::UnknownState
         )));
-        assert!(is_retryable_paste_error(&OperatorError::Pending(
-            PendingError::FlowCookieMismatch
+        assert!(is_retryable_paste_error(&VaultAdminError::Pending(
+            PendingError::FlowNonceMismatch
         )));
-        assert!(is_retryable_paste_error(&OperatorError::InvalidCallback(
+        assert!(is_retryable_paste_error(&VaultAdminError::InvalidCallback(
             "bad url".to_owned()
         )));
-        assert!(!is_retryable_paste_error(&OperatorError::Pending(
+        assert!(!is_retryable_paste_error(&VaultAdminError::Pending(
             PendingError::Expired
         )));
         assert!(!is_retryable_paste_error(
-            &OperatorError::AuthorizationDenied("access_denied".to_owned())
+            &VaultAdminError::AuthorizationDenied("access_denied".to_owned())
         ));
-        assert!(!is_retryable_paste_error(&OperatorError::OAuth(
+        assert!(!is_retryable_paste_error(&VaultAdminError::OAuth(
             "token exchange failed".to_owned()
         )));
 
         assert_eq!(
-            op_err_status(&OperatorError::InvalidCallback("bad".to_owned())),
+            vault_err_status(&VaultAdminError::InvalidCallback("bad".to_owned())),
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            op_err_status(&OperatorError::AuthorizationDenied("denied".to_owned())),
+            vault_err_status(&VaultAdminError::AuthorizationDenied("denied".to_owned())),
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            op_err_status(&OperatorError::Pending(PendingError::Expired)),
+            vault_err_status(&VaultAdminError::Pending(PendingError::Expired)),
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            op_err_status(&OperatorError::OAuth("upstream 500".to_owned())),
+            vault_err_status(&VaultAdminError::OAuth("upstream 500".to_owned())),
             StatusCode::BAD_GATEWAY
         );
     }
@@ -550,7 +712,6 @@ mod tests {
             None
         );
         let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        // Verify percent-decoding via url::form_urlencoded::parse (%30 == '0').
         let body = format!("foo=bar&confirm_fingerprint=%30{}", &hex[1..]);
         let parsed = extract_confirm_fingerprint(body.as_bytes())
             .unwrap()

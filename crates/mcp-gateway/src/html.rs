@@ -1,5 +1,5 @@
-//! Shared zero-JS Maud HTML shell and inline stylesheet used by both the operator admin
-//! UI (`ui_listen`) and the OAuth 2.1 authorization approval screen (`mcp_listen`).
+//! Shared zero-JS Maud HTML shell and inline stylesheet used by both the private operator
+//! admin UI (`ui_listen`) and the public TV-Login authorization poll screen (`mcp_listen`).
 
 use axum::http::StatusCode;
 use axum::http::header;
@@ -19,16 +19,25 @@ h1{font-size:1.35rem;margin:0}h2{font-size:1.1rem;margin:0 0 .75rem}.card{backgr
 .banner{padding:.7rem .9rem;border-radius:.5rem;margin-bottom:1rem;font-size:.92rem}.banner.ok{background:var(--ok-bg);color:var(--ok)}.banner.warn{background:var(--warn-bg);color:var(--warn)}.banner.err{background:var(--err-bg);color:var(--err)}\
 .actions{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.65rem}.actions form{margin:0}button,.btn{display:inline-block;padding:.45rem .85rem;border-radius:.4rem;border:1px solid var(--bd);background:var(--card);color:var(--fg);font:inherit;cursor:pointer;text-decoration:none}\
 button.primary,.btn.primary{background:var(--accent);color:#fff;border-color:var(--accent)}button.danger{color:var(--err);border-color:var(--err)}\
-input[type=password],input[type=text]{width:100%;padding:.55rem .7rem;border:1px solid var(--bd);border-radius:.4rem;background:var(--bg);color:var(--fg);font:inherit;margin:.4rem 0 .75rem}\
+input[type=password],input[type=text],select{width:100%;padding:.55rem .7rem;border:1px solid var(--bd);border-radius:.4rem;background:var(--bg);color:var(--fg);font:inherit;margin:.4rem 0 .75rem}\
+.code-box{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:1.75rem;font-weight:700;letter-spacing:.12em;text-align:center;padding:1rem;margin:.75rem 0;border:2px dashed var(--accent);border-radius:.5rem;background:var(--bg)}\
+.muted{color:var(--muted);font-size:.88rem}\
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.86rem;word-break:break-all}dl{margin:.5rem 0}dt{color:var(--muted);font-size:.8rem;margin-top:.5rem}dd{margin:.1rem 0 0}";
 
 pub fn page(title: &str, body: Markup) -> Markup {
+    page_with_refresh(title, None, body)
+}
+
+pub fn page_with_refresh(title: &str, refresh_secs: Option<u64>, body: Markup) -> Markup {
     html! {
         (DOCTYPE)
         html lang="en" {
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
+                @if let Some(secs) = refresh_secs {
+                    meta http-equiv="refresh" content=(secs);
+                }
                 title { (title) }
                 style { (PreEscaped(STYLE)) }
             }

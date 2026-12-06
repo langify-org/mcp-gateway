@@ -1,16 +1,15 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::str::FromStr;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Form, Query, State};
-use axum::http::header::{self, HeaderMap};
-use axum::http::{Method, Request, StatusCode};
+use axum::extract::{Form, State};
+use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
@@ -20,20 +19,23 @@ use bytes::Bytes;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use http_body_util::BodyExt;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use token_vault::{
-    BeginOutcome, CleanPath, CredentialId, CredentialStateKind, LoginError, Operator, Parsed,
-    RemoteRevocation, RoutePrefix, Spec, VaultBody, VaultClient, empty_body, full_body, open,
-    parse_endpoints_fingerprint_hex,
+    BeginOutcome, CredentialId, CredentialStateKind, FlowNonce, Guarded, OutboundRequest,
+    OutboundResponse, Parsed, PendingError, RemoteRevocation, ShutdownHandle, TimeoutKind,
+    TransportError, UnixSecs, UpstreamId, VaultAdmin, VaultAdminError, VaultClient, VaultSpec,
+    empty_body, full_body, open, parse_endpoints_fingerprint_hex,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
 use url::Url;
 
-const OP_TOKEN: &str = "operator-secret-token-0123456789abcd";
+/// Dummy Layer 2 capability proof type for integration tests (mirrors `gateway_auth::OperatorProof`).
+struct TestOperatorProof;
+
+const TEST_NOW: UnixSecs = UnixSecs::new(1_750_000_000);
 
 // =============================================================================
 // Mock Authorization Server + Mock Upstream
@@ -47,7 +49,7 @@ struct MockAsState {
     v1_token_hits: Arc<AtomicUsize>,
     v2_token_hits: Arc<AtomicUsize>,
     revoked_tokens: Arc<Mutex<Vec<(String, String)>>>,
-    pending_codes: Arc<Mutex<BTreeMap<String, String>>>, // code -> code_challenge
+    pending_codes: Arc<Mutex<BTreeMap<String, String>>>,
     next_tok: Arc<AtomicUsize>,
     issue_refresh: Arc<AtomicBool>,
     rotate_refresh: Arc<AtomicBool>,
@@ -262,34 +264,26 @@ async fn spawn_mock_as() -> (MockAsState, SocketAddr) {
 #[derive(Clone)]
 struct MockUpstreamState {
     hits: Arc<AtomicUsize>,
-    last_auth: Arc<Mutex<Option<String>>>,
-    last_path: Arc<Mutex<Option<String>>>,
     reject_first_token: Arc<Mutex<Option<String>>>,
     sse_release: Arc<Notify>,
+    stream_release: Arc<Notify>,
 }
 
 impl MockUpstreamState {
     fn new() -> Self {
         Self {
             hits: Arc::new(AtomicUsize::new(0)),
-            last_auth: Arc::new(Mutex::new(None)),
-            last_path: Arc::new(Mutex::new(None)),
             reject_first_token: Arc::new(Mutex::new(None)),
             sse_release: Arc::new(Notify::new()),
+            stream_release: Arc::new(Notify::new()),
         }
     }
-}
-
-#[derive(Deserialize, Default)]
-struct UpQuery {
-    mode: Option<String>,
 }
 
 async fn upstream_handler(
     State(st): State<MockUpstreamState>,
     headers: HeaderMap,
     uri: axum::http::Uri,
-    Query(q): Query<UpQuery>,
     body: Bytes,
 ) -> Response {
     st.hits.fetch_add(1, Ordering::SeqCst);
@@ -297,8 +291,10 @@ async fn upstream_handler(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    *st.last_auth.lock().unwrap() = auth.clone();
-    *st.last_path.lock().unwrap() = Some(uri.path().to_owned());
+    let mode = headers
+        .get("x-test-mode")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
 
     if let Some(bad_tok) = st.reject_first_token.lock().unwrap().clone()
         && auth.as_deref() == Some(format!("Bearer {bad_tok}").as_str())
@@ -311,7 +307,7 @@ async fn upstream_handler(
             .into_response();
     }
 
-    match q.mode.as_deref() {
+    match mode.as_deref() {
         Some("304") => StatusCode::NOT_MODIFIED.into_response(),
         Some("302") => (
             StatusCode::FOUND,
@@ -324,7 +320,20 @@ async fn upstream_handler(
             "unauthorized",
         )
             .into_response(),
-        Some("sse") => {
+        Some("500") => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [
+                (header::SET_COOKIE, "err_sess=leak"),
+                (header::WWW_AUTHENTICATE, "Bearer error=\"server\""),
+            ],
+            Json(json!({ "error": "upstream_boom" })),
+        )
+            .into_response(),
+        Some("slow-header") => {
+            tokio::time::sleep(Duration::from_millis(2_000)).await;
+            StatusCode::OK.into_response()
+        }
+        Some("sse-gated") => {
             let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
             let release = Arc::clone(&st.sse_release);
             tokio::spawn(async move {
@@ -332,12 +341,70 @@ async fn upstream_handler(
                 release.notified().await;
                 let _ = tx.send(Ok(Bytes::from_static(b"data: bye\n\n"))).await;
             });
-            let stream = async_stream_body(rx);
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/event-stream")
                 .header(header::SET_COOKIE, "up_sess=leak")
-                .body(Body::new(stream))
+                .body(Body::new(ChannelBody { rx }))
+                .unwrap()
+        }
+        Some("stream-gated") => {
+            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+            let release = Arc::clone(&st.stream_release);
+            tokio::spawn(async move {
+                let _ = tx.send(Ok(Bytes::from_static(b"data: sub-ack\n\n"))).await;
+                release.notified().await;
+                let _ = tx.send(Ok(Bytes::from_static(b"data: sub-end\n\n"))).await;
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                .body(Body::new(ChannelBody { rx }))
+                .unwrap()
+        }
+        Some("sse-long-progress") => {
+            // Sends chunks at 0ms, 600ms, 1300ms — exceeds 1s rpc_json_total_timeout_secs
+            // while staying well under 4s stream_idle_timeout_secs!
+            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+            tokio::spawn(async move {
+                let _ = tx.send(Ok(Bytes::from_static(b"data: p1\n\n"))).await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let _ = tx.send(Ok(Bytes::from_static(b"data: p2\n\n"))).await;
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                let _ = tx.send(Ok(Bytes::from_static(b"data: done\n\n"))).await;
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                .body(Body::new(ChannelBody { rx }))
+                .unwrap()
+        }
+        Some("sse-quiet-1300ms") => {
+            // Sends chunk 1, stays quiet for 1300ms, then sends chunk 2.
+            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+            tokio::spawn(async move {
+                let _ = tx.send(Ok(Bytes::from_static(b"data: q1\n\n"))).await;
+                tokio::time::sleep(Duration::from_millis(1_300)).await;
+                let _ = tx.send(Ok(Bytes::from_static(b"data: q2\n\n"))).await;
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::new(ChannelBody { rx }))
+                .unwrap()
+        }
+        Some("json-slow-body") => {
+            // Non-SSE JSON response whose body stalls past 1s rpc_json_total_timeout_secs.
+            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+            tokio::spawn(async move {
+                let _ = tx.send(Ok(Bytes::from_static(b"{\"part\":1,"))).await;
+                tokio::time::sleep(Duration::from_millis(1_500)).await;
+                let _ = tx.send(Ok(Bytes::from_static(b"\"part\":2}"))).await;
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::new(ChannelBody { rx }))
                 .unwrap()
         }
         _ => (
@@ -346,6 +413,9 @@ async fn upstream_handler(
             Json(json!({
                 "path": uri.path(),
                 "auth": auth,
+                "cookie": headers.get(header::COOKIE).and_then(|v| v.to_str().ok()),
+                "api_key": headers.get("x-api-key").and_then(|v| v.to_str().ok()),
+                "env": headers.get("x-env").and_then(|v| v.to_str().ok()),
                 "body_len": body.len(),
             })),
         )
@@ -356,6 +426,7 @@ async fn upstream_handler(
 struct ChannelBody {
     rx: mpsc::Receiver<Result<Bytes, std::io::Error>>,
 }
+
 impl http_body::Body for ChannelBody {
     type Data = Bytes;
     type Error = std::io::Error;
@@ -372,10 +443,6 @@ impl http_body::Body for ChannelBody {
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
-}
-
-fn async_stream_body(rx: mpsc::Receiver<Result<Bytes, std::io::Error>>) -> ChannelBody {
-    ChannelBody { rx }
 }
 
 async fn spawn_mock_upstream() -> (MockUpstreamState, SocketAddr) {
@@ -396,34 +463,35 @@ async fn spawn_mock_upstream() -> (MockUpstreamState, SocketAddr) {
 
 struct Fixture {
     _tmp: TempDir,
-    vault_dir: std::path::PathBuf,
-    op_file: std::path::PathBuf,
     toml_cfg: String,
 }
 
 impl Fixture {
-    fn new(as_url: &str, up_url: &str, max_concurrent: usize, cred_extra: &str) -> Self {
+    fn new(
+        as_url: &str,
+        up_url: &str,
+        max_rpc: usize,
+        max_streams: usize,
+        cred_extra: &str,
+    ) -> Self {
         let tmp = TempDir::new().unwrap();
         let secrets_dir = tmp.path().join("secrets");
         fs::create_dir_all(&secrets_dir).unwrap();
         let key_file = secrets_dir.join("vault.key");
-        let op_file = secrets_dir.join("op.tok");
         fs::write(&key_file, [0x42u8; 32]).unwrap();
-        fs::write(&op_file, OP_TOKEN).unwrap();
         let vault_dir = tmp.path().join("vault");
 
         let toml_cfg = format!(
             r#"
+callback_base_url = "http://127.0.0.1:18092"
+
 [runtime]
-max_concurrent_requests = {max_concurrent}
+max_concurrent_rpc = {max_rpc}
+max_concurrent_streams = {max_streams}
 
 [storage]
 dir = "{vault}"
-key_file = "{key}"
-
-[ui]
-public_base_url = "http://127.0.0.1:18092"
-operator_token_file = "{op}"
+vault_key_file = "{key}"
 
 [credentials.oauth]
 type = "oauth_dcr"
@@ -431,66 +499,47 @@ auth_server = "{as_url}"
 scopes = ["read"]
 {cred_extra}
 
-[routes."/svc"]
+[upstreams.svc]
+url = "{up_url}/mcp"
 credential = "oauth"
-upstream = "{up_url}/api/v1"
 "#,
             vault = vault_dir.display(),
             key = key_file.display(),
-            op = op_file.display(),
         );
         Self {
             _tmp: tmp,
-            vault_dir,
-            op_file,
             toml_cfg,
         }
     }
 
-    fn open(&self) -> (VaultClient, Operator, token_vault::ShutdownHandle) {
-        let spec: Spec<Parsed> = toml::from_str(&self.toml_cfg).unwrap();
-        open(spec, None).unwrap()
+    fn open(
+        &self,
+    ) -> (
+        VaultClient,
+        Guarded<VaultAdmin, TestOperatorProof>,
+        ShutdownHandle,
+    ) {
+        let spec: VaultSpec<Parsed> = toml::from_str(&self.toml_cfg).unwrap();
+        open::<TestOperatorProof>(spec, None, TEST_NOW).unwrap()
     }
 }
 
-fn svc_route() -> RoutePrefix {
-    RoutePrefix::from_str("/svc").unwrap()
+fn svc_id() -> UpstreamId {
+    UpstreamId::parse("svc").unwrap()
 }
 
-async fn complete_dcr_login(
-    op: &Operator,
-    proof: &token_vault::SessionProof,
-    as_st: &MockAsState,
-    id: &CredentialId,
-) {
-    let (_, flow) = op.mint_flow_cookie().unwrap();
-    let authorize_url = match op.begin(proof, id, &flow, None).await.unwrap() {
-        BeginOutcome::Confirm {
-            fingerprint_hex, ..
-        } => {
-            let fp = parse_endpoints_fingerprint_hex(&fingerprint_hex).unwrap();
-            match op.begin(proof, id, &flow, Some(fp)).await.unwrap() {
-                BeginOutcome::Redirect { authorize_url, .. } => authorize_url,
-                other => panic!("expected Redirect after confirm, got {other:?}"),
-            }
-        }
-        BeginOutcome::Redirect { authorize_url, .. } => authorize_url,
-    };
-    let (code, state) = as_st.issue_auth_code(&authorize_url);
-    op.complete(proof, id, &flow, &code, &state, Some(&as_st.base_url))
-        .await
-        .unwrap();
+fn mode_req(method: Method, mode: Option<&str>) -> OutboundRequest {
+    let mut h = HeaderMap::new();
+    if let Some(m) = mode {
+        h.insert(
+            HeaderName::from_static("x-test-mode"),
+            HeaderValue::from_str(m).unwrap(),
+        );
+    }
+    OutboundRequest::new(method, h, empty_body())
 }
 
-fn get_req(uri: &str) -> Request<VaultBody> {
-    Request::builder()
-        .method(Method::GET)
-        .uri(uri)
-        .body(empty_body())
-        .unwrap()
-}
-
-async fn resp_json(resp: Response<VaultBody>) -> (StatusCode, HeaderMap, Value) {
+async fn resp_json(resp: OutboundResponse) -> (StatusCode, HeaderMap, Value) {
     let status = resp.status();
     let headers = resp.headers().clone();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -498,90 +547,388 @@ async fn resp_json(resp: Response<VaultBody>) -> (StatusCode, HeaderMap, Value) 
     (status, headers, val)
 }
 
+async fn complete_dcr_login(admin: &VaultAdmin, as_st: &MockAsState, id: &CredentialId) {
+    let (authorize_url, flow_nonce) = match admin.begin_connect(id, None).await.unwrap() {
+        BeginOutcome::Confirm {
+            fingerprint_hex, ..
+        } => {
+            let fp = parse_endpoints_fingerprint_hex(&fingerprint_hex).unwrap();
+            match admin.begin_connect(id, Some(fp)).await.unwrap() {
+                BeginOutcome::Redirect {
+                    authorize_url,
+                    flow_nonce,
+                    ..
+                } => (authorize_url, flow_nonce),
+                other => panic!("expected Redirect after confirm, got {other:?}"),
+            }
+        }
+        BeginOutcome::Redirect {
+            authorize_url,
+            flow_nonce,
+            ..
+        } => (authorize_url, flow_nonce),
+    };
+    // Simulate Layer 2 cookie round-trip via FlowNonce::encode / FlowNonce::decode.
+    let cookie_val = flow_nonce.encode();
+    let decoded_nonce = FlowNonce::decode(&cookie_val).unwrap();
+    let (code, state) = as_st.issue_auth_code(&authorize_url);
+    admin
+        .finish_connect(id, &code, &state, Some(&as_st.base_url), &decoded_nonce)
+        .await
+        .unwrap();
+}
+
 // =============================================================================
-// E2E Tests Covering All Theorems (T1–T23) & Audit Invariants
+// E2E Tests Covering Stage 2A Requirements & Preserved Vault Invariants
 // =============================================================================
 
 #[tokio::test]
-async fn h1_m4_path_traversal_no_401_unknown_route_and_status_codes() {
+async fn unknown_upstream_forbidden_methods_headers_and_typed_transport_errors() {
     let (as_st, _) = spawn_mock_as().await;
     let (up_st, up_addr) = spawn_mock_upstream().await;
-    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
-    let (vc, op, _) = fix.open();
-    let (_, proof) = op.login(OP_TOKEN).unwrap();
-    let id = CredentialId::from_str("oauth").unwrap();
-    complete_dcr_login(&op, &proof, &as_st, &id).await;
-    let svc = svc_route();
+    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, 4, "");
+    let (vc, guarded_admin, _) = fix.open();
+    let proof = TestOperatorProof;
+    let admin = guarded_admin.access(&proof);
+    let id = CredentialId::parse("oauth").unwrap();
+    let svc = svc_id();
 
-    // T11: Unknown route returns 404 (never 401), TRACE returns 405 (never 401).
-    let unknown = RoutePrefix::from_str("/nonexistent").unwrap();
-    let r404 = vc.send(&unknown, get_req("/")).await;
-    assert_eq!(r404.status(), StatusCode::NOT_FOUND);
-    let r405 = vc
-        .send(
-            &svc,
-            Request::builder()
-                .method(Method::TRACE)
-                .uri("/")
-                .body(empty_body())
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(r405.status(), StatusCode::METHOD_NOT_ALLOWED);
+    // Unconnected OAuth credential returns typed TransportError::AuthRequired (zero JSON sniffing!).
+    assert_eq!(
+        vc.send_rpc(&svc, mode_req(Method::POST, None))
+            .await
+            .unwrap_err(),
+        TransportError::AuthRequired {
+            upstream: svc.clone()
+        }
+    );
 
-    // T19: Encoded traversal, `..;`, `//`, separator variants ALL rejected 400.
-    for bad in [
-        "/%2e%2e/secret",
-        "/.%2E/secret",
-        "/%2e./secret",
-        "/..%5csecret",
-        "/a%2fb",
-        "/..;/secret",
-        "/.;/secret",
-        "//foo",
-    ] {
-        let r = vc.send(&svc, get_req(bad)).await;
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "failed for {bad}");
-    }
+    complete_dcr_login(admin, &as_st, &id).await;
+    assert_eq!(vc.upstreams(), vec![svc.clone()]);
+    assert!(vc.has_upstream(&svc));
+
+    // Unknown upstream -> TransportError::Unreachable (never 401).
+    let unknown = UpstreamId::parse("nonexistent").unwrap();
+    assert!(matches!(
+        vc.send_rpc(&unknown, mode_req(Method::POST, None)).await,
+        Err(TransportError::Unreachable { upstream, .. }) if upstream == unknown
+    ));
+
+    // TRACE / CONNECT -> TransportError::Protocol (never 401).
+    assert!(matches!(
+        vc.send_rpc(&svc, mode_req(Method::TRACE, None)).await,
+        Err(TransportError::Protocol { upstream, .. }) if upstream == svc
+    ));
+    assert!(matches!(
+        vc.send_rpc(&svc, mode_req(Method::CONNECT, None)).await,
+        Err(TransportError::Protocol { upstream, .. }) if upstream == svc
+    ));
     assert_eq!(up_st.hits.load(Ordering::SeqCst), 0);
 
-    // T11: Upstream 304 passes through 304; 302 becomes 502 upstream_redirect.
-    let r304 = vc.send(&svc, get_req("/doc?mode=304")).await;
-    assert_eq!(r304.status(), StatusCode::NOT_MODIFIED);
-    let (s302, _, j302) = resp_json(vc.send(&svc, get_req("/doc?mode=302")).await).await;
-    assert_eq!(s302, StatusCode::BAD_GATEWAY);
-    assert_eq!(j302["error"], "upstream_redirect");
-
-    // T18: Caller-supplied Authorization is stripped and replaced; Set-Cookie stripped;
-    // "/" targets exact upstream base path `/api/v1` (ideal for mcp-mux).
-    let req_with_spoof = Request::builder()
-        .method(Method::GET)
-        .uri("/")
-        .header(header::AUTHORIZATION, "Bearer caller-spoofed")
-        .body(empty_body())
+    // Upstream 304 passes through; 302 maps to TransportError::Protocol (no redirect follow).
+    let r304 = vc
+        .send_rpc(&svc, mode_req(Method::GET, Some("304")))
+        .await
         .unwrap();
-    let (s_root, h_root, j_root) = resp_json(vc.send(&svc, req_with_spoof).await).await;
-    assert_eq!(s_root, StatusCode::OK);
-    assert!(!h_root.contains_key(header::SET_COOKIE));
-    assert_eq!(j_root["path"], "/api/v1");
-    assert_ne!(j_root["auth"], "Bearer caller-spoofed");
+    assert_eq!(r304.status(), StatusCode::NOT_MODIFIED);
+    assert!(matches!(
+        vc.send_rpc(&svc, mode_req(Method::GET, Some("302"))).await,
+        Err(TransportError::Protocol { upstream, .. }) if upstream == svc
+    ));
 
-    let (s200, _, j200) = resp_json(vc.send(&svc, get_req("/items/7")).await).await;
-    assert_eq!(s200, StatusCode::OK);
-    assert_eq!(j200["path"], "/api/v1/items/7");
+    // Upstream 500 passes through with Set-Cookie and WWW-Authenticate stripped.
+    let (s500, h500, j500) = resp_json(
+        vc.send_rpc(&svc, mode_req(Method::POST, Some("500")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(s500, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!h500.contains_key(header::SET_COOKIE));
+    assert!(!h500.contains_key(header::WWW_AUTHENTICATE));
+    assert_eq!(j500["error"], "upstream_boom");
 
-    let (s_slash, _, j_slash) = resp_json(vc.send(&svc, get_req("/users/")).await).await;
-    assert_eq!(s_slash, StatusCode::OK);
-    assert_eq!(j_slash["path"], "/api/v1/users/");
+    // Caller-supplied Authorization & Cookie stripped; upstream path exact; Set-Cookie stripped.
+    let mut spoof_headers = HeaderMap::new();
+    spoof_headers.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer caller-spoofed"),
+    );
+    spoof_headers.insert(
+        header::COOKIE,
+        HeaderValue::from_static("__Host-mcpgw_session=leak"),
+    );
+    let (st, resp_hdrs, body) = resp_json(
+        vc.send_rpc(&svc, OutboundRequest::post(spoof_headers, empty_body()))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!resp_hdrs.contains_key(header::SET_COOKIE));
+    assert_eq!(body["path"], "/mcp");
+    assert!(body["cookie"].is_null(), "Cookie header must be stripped");
+    assert_ne!(body["auth"], "Bearer caller-spoofed");
+    assert!(body["auth"].as_str().unwrap().starts_with("Bearer acc-"));
+}
 
-    // Companion match_route + send_path preserves `/svc/` -> `/api/v1/` trailing slash.
-    let clean = CleanPath::parse("/svc/").unwrap();
-    let (matched_route, rem) = vc.match_route(&clean).unwrap();
-    assert_eq!(matched_route, &svc);
-    let (s_root_slash, _, j_root_slash) =
-        resp_json(vc.send_path(matched_route, rem, get_req("/svc/")).await).await;
-    assert_eq!(s_root_slash, StatusCode::OK);
-    assert_eq!(j_root_slash["path"], "/api/v1/");
+#[tokio::test]
+async fn unauthenticated_upstream_and_extra_header_files_work_without_credentials() {
+    let (_, up_addr) = spawn_mock_upstream().await;
+    let tmp = TempDir::new().unwrap();
+    let sec = tmp.path().join("sec");
+    fs::create_dir_all(&sec).unwrap();
+    fs::write(sec.join("vault.key"), [0x61u8; 32]).unwrap();
+    fs::write(sec.join("docs.key"), "secret-docs-api-key-999").unwrap();
+
+    let cfg = format!(
+        r#"
+callback_base_url = "http://127.0.0.1:18092"
+
+[storage]
+dir = "{vault}"
+vault_key_file = "vault.key"
+
+[upstreams.public-docs]
+url = "http://{up_addr}/public-mcp"
+extra_headers = {{ "X-Env" = "prod" }}
+extra_header_files = {{ "X-Api-Key" = "docs.key" }}
+"#,
+        vault = tmp.path().join("vault").display(),
+    );
+    let spec: VaultSpec<Parsed> = toml::from_str(&cfg).unwrap();
+    let (vc, guarded_admin, _) = open::<TestOperatorProof>(spec, Some(&sec), TEST_NOW).unwrap();
+    let proof = TestOperatorProof;
+    let admin = guarded_admin.access(&proof);
+    assert!(admin.list_credentials().is_empty());
+    assert_eq!(admin.admin_epoch(), 1);
+
+    let uid = UpstreamId::parse("public-docs").unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer caller-token"),
+    );
+    headers.insert(header::COOKIE, HeaderValue::from_static("sid=leak"));
+    headers.insert(
+        HeaderName::from_static("x-api-key"),
+        HeaderValue::from_static("spoofed-key"),
+    );
+
+    let (st, resp_hdrs, body) = resp_json(
+        vc.send_rpc(&uid, OutboundRequest::post(headers, full_body("{}")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!resp_hdrs.contains_key(header::SET_COOKIE));
+    assert_eq!(body["path"], "/public-mcp");
+    assert!(
+        body["auth"].is_null(),
+        "unauthenticated upstream must not leak caller Authorization"
+    );
+    assert!(body["cookie"].is_null());
+    assert_eq!(body["api_key"], "secret-docs-api-key-999");
+    assert_eq!(body["env"], "prod");
+
+    // Upstream 401 on unauthenticated upstream still maps to TransportError::Protocol (never 401).
+    assert!(matches!(
+        vc.send_rpc(&uid, mode_req(Method::POST, Some("401"))).await,
+        Err(TransportError::Protocol { upstream, .. }) if upstream == uid
+    ));
+}
+
+#[tokio::test]
+async fn dual_permit_pool_isolation_rpc_and_stream_do_not_starve_each_other() {
+    let (as_st, _) = spawn_mock_as().await;
+    let (up_st, up_addr) = spawn_mock_upstream().await;
+    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 1, 1, "");
+    let (vc, guarded_admin, _) = fix.open();
+    let proof = TestOperatorProof;
+    let id = CredentialId::parse("oauth").unwrap();
+    complete_dcr_login(guarded_admin.access(&proof), &as_st, &id).await;
+    let svc = svc_id();
+
+    // 1. Exhaust stream_permits (1/1): second open_stream -> Overloaded, but send_rpc SUCCEEDS!
+    let mut sub_resp = vc
+        .open_stream(&svc, mode_req(Method::POST, Some("stream-gated")))
+        .await
+        .unwrap();
+    assert_eq!(sub_resp.status(), StatusCode::OK);
+    let first = sub_resp.body_mut().frame().await.unwrap().unwrap();
+    assert_eq!(
+        first.into_data().unwrap(),
+        Bytes::from_static(b"data: sub-ack\n\n")
+    );
+
+    assert_eq!(
+        vc.open_stream(&svc, mode_req(Method::POST, None))
+            .await
+            .unwrap_err(),
+        TransportError::Overloaded {
+            upstream: svc.clone()
+        }
+    );
+
+    // send_rpc MUST NOT be blocked by saturated stream_permits!
+    let (rpc_st, _, _) = resp_json(
+        vc.send_rpc(&svc, mode_req(Method::POST, None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(rpc_st, StatusCode::OK);
+
+    // Release stream permit -> open_stream works again.
+    up_st.stream_release.notify_waiters();
+    let _ = sub_resp.into_body().collect().await.unwrap();
+
+    // 2. Exhaust rpc_permits (1/1) with SSE tools/call: second send_rpc -> Overloaded,
+    //    but open_stream STILL SUCCEEDS!
+    let mut rpc_sse = vc
+        .send_rpc(&svc, mode_req(Method::POST, Some("sse-gated")))
+        .await
+        .unwrap();
+    assert_eq!(rpc_sse.status(), StatusCode::OK);
+    let sse_first = rpc_sse.body_mut().frame().await.unwrap().unwrap();
+    assert_eq!(
+        sse_first.into_data().unwrap(),
+        Bytes::from_static(b"data: hello\n\n")
+    );
+
+    assert_eq!(
+        vc.send_rpc(&svc, mode_req(Method::POST, None))
+            .await
+            .unwrap_err(),
+        TransportError::Overloaded {
+            upstream: svc.clone()
+        }
+    );
+
+    // open_stream MUST NOT be blocked by saturated rpc_permits!
+    let sub_ok = vc
+        .open_stream(&svc, mode_req(Method::POST, None))
+        .await
+        .unwrap();
+    assert_eq!(sub_ok.status(), StatusCode::OK);
+    let _ = sub_ok.into_body().collect().await.unwrap();
+
+    // Release rpc SSE stream -> send_rpc succeeds again!
+    up_st.sse_release.notify_waiters();
+    let _ = rpc_sse.into_body().collect().await.unwrap();
+    let rpc_after = vc
+        .send_rpc(&svc, mode_req(Method::POST, None))
+        .await
+        .unwrap();
+    assert_eq!(rpc_after.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn sse_rpc_survives_json_total_timeout_while_json_aborts_and_open_stream_survives_idle() {
+    let (_, up_addr) = spawn_mock_upstream().await;
+    let tmp = TempDir::new().unwrap();
+    let sec = tmp.path().join("sec");
+    fs::create_dir_all(&sec).unwrap();
+    fs::write(sec.join("vault.key"), [0x71u8; 32]).unwrap();
+
+    let cfg = format!(
+        r#"
+callback_base_url = "http://127.0.0.1:18092"
+
+[runtime]
+rpc_header_timeout_secs = 5
+rpc_json_total_timeout_secs = 1
+stream_idle_timeout_secs = 4
+max_concurrent_rpc = 1
+max_concurrent_streams = 1
+
+[storage]
+dir = "{vault}"
+vault_key_file = "{key}"
+
+[upstreams.long-sse]
+url = "http://{up_addr}/mcp"
+
+[upstreams.short-idle]
+url = "http://{up_addr}/mcp"
+[upstreams.short-idle.timeouts]
+rpc_header_timeout_secs = 1
+stream_idle_timeout_secs = 1
+"#,
+        vault = tmp.path().join("vault").display(),
+        key = sec.join("vault.key").display(),
+    );
+    let spec: VaultSpec<Parsed> = toml::from_str(&cfg).unwrap();
+    let (vc, _, _) = open::<TestOperatorProof>(spec, None, TEST_NOW).unwrap();
+    let long_sse = UpstreamId::parse("long-sse").unwrap();
+    let short_idle = UpstreamId::parse("short-idle").unwrap();
+
+    // A. SSE tools/call on send_rpc lasts 1.3s (> rpc_json_total_timeout_secs=1s) and SUCCEEDS!
+    let resp = vc
+        .send_rpc(&long_sse, mode_req(Method::POST, Some("sse-long-progress")))
+        .await
+        .unwrap();
+    assert!(resp.is_event_stream());
+    let all = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        all,
+        Bytes::from_static(b"data: p1\n\ndata: p2\n\ndata: done\n\n")
+    );
+
+    // B. Non-SSE application/json body taking 1.5s IS aborted by rpc_json_total_timeout_secs=1s
+    //    AND releases the single rpc_permit immediately!
+    let json_resp = vc
+        .send_rpc(&long_sse, mode_req(Method::POST, Some("json-slow-body")))
+        .await
+        .unwrap();
+    assert!(!json_resp.is_event_stream());
+    let err = json_resp.into_body().collect().await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    // Permit was immediately released (max_concurrent_rpc = 1):
+    assert_eq!(
+        vc.send_rpc(&long_sse, mode_req(Method::POST, None))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // C. SSE send_rpc exceeding per-upstream stream_idle_timeout_secs=1s IS aborted with TimedOut!
+    let idle_resp = vc
+        .send_rpc(
+            &short_idle,
+            mode_req(Method::POST, Some("sse-quiet-1300ms")),
+        )
+        .await
+        .unwrap();
+    let idle_err = idle_resp.into_body().collect().await.unwrap_err();
+    assert_eq!(idle_err.kind(), std::io::ErrorKind::TimedOut);
+
+    // D. open_stream on the SAME short-idle upstream stays alive across 1.3s silence (M-7)!
+    let stream_resp = vc
+        .open_stream(
+            &short_idle,
+            mode_req(Method::POST, Some("sse-quiet-1300ms")),
+        )
+        .await
+        .unwrap();
+    let stream_bytes = stream_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        stream_bytes,
+        Bytes::from_static(b"data: q1\n\ndata: q2\n\n")
+    );
+
+    // E. Per-upstream rpc_header_timeout_secs=1 triggers TransportError::Timeout(Header)!
+    assert_eq!(
+        vc.send_rpc(&short_idle, mode_req(Method::POST, Some("slow-header")))
+            .await
+            .unwrap_err(),
+        TransportError::Timeout {
+            upstream: short_idle,
+            kind: TimeoutKind::Header,
+        }
+    );
 }
 
 #[tokio::test]
@@ -589,23 +936,28 @@ async fn h2_huge_expires_in_clamps_persists_and_reloads_cleanly() {
     let (as_st, _) = spawn_mock_as().await;
     as_st.huge_expires_in.store(true, Ordering::SeqCst);
     let (_, up_addr) = spawn_mock_upstream().await;
-    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
-    let id = CredentialId::from_str("oauth").unwrap();
-    let svc = svc_route();
+    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, 4, "");
+    let id = CredentialId::parse("oauth").unwrap();
+    let svc = svc_id();
+    let proof = TestOperatorProof;
 
     {
-        let (vc, op, _) = fix.open();
-        let (_, proof) = op.login(OP_TOKEN).unwrap();
-        complete_dcr_login(&op, &proof, &as_st, &id).await;
-        let r = vc.send(&svc, get_req("/ok")).await;
+        let (vc, guarded_admin, _) = fix.open();
+        complete_dcr_login(guarded_admin.access(&proof), &as_st, &id).await;
+        let r = vc
+            .send_rpc(&svc, mode_req(Method::POST, None))
+            .await
+            .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
     }
 
-    let (vc2, op2, _) = fix.open();
-    let (_, proof2) = op2.login(OP_TOKEN).unwrap();
-    let st = op2.status(&proof2);
+    let (vc2, guarded_admin2, _) = fix.open();
+    let st = guarded_admin2.access(&proof).status();
     assert_eq!(st.credentials[0].state, CredentialStateKind::Active);
-    let r2 = vc2.send(&svc, get_req("/reloaded")).await;
+    let r2 = vc2
+        .send_rpc(&svc, mode_req(Method::POST, None))
+        .await
+        .unwrap();
     assert_eq!(r2.status(), StatusCode::OK);
 }
 
@@ -613,18 +965,18 @@ async fn h2_huge_expires_in_clamps_persists_and_reloads_cleanly() {
 async fn h3_abandoned_relogin_with_changed_endpoints_never_mutates_live_grant() {
     let (as_st, _) = spawn_mock_as().await;
     let (up_st, up_addr) = spawn_mock_upstream().await;
-    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
-    let (vc, op, _) = fix.open();
-    let (_, proof) = op.login(OP_TOKEN).unwrap();
-    let id = CredentialId::from_str("oauth").unwrap();
-    let svc = svc_route();
+    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, 4, "");
+    let (vc, guarded_admin, _) = fix.open();
+    let proof = TestOperatorProof;
+    let admin = guarded_admin.access(&proof);
+    let id = CredentialId::parse("oauth").unwrap();
+    let svc = svc_id();
 
-    complete_dcr_login(&op, &proof, &as_st, &id).await;
+    complete_dcr_login(admin, &as_st, &id).await;
     assert_eq!(as_st.v1_token_hits.load(Ordering::SeqCst), 1);
 
     as_st.alt_token_path.store(true, Ordering::SeqCst);
-    let (_, flow) = op.mint_flow_cookie().unwrap();
-    let fp = match op.begin(&proof, &id, &flow, None).await.unwrap() {
+    let fp = match admin.begin_connect(&id, None).await.unwrap() {
         BeginOutcome::Confirm {
             changed,
             fingerprint_hex,
@@ -636,12 +988,17 @@ async fn h3_abandoned_relogin_with_changed_endpoints_never_mutates_live_grant() 
         other => panic!("expected Confirm(changed=true), got {other:?}"),
     };
     assert!(matches!(
-        op.begin(&proof, &id, &flow, Some(fp)).await.unwrap(),
+        admin.begin_connect(&id, Some(fp)).await.unwrap(),
         BeginOutcome::Redirect { .. }
     ));
 
     *up_st.reject_first_token.lock().unwrap() = Some("acc-2".into());
-    let (status, _, _) = resp_json(vc.send(&svc, get_req("/refresh-me")).await).await;
+    let (status, _, _) = resp_json(
+        vc.send_rpc(&svc, mode_req(Method::POST, None))
+            .await
+            .unwrap(),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(as_st.v1_token_hits.load(Ordering::SeqCst), 2);
     assert_eq!(as_st.v2_token_hits.load(Ordering::SeqCst), 0);
@@ -651,51 +1008,62 @@ async fn h3_abandoned_relogin_with_changed_endpoints_never_mutates_live_grant() 
 async fn m1_watchdog_recovers_wedged_refresh_slot_cleanly() {
     let (as_st, _) = spawn_mock_as().await;
     let (up_st, up_addr) = spawn_mock_upstream().await;
-    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
-    let (vc, op, _) = fix.open();
+    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, 4, "");
+    let (vc, guarded_admin, _) = fix.open();
     vc.set_refresh_timeout(Duration::from_secs(1));
 
-    let (_, proof) = op.login(OP_TOKEN).unwrap();
-    let id = CredentialId::from_str("oauth").unwrap();
-    complete_dcr_login(&op, &proof, &as_st, &id).await;
+    let proof = TestOperatorProof;
+    let admin = guarded_admin.access(&proof);
+    let id = CredentialId::parse("oauth").unwrap();
+    complete_dcr_login(admin, &as_st, &id).await;
 
     as_st.refresh_delay_ms.store(5_000, Ordering::SeqCst);
     *up_st.reject_first_token.lock().unwrap() = Some("acc-2".into());
 
     let start = tokio::time::Instant::now();
-    let (status, _, _) = resp_json(vc.send(&svc_route(), get_req("/hang")).await).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let err = vc
+        .send_rpc(&svc_id(), mode_req(Method::POST, None))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TransportError::Retryable { .. } | TransportError::Protocol { .. }
+        ),
+        "expected typed Retryable/Protocol on refresh timeout, got {err:?}"
+    );
     assert!(
         start.elapsed() < Duration::from_secs(3),
         "watchdog took too long: {:?}",
         start.elapsed()
     );
 
-    let report = op.status(&proof);
+    let report = admin.status();
     assert_ne!(report.credentials[0].state, CredentialStateKind::Refreshing);
     assert!(report.credentials[0].backoff_active);
     assert!(report.credentials[0].last_error.is_some());
 }
 
 #[tokio::test]
-async fn m2_revoke_during_non_rotating_refresh_and_relogin_supersede_revoke() {
+async fn m2_disconnect_during_non_rotating_refresh_and_relogin_supersede_revoke() {
     let (as_st, _) = spawn_mock_as().await;
     let (up_st, up_addr) = spawn_mock_upstream().await;
-    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
-    let (vc, op, shutdown) = fix.open();
-    let (_, proof) = op.login(OP_TOKEN).unwrap();
-    let id = CredentialId::from_str("oauth").unwrap();
-    let svc = svc_route();
+    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, 4, "");
+    let (vc, guarded_admin, shutdown) = fix.open();
+    let proof = TestOperatorProof;
+    let admin = guarded_admin.access(&proof);
+    let id = CredentialId::parse("oauth").unwrap();
+    let svc = svc_id();
 
-    complete_dcr_login(&op, &proof, &as_st, &id).await;
-    complete_dcr_login(&op, &proof, &as_st, &id).await;
+    complete_dcr_login(admin, &as_st, &id).await;
+    complete_dcr_login(admin, &as_st, &id).await;
     assert!(
         as_st.revoked_tokens.lock().unwrap().is_empty(),
         "same-issuer re-login must not self-revoke superseded grant"
     );
 
     as_st.alt_token_path.store(true, Ordering::SeqCst);
-    complete_dcr_login(&op, &proof, &as_st, &id).await;
+    complete_dcr_login(admin, &as_st, &id).await;
     {
         let revoked = as_st.revoked_tokens.lock().unwrap();
         assert!(
@@ -716,11 +1084,15 @@ async fn m2_revoke_during_non_rotating_refresh_and_relogin_supersede_revoke() {
 
     let vc_clone = vc.clone();
     let svc_clone = svc.clone();
-    let req_task = tokio::spawn(async move { vc_clone.send(&svc_clone, get_req("/wait")).await });
+    let req_task = tokio::spawn(async move {
+        vc_clone
+            .send_rpc(&svc_clone, mode_req(Method::POST, None))
+            .await
+    });
     as_st.refresh_entered.notified().await;
 
     assert_eq!(
-        op.revoke(&proof, &id).await.unwrap(),
+        admin.disconnect(&id).await.unwrap(),
         RemoteRevocation::Unconfirmed
     );
     as_st.refresh_release.notify_waiters();
@@ -747,90 +1119,29 @@ async fn m2_revoke_during_non_rotating_refresh_and_relogin_supersede_revoke() {
         "expected orphaned refreshed access token to be revoked: {revoked:?}"
     );
     assert_eq!(
-        op.status(&proof).credentials[0].state,
+        admin.status().credentials[0].state,
         CredentialStateKind::NeedsLogin
     );
 }
 
 #[tokio::test]
-async fn m3_operator_auth_never_locks_out_and_logout_epoch_revocation() {
-    let (as_st, _) = spawn_mock_as().await;
-    let (_, up_addr) = spawn_mock_upstream().await;
-    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
-
-    let old_cookie = {
-        let (_, op, _) = fix.open();
-        assert_eq!(op.ui_config().session_cookie_name, "gateway_session");
-        assert_eq!(op.ui_config().flow_cookie_name, "gateway_flow");
-        for _ in 0..50 {
-            assert_eq!(
-                op.check_operator_bearer("wrong-token").unwrap_err(),
-                LoginError::InvalidToken
-            );
-            assert_eq!(
-                op.login("wrong-token").unwrap_err(),
-                LoginError::InvalidToken
-            );
-        }
-        assert!(op.check_operator_bearer(OP_TOKEN).is_ok());
-        let (cookie, proof) = op.login(OP_TOKEN).unwrap();
-        assert!(op.check_session(&cookie).is_some());
-
-        op.logout(&proof).await.unwrap();
-        assert!(op.check_session(&cookie).is_none());
-        cookie
-    };
-
-    let (_, op2, _) = fix.open();
-    assert!(op2.check_session(&old_cookie).is_none());
-}
-
-#[tokio::test]
-async fn m5_sse_stream_holds_concurrency_permit_until_closed() {
-    let (as_st, _) = spawn_mock_as().await;
-    let (up_st, up_addr) = spawn_mock_upstream().await;
-    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 1, "");
-    let (vc, op, _) = fix.open();
-    let (_, proof) = op.login(OP_TOKEN).unwrap();
-    let id = CredentialId::from_str("oauth").unwrap();
-    complete_dcr_login(&op, &proof, &as_st, &id).await;
-    let svc = svc_route();
-
-    let mut sse_resp = vc.send(&svc, get_req("/events?mode=sse")).await;
-    assert_eq!(sse_resp.status(), StatusCode::OK);
-    let first = sse_resp.body_mut().frame().await.unwrap().unwrap();
-    assert_eq!(
-        first.into_data().unwrap(),
-        Bytes::from_static(b"data: hello\n\n")
-    );
-
-    let (s_busy, _, j_busy) = resp_json(vc.send(&svc, get_req("/other")).await).await;
-    assert_eq!(s_busy, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(j_busy["error"], "too_many_requests");
-
-    up_st.sse_release.notify_waiters();
-    let _ = sse_resp.into_body().collect().await.unwrap();
-    let r_after = vc.send(&svc, get_req("/other")).await;
-    assert_eq!(r_after.status(), StatusCode::OK);
-}
-
-#[tokio::test]
-async fn dcr_persistence_1click_manual_paste_strict_iss_and_reactive_401_modes() {
+async fn dcr_persistence_1click_manual_paste_flow_nonce_mismatch_strict_iss_and_reactive_401() {
     let (as_st, _) = spawn_mock_as().await;
     let (up_st, up_addr) = spawn_mock_upstream().await;
     let fix = Fixture::new(
         &as_st.base_url,
         &format!("http://{up_addr}"),
         8,
+        4,
         r#"redirect_uri = "http://localhost:3118/oauth/callback""#,
     );
-    let (vc, op, shutdown) = fix.open();
-    let (_, proof) = op.login(OP_TOKEN).unwrap();
-    let id = CredentialId::from_str("oauth").unwrap();
-    let svc = svc_route();
+    let (vc, guarded_admin, shutdown) = fix.open();
+    let proof = TestOperatorProof;
+    let admin = guarded_admin.access(&proof);
+    let id = CredentialId::parse("oauth").unwrap();
+    let svc = svc_id();
 
-    let (_, flow) = op.mint_flow_cookie().unwrap();
-    let fp = match op.begin(&proof, &id, &flow, None).await.unwrap() {
+    let fp = match admin.begin_connect(&id, None).await.unwrap() {
         BeginOutcome::Confirm {
             changed: false,
             fingerprint_hex,
@@ -838,13 +1149,14 @@ async fn dcr_persistence_1click_manual_paste_strict_iss_and_reactive_401_modes()
         } => parse_endpoints_fingerprint_hex(&fingerprint_hex).unwrap(),
         other => panic!("expected first Confirm, got {other:?}"),
     };
-    let authorize_url = match op.begin(&proof, &id, &flow, Some(fp)).await.unwrap() {
+    let (authorize_url, flow_nonce) = match admin.begin_connect(&id, Some(fp)).await.unwrap() {
         BeginOutcome::Redirect {
             authorize_url,
+            flow_nonce,
             manual_paste_redirect_uri: Some(redir),
         } => {
             assert_eq!(redir, "http://localhost:3118/oauth/callback");
-            authorize_url
+            (authorize_url, flow_nonce)
         }
         other => panic!("expected manual-paste Redirect, got {other:?}"),
     };
@@ -852,61 +1164,62 @@ async fn dcr_persistence_1click_manual_paste_strict_iss_and_reactive_401_modes()
 
     let (code, state) = as_st.issue_auth_code(&authorize_url);
     assert!(matches!(
-        op.complete_from_url(&proof, &id, &flow, "not-a-url-or-query")
+        admin
+            .finish_connect_from_url(&id, "not-a-url-or-query", &flow_nonce)
             .await,
-        Err(token_vault::OperatorError::InvalidCallback(_))
+        Err(VaultAdminError::InvalidCallback(_))
     ));
     assert!(matches!(
-        op.complete_from_url(
-            &proof,
-            &id,
-            &flow,
-            "http://localhost:3118/oauth/callback?error=access_denied&error_description=cancelled"
-        )
-        .await,
-        Err(token_vault::OperatorError::AuthorizationDenied(_))
-    ));
-    let (_, other_flow) = op.mint_flow_cookie().unwrap();
-    assert!(matches!(
-        op.complete(
-            &proof,
-            &id,
-            &other_flow,
-            &code,
-            &state,
-            Some(&as_st.base_url)
-        )
-        .await,
-        Err(token_vault::OperatorError::Pending(
-            token_vault::PendingError::FlowCookieMismatch
-        ))
-    ));
-    assert!(matches!(
-        op.complete(
-            &proof,
-            &id,
-            &flow,
-            &code,
-            "unknown-state",
-            Some(&as_st.base_url)
-        )
-        .await,
-        Err(token_vault::OperatorError::Pending(
-            token_vault::PendingError::UnknownState
-        ))
+        admin
+            .finish_connect_from_url(
+                &id,
+                "http://localhost:3118/oauth/callback?error=access_denied&error_description=cancelled",
+                &flow_nonce,
+            )
+            .await,
+        Err(VaultAdminError::AuthorizationDenied(_))
     ));
 
+    // Wrong FlowNonce MUST be rejected non-destructively (PendingError::FlowNonceMismatch).
+    let wrong_nonce = FlowNonce::decode(&URL_SAFE_NO_PAD.encode([0x99u8; 32])).unwrap();
+    assert!(matches!(
+        admin
+            .finish_connect(&id, &code, &state, Some(&as_st.base_url), &wrong_nonce)
+            .await,
+        Err(VaultAdminError::Pending(PendingError::FlowNonceMismatch))
+    ));
+    assert!(matches!(
+        admin
+            .finish_connect(
+                &id,
+                &code,
+                "unknown-state",
+                Some(&as_st.base_url),
+                &flow_nonce
+            )
+            .await,
+        Err(VaultAdminError::Pending(PendingError::UnknownState))
+    ));
+
+    // Original flow entry is STILL intact after wrong FlowNonce; strict iss mismatch rejects it.
     let bad_iss_url = format!(
         "http://localhost:3118/oauth/callback?code={code}&state={state}&iss={}/",
         as_st.base_url
     );
     assert!(matches!(
-        op.complete_from_url(&proof, &id, &flow, &bad_iss_url).await,
-        Err(token_vault::OperatorError::OAuth(_))
+        admin
+            .finish_connect_from_url(&id, &bad_iss_url, &flow_nonce)
+            .await,
+        Err(VaultAdminError::OAuth(_))
     ));
 
-    let authorize_url2 = match op.begin(&proof, &id, &flow, None).await.unwrap() {
-        BeginOutcome::Redirect { authorize_url, .. } => authorize_url,
+    // 1-click Redirect reusing pinned endpoints & DCR registration.
+    let (authorize_url2, flow_nonce2) = match admin.begin_connect(&id, None).await.unwrap() {
+        BeginOutcome::Redirect {
+            authorize_url,
+            flow_nonce,
+            ..
+        } => (authorize_url, flow_nonce),
         other => panic!("expected 1-click Redirect, got {other:?}"),
     };
     assert_eq!(as_st.dcr_hits.load(Ordering::SeqCst), 1);
@@ -915,26 +1228,37 @@ async fn dcr_persistence_1click_manual_paste_strict_iss_and_reactive_401_modes()
         "http://localhost:3118/oauth/callback?code={code2}&state={state2}&iss={}",
         as_st.base_url
     );
-    op.complete_from_url(&proof, &id, &flow, &good_paste)
+    admin
+        .finish_connect_from_url(&id, &good_paste, &flow_nonce2)
         .await
         .unwrap();
 
     assert_eq!(
-        op.revoke(&proof, &id).await.unwrap(),
+        admin.disconnect(&id).await.unwrap(),
         RemoteRevocation::Confirmed
     );
-    let authorize_url3 = match op.begin(&proof, &id, &flow, None).await.unwrap() {
-        BeginOutcome::Redirect { authorize_url, .. } => authorize_url,
-        other => panic!("expected 1-click Redirect after revoke, got {other:?}"),
+    let (authorize_url3, flow_nonce3) = match admin.begin_connect(&id, None).await.unwrap() {
+        BeginOutcome::Redirect {
+            authorize_url,
+            flow_nonce,
+            ..
+        } => (authorize_url, flow_nonce),
+        other => panic!("expected 1-click Redirect after disconnect, got {other:?}"),
     };
     assert_eq!(as_st.dcr_hits.load(Ordering::SeqCst), 1);
     let (code3, state3) = as_st.issue_auth_code(&authorize_url3);
-    op.complete(&proof, &id, &flow, &code3, &state3, Some(&as_st.base_url))
+    admin
+        .finish_connect(&id, &code3, &state3, Some(&as_st.base_url), &flow_nonce3)
         .await
         .unwrap();
 
-    // Reactive 401 on exact <= 64 KiB buffered body -> refreshes & replays -> 200!
-    let (_, _, j_init) = resp_json(vc.send(&svc, get_req("/probe")).await).await;
+    // Reactive 401 on exact <= 64 KiB buffered body -> refreshes & replays -> 200 OK!
+    let (_, _, j_init) = resp_json(
+        vc.send_rpc(&svc, mode_req(Method::POST, None))
+            .await
+            .unwrap(),
+    )
+    .await;
     let tok1 = j_init["auth"]
         .as_str()
         .unwrap()
@@ -943,18 +1267,19 @@ async fn dcr_persistence_1click_manual_paste_strict_iss_and_reactive_401_modes()
         .to_owned();
     *up_st.reject_first_token.lock().unwrap() = Some(tok1);
 
-    let post_req = Request::builder()
-        .method(Method::POST)
-        .uri("/echo")
-        .body(full_body("buffered-payload"))
-        .unwrap();
-    let (s_rep, _, j_rep) = resp_json(vc.send(&svc, post_req).await).await;
+    let post_req = OutboundRequest::post(HeaderMap::new(), full_body("buffered-payload"));
+    let (s_rep, _, j_rep) = resp_json(vc.send_rpc(&svc, post_req).await.unwrap()).await;
     assert_eq!(s_rep, StatusCode::OK);
     assert_eq!(j_rep["body_len"], 16);
 
-    // Reactive 401 on streaming body (unknown size hint) -> 503 + Retry-After: 1!
-    complete_dcr_login(&op, &proof, &as_st, &id).await;
-    let (_, _, j_init2) = resp_json(vc.send(&svc, get_req("/probe2")).await).await;
+    // Reactive 401 on streaming body (unknown exact size hint) -> TransportError::Retryable!
+    complete_dcr_login(admin, &as_st, &id).await;
+    let (_, _, j_init2) = resp_json(
+        vc.send_rpc(&svc, mode_req(Method::POST, None))
+            .await
+            .unwrap(),
+    )
+    .await;
     let tok2 = j_init2["auth"]
         .as_str()
         .unwrap()
@@ -966,20 +1291,24 @@ async fn dcr_persistence_1click_manual_paste_strict_iss_and_reactive_401_modes()
     let (tx, rx) = mpsc::channel(2);
     tx.send(Ok(Bytes::from_static(b"streamed"))).await.unwrap();
     drop(tx);
-    let stream_req = Request::builder()
-        .method(Method::POST)
-        .uri("/stream")
-        .body(async_stream_body(rx).boxed_unsync())
-        .unwrap();
-    let (s_str, h_str, j_str) = resp_json(vc.send(&svc, stream_req).await).await;
-    assert_eq!(s_str, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(h_str.get(header::RETRY_AFTER).unwrap(), "1");
-    assert_eq!(j_str["error"], "upstream_token_refreshing");
+    let stream_req = OutboundRequest::post(HeaderMap::new(), ChannelBody { rx }.boxed_unsync());
+    assert_eq!(
+        vc.send_rpc(&svc, stream_req).await.unwrap_err(),
+        TransportError::Retryable {
+            upstream: svc.clone(),
+            retry_after_secs: Some(1),
+        }
+    );
     shutdown.drain(Duration::from_secs(5)).await;
 
     // `invalid_client` on refresh is treated as transient (does NOT wipe live grant).
-    complete_dcr_login(&op, &proof, &as_st, &id).await;
-    let (_, _, j_l2) = resp_json(vc.send(&svc, get_req("/l2")).await).await;
+    complete_dcr_login(admin, &as_st, &id).await;
+    let (_, _, j_l2) = resp_json(
+        vc.send_rpc(&svc, mode_req(Method::POST, None))
+            .await
+            .unwrap(),
+    )
+    .await;
     let tok_l2 = j_l2["auth"]
         .as_str()
         .unwrap()
@@ -988,18 +1317,23 @@ async fn dcr_persistence_1click_manual_paste_strict_iss_and_reactive_401_modes()
         .to_owned();
     *as_st.refresh_error.lock().unwrap() = Some("invalid_client");
     *up_st.reject_first_token.lock().unwrap() = Some(tok_l2);
-    let _ = vc.send(&svc, get_req("/l2-trigger")).await;
+    let _ = vc.send_rpc(&svc, mode_req(Method::POST, None)).await;
     shutdown.drain(Duration::from_secs(5)).await;
     assert_ne!(
-        op.status(&proof).credentials[0].state,
+        admin.status().credentials[0].state,
         CredentialStateKind::NeedsLogin
     );
     *as_st.refresh_error.lock().unwrap() = None;
 
-    // Unrefreshable grant (no refresh_token) hitting upstream 401 -> 503 needs_login!
+    // Unrefreshable grant (no refresh_token) hitting upstream 401 -> TransportError::AuthRequired!
     as_st.issue_refresh.store(false, Ordering::SeqCst);
-    complete_dcr_login(&op, &proof, &as_st, &id).await;
-    let (_, _, j_nr) = resp_json(vc.send(&svc, get_req("/nr")).await).await;
+    complete_dcr_login(admin, &as_st, &id).await;
+    let (_, _, j_nr) = resp_json(
+        vc.send_rpc(&svc, mode_req(Method::POST, None))
+            .await
+            .unwrap(),
+    )
+    .await;
     let tok_nr = j_nr["auth"]
         .as_str()
         .unwrap()
@@ -1007,14 +1341,24 @@ async fn dcr_persistence_1click_manual_paste_strict_iss_and_reactive_401_modes()
         .unwrap()
         .to_owned();
     *up_st.reject_first_token.lock().unwrap() = Some(tok_nr);
-    let (s_nr, _, j_nr_err) = resp_json(vc.send(&svc, get_req("/nr-401")).await).await;
-    assert_eq!(s_nr, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(j_nr_err["error"], "needs_login");
+    assert_eq!(
+        vc.send_rpc(&svc, mode_req(Method::POST, None))
+            .await
+            .unwrap_err(),
+        TransportError::AuthRequired {
+            upstream: svc.clone(),
+        }
+    );
 
     // `invalid_grant` clears Stage 3 -> NeedsLogin while preserving Stage 1 & 2 DCR registration!
     as_st.issue_refresh.store(true, Ordering::SeqCst);
-    complete_dcr_login(&op, &proof, &as_st, &id).await;
-    let (_, _, j_ig) = resp_json(vc.send(&svc, get_req("/ig")).await).await;
+    complete_dcr_login(admin, &as_st, &id).await;
+    let (_, _, j_ig) = resp_json(
+        vc.send_rpc(&svc, mode_req(Method::POST, None))
+            .await
+            .unwrap(),
+    )
+    .await;
     let tok_ig = j_ig["auth"]
         .as_str()
         .unwrap()
@@ -1023,10 +1367,16 @@ async fn dcr_persistence_1click_manual_paste_strict_iss_and_reactive_401_modes()
         .to_owned();
     *as_st.refresh_error.lock().unwrap() = Some("invalid_grant");
     *up_st.reject_first_token.lock().unwrap() = Some(tok_ig);
-    let (s_ig, _, _) = resp_json(vc.send(&svc, get_req("/ig-401")).await).await;
-    assert_eq!(s_ig, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        vc.send_rpc(&svc, mode_req(Method::POST, None))
+            .await
+            .unwrap_err(),
+        TransportError::AuthRequired {
+            upstream: svc.clone(),
+        }
+    );
     shutdown.drain(Duration::from_secs(5)).await;
-    let st_ig = &op.status(&proof).credentials[0];
+    let st_ig = &admin.status().credentials[0];
     assert_eq!(st_ig.state, CredentialStateKind::NeedsLogin);
     assert!(st_ig.has_dcr_registration);
     assert!(st_ig.pinned_endpoints.is_some());
@@ -1034,7 +1384,7 @@ async fn dcr_persistence_1click_manual_paste_strict_iss_and_reactive_401_modes()
 }
 
 #[tokio::test]
-async fn static_credential_forwarding_maps_upstream_401_to_502_and_unauthenticated_mode() {
+async fn static_credential_forwarding_maps_upstream_401_to_protocol_error() {
     let (_, up_addr) = spawn_mock_upstream().await;
     let tmp = TempDir::new().unwrap();
     let sec = tmp.path().join("sec");
@@ -1043,13 +1393,11 @@ async fn static_credential_forwarding_maps_upstream_401_to_502_and_unauthenticat
     fs::write(sec.join("api.key"), "static-secret-999").unwrap();
     let cfg = format!(
         r#"
+callback_base_url = "http://127.0.0.1:18192"
+
 [storage]
 dir = "{vault}"
-key_file = "{key}"
-
-[ui]
-public_base_url = "http://127.0.0.1:18192"
-allow_unauthenticated = true
+vault_key_file = "{key}"
 
 [credentials.api]
 type = "static"
@@ -1057,63 +1405,69 @@ token_file = "{api}"
 header = "authorization"
 prefix = "Token "
 
-[routes."/static"]
+[upstreams.static-up]
+url = "http://{up_addr}/v2"
 credential = "api"
-upstream = "http://{up_addr}/v2"
 "#,
         vault = tmp.path().join("vault").display(),
         key = sec.join("vault.key").display(),
         api = sec.join("api.key").display(),
     );
-    let spec: Spec<Parsed> = toml::from_str(&cfg).unwrap();
-    let (vc, op, _) = open(spec, None).unwrap();
-    let route = RoutePrefix::from_str("/static").unwrap();
+    let spec: VaultSpec<Parsed> = toml::from_str(&cfg).unwrap();
+    let (vc, guarded_admin, _) = open::<TestOperatorProof>(spec, None, TEST_NOW).unwrap();
+    let proof = TestOperatorProof;
+    let admin = guarded_admin.access(&proof);
+    let uid = UpstreamId::parse("static-up").unwrap();
 
-    let proof = op.unauthenticated_proof().expect("unauthenticated proof");
-    assert_eq!(
-        op.login("anything").unwrap_err(),
-        LoginError::UnauthenticatedMode
-    );
-    let rep = op.status(&proof);
+    let rep = admin.status();
     assert_eq!(rep.credentials[0].state, CredentialStateKind::Static);
+    assert_eq!(rep.credentials[0].upstreams, vec![uid.clone()]);
 
-    let (st, _, j) = resp_json(vc.send(&route, get_req("/hello")).await).await;
+    let (st, _, j) = resp_json(
+        vc.send_rpc(&uid, mode_req(Method::POST, None))
+            .await
+            .unwrap(),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(j["path"], "/v2/hello");
+    assert_eq!(j["path"], "/v2");
     assert_eq!(j["auth"], "Token static-secret-999");
 
-    // T11: Upstream 401 on static credential maps to 502 upstream_unauthorized (never 401!).
-    let (s401, h401, j401) = resp_json(vc.send(&route, get_req("/deny?mode=401")).await).await;
-    assert_eq!(s401, StatusCode::BAD_GATEWAY);
-    assert_eq!(j401["error"], "upstream_unauthorized");
-    assert!(!h401.contains_key(header::WWW_AUTHENTICATE));
-
-    // Static credential rejects OAuth begin().
-    let (_, flow) = op.mint_flow_cookie().unwrap();
-    let api_id = CredentialId::from_str("api").unwrap();
+    // Upstream 401 on static credential maps to TransportError::Protocol (never 401!).
     assert!(matches!(
-        op.begin(&proof, &api_id, &flow, None).await,
-        Err(token_vault::OperatorError::NotOAuthCredential(_))
+        vc.send_rpc(&uid, mode_req(Method::POST, Some("401"))).await,
+        Err(TransportError::Protocol { upstream, .. }) if upstream == uid
+    ));
+
+    // Static credential rejects OAuth begin_connect().
+    let api_id = CredentialId::parse("api").unwrap();
+    assert!(matches!(
+        admin.begin_connect(&api_id, None).await,
+        Err(VaultAdminError::NotOAuthCredential(_))
     ));
 }
 
 #[tokio::test]
-async fn n_m2_cancelled_operator_revoke_still_persists_and_drains_cleanly() {
+async fn n_m2_cancelled_admin_disconnect_still_persists_and_drains_cleanly() {
     let (as_st, _) = spawn_mock_as().await;
     let (_, up_addr) = spawn_mock_upstream().await;
-    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
-    let id = CredentialId::from_str("oauth").unwrap();
+    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, 4, "");
+    let id = CredentialId::parse("oauth").unwrap();
 
     {
-        let (_vc, op, shutdown) = fix.open();
-        let (_, proof) = op.login(OP_TOKEN).unwrap();
-        complete_dcr_login(&op, &proof, &as_st, &id).await;
+        let (_vc, guarded_admin, shutdown) = fix.open();
+        let guarded_admin = Arc::new(guarded_admin);
+        {
+            let proof = TestOperatorProof;
+            complete_dcr_login(guarded_admin.access(&proof), &as_st, &id).await;
+        }
 
         as_st.hold_revoke.store(true, Ordering::SeqCst);
-        let op_clone = op.clone();
+        let admin_arc = Arc::clone(&guarded_admin);
         let id_clone = id.clone();
         let caller = tokio::spawn(async move {
-            let _ = op_clone.revoke(&proof, &id_clone).await;
+            let proof = TestOperatorProof;
+            let _ = admin_arc.access(&proof).disconnect(&id_clone).await;
         });
         as_st.revoke_entered.notified().await;
         caller.abort();
@@ -1131,102 +1485,39 @@ async fn n_m2_cancelled_operator_revoke_still_persists_and_drains_cleanly() {
         );
     }
 
-    let (_vc2, op2, _) = fix.open();
-    let (_, proof2) = op2.login(OP_TOKEN).unwrap();
+    let (_vc2, guarded_admin2, _) = fix.open();
+    let proof2 = TestOperatorProof;
     assert_eq!(
-        op2.status(&proof2).credentials[0].state,
+        guarded_admin2.access(&proof2).status().credentials[0].state,
         CredentialStateKind::NeedsLogin
     );
-}
-
-#[tokio::test]
-async fn fresh_m3_l8_rotation_invalidates_cookie_logout_persists_first_and_rejects_malleable_ints()
-{
-    use std::os::unix::fs::symlink;
-
-    let (as_st, _) = spawn_mock_as().await;
-    let (_, up_addr) = spawn_mock_upstream().await;
-    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
-
-    let cookie = {
-        let (_, op, _) = fix.open();
-        let (cookie, proof) = op.login(OP_TOKEN).unwrap();
-        assert!(op.check_session(&cookie).is_some());
-
-        let parts: Vec<&str> = cookie.split('.').collect();
-        assert_eq!(parts.len(), 4);
-        for bad in [
-            format!("v1.+{}.{}.{}", parts[1], parts[2], parts[3]),
-            format!("v1.0{}.{}.{}", parts[1], parts[2], parts[3]),
-            format!("v1.{}.+{}.{}", parts[1], parts[2], parts[3]),
-        ] {
-            assert!(
-                op.check_session(&bad).is_none(),
-                "non-canonical session cookie must be rejected: {bad}"
-            );
-        }
-
-        let decoy = fix._tmp.path().join("logout-decoy");
-        fs::write(&decoy, b"x").unwrap();
-        let tmp_file = fix.vault_dir.join("state.sealed.tmp");
-        symlink(&decoy, &tmp_file).unwrap();
-
-        assert!(
-            op.logout(&proof).await.is_err(),
-            "logout must fail when vault save fails"
-        );
-        assert!(
-            op.check_session(&cookie).is_some(),
-            "AuthGate epoch must NOT advance when vault persistence fails"
-        );
-
-        fs::remove_file(&tmp_file).unwrap();
-        cookie
-    };
-
-    {
-        let (_, op_same, _) = fix.open();
-        assert!(op_same.check_session(&cookie).is_some());
-    }
-
-    let rotated_op_token = "rotated-operator-secret-token-9876543210";
-    fs::write(&fix.op_file, rotated_op_token).unwrap();
-    {
-        let (_, op_rot, _) = fix.open();
-        assert!(
-            op_rot.check_session(&cookie).is_none(),
-            "rotating operator_token_file MUST invalidate existing session cookies"
-        );
-        let (new_cookie, new_proof) = op_rot.login(rotated_op_token).unwrap();
-        assert!(op_rot.check_session(&new_cookie).is_some());
-
-        op_rot.logout(&new_proof).await.unwrap();
-        assert!(op_rot.check_session(&new_cookie).is_none());
-    }
-    let (_, op_after, _) = fix.open();
-    assert!(op_after.check_session(&cookie).is_none());
 }
 
 #[tokio::test]
 async fn fresh_l3_same_issuer_relogin_drops_stale_refresh_orphan_without_rfc7009() {
     let (as_st, _) = spawn_mock_as().await;
     let (up_st, up_addr) = spawn_mock_upstream().await;
-    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
-    let (vc, op, shutdown) = fix.open();
-    let (_, proof) = op.login(OP_TOKEN).unwrap();
-    let id = CredentialId::from_str("oauth").unwrap();
-    let svc = svc_route();
+    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, 4, "");
+    let (vc, guarded_admin, shutdown) = fix.open();
+    let proof = TestOperatorProof;
+    let admin = guarded_admin.access(&proof);
+    let id = CredentialId::parse("oauth").unwrap();
+    let svc = svc_id();
 
-    complete_dcr_login(&op, &proof, &as_st, &id).await;
+    complete_dcr_login(admin, &as_st, &id).await;
 
     as_st.hold_refresh.store(true, Ordering::SeqCst);
     *up_st.reject_first_token.lock().unwrap() = Some("acc-2".into());
     let vc_clone = vc.clone();
     let svc_clone = svc.clone();
-    let req_task = tokio::spawn(async move { vc_clone.send(&svc_clone, get_req("/race")).await });
+    let req_task = tokio::spawn(async move {
+        vc_clone
+            .send_rpc(&svc_clone, mode_req(Method::POST, None))
+            .await
+    });
     as_st.refresh_entered.notified().await;
 
-    complete_dcr_login(&op, &proof, &as_st, &id).await;
+    complete_dcr_login(admin, &as_st, &id).await;
 
     as_st.hold_refresh.store(false, Ordering::SeqCst);
     as_st.refresh_release.notify_waiters();
@@ -1235,77 +1526,81 @@ async fn fresh_l3_same_issuer_relogin_drops_stale_refresh_orphan_without_rfc7009
 
     assert!(
         as_st.revoked_tokens.lock().unwrap().is_empty(),
-        "T16: stale-epoch refresh orphan after same-issuer re-login must NOT hit RFC 7009: {:?}",
+        "stale-epoch refresh orphan after same-issuer re-login must NOT hit RFC 7009: {:?}",
         as_st.revoked_tokens.lock().unwrap()
     );
     assert_eq!(
-        op.status(&proof).credentials[0].state,
+        admin.status().credentials[0].state,
         CredentialStateKind::Active
     );
 }
 
 #[tokio::test]
-async fn revoke_reports_what_the_provider_confirmed_not_what_was_attempted() {
-    let id = CredentialId::from_str("oauth").unwrap();
-    let needs_login = |op: &Operator, proof: &token_vault::SessionProof| {
-        op.status(proof).credentials[0].state == CredentialStateKind::NeedsLogin
-    };
+async fn disconnect_reports_what_the_provider_confirmed_not_what_was_attempted() {
+    let id = CredentialId::parse("oauth").unwrap();
+    let needs_login =
+        |admin: &VaultAdmin| admin.status().credentials[0].state == CredentialStateKind::NeedsLogin;
+    let proof = TestOperatorProof;
 
     let (as_st, _) = spawn_mock_as().await;
     let (_, up_addr) = spawn_mock_upstream().await;
-    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
-    let (_vc, op, _shutdown) = fix.open();
-    let (_, proof) = op.login(OP_TOKEN).unwrap();
+    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, 4, "");
+    let (_vc, guarded_admin, _shutdown) = fix.open();
+    let admin = guarded_admin.access(&proof);
 
     assert_eq!(
-        op.revoke(&proof, &id).await.unwrap(),
+        admin.disconnect(&id).await.unwrap(),
         RemoteRevocation::NothingToRevoke
     );
     assert!(as_st.revoked_tokens.lock().unwrap().is_empty());
 
-    complete_dcr_login(&op, &proof, &as_st, &id).await;
+    complete_dcr_login(admin, &as_st, &id).await;
     assert_eq!(
-        op.revoke(&proof, &id).await.unwrap(),
+        admin.disconnect(&id).await.unwrap(),
         RemoteRevocation::Confirmed
     );
     assert_eq!(as_st.revoked_tokens.lock().unwrap().len(), 2);
-    assert!(needs_login(&op, &proof));
+    assert!(needs_login(admin));
 
-    complete_dcr_login(&op, &proof, &as_st, &id).await;
+    complete_dcr_login(admin, &as_st, &id).await;
     as_st.fail_revoke.store(true, Ordering::SeqCst);
     assert_eq!(
-        op.revoke(&proof, &id).await.unwrap(),
+        admin.disconnect(&id).await.unwrap(),
         RemoteRevocation::Unconfirmed
     );
     assert_eq!(as_st.revoked_tokens.lock().unwrap().len(), 2);
-    assert!(needs_login(&op, &proof));
+    assert!(needs_login(admin));
 
     let (as_st, _) = spawn_mock_as().await;
     as_st.hide_revocation_endpoint.store(true, Ordering::SeqCst);
-    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, "");
-    let (_vc, op, _shutdown) = fix.open();
-    let (_, proof) = op.login(OP_TOKEN).unwrap();
-    complete_dcr_login(&op, &proof, &as_st, &id).await;
+    let fix = Fixture::new(&as_st.base_url, &format!("http://{up_addr}"), 8, 4, "");
+    let (_vc, guarded_admin, _shutdown) = fix.open();
+    let admin = guarded_admin.access(&proof);
+    complete_dcr_login(admin, &as_st, &id).await;
     assert_eq!(
-        op.revoke(&proof, &id).await.unwrap(),
+        admin.disconnect(&id).await.unwrap(),
         RemoteRevocation::NoEndpoint
     );
     assert!(as_st.revoked_tokens.lock().unwrap().is_empty());
-    assert!(needs_login(&op, &proof));
+    assert!(needs_login(admin));
 }
 
-/// T21: Golden binary compatibility test against an `oauth-broker` `OBV1` `state.sealed`
-/// (`VAULT_VERSION = 2`, `AAD = "oauth-broker/vault/v2"`, `binding_hash` with default
-/// `client_name = "oauth-broker"`). Must hydrate into `Active` with zero re-login!
+/// Golden bidirectional OBV1 compatibility + `bump_admin_epoch()` persistence & rollback test:
+/// - Reads an exact `oauth-broker` `OBV1` `state.sealed` (`VAULT_VERSION = 2`,
+///   `AAD = "oauth-broker/vault/v2"`, `session_key = [0x33; 32]`, `session_epoch = 5`,
+///   `binding_hash` with default `client_name = "oauth-broker"`).
+/// - Hydrates immediately into `Active` with zero re-login.
+/// - Verifies `bump_admin_epoch()` rolls back atomically when disk save fails.
+/// - Verifies `bump_admin_epoch()` persists `session_epoch = 6` while preserving `session_key`
+///   and existing records verbatim on raw OBV1 decryption and reopen!
 #[tokio::test]
-async fn t21_golden_oauth_broker_obv1_vault_binary_compat() {
+async fn golden_oauth_broker_obv1_bidirectional_compat_and_bump_admin_epoch() {
     let (_, up_addr) = spawn_mock_upstream().await;
     let tmp = TempDir::new().unwrap();
     let sec = tmp.path().join("sec");
     fs::create_dir_all(&sec).unwrap();
     let raw_key = [0x7bu8; 32];
     fs::write(sec.join("vault.key"), raw_key).unwrap();
-    fs::write(sec.join("op.tok"), OP_TOKEN).unwrap();
     let vault_dir = tmp.path().join("vault");
     fs::DirBuilder::new()
         .mode(0o700)
@@ -1314,29 +1609,26 @@ async fn t21_golden_oauth_broker_obv1_vault_binary_compat() {
 
     let cfg = format!(
         r#"
+callback_base_url = "http://127.0.0.1:18392"
+
 [storage]
 dir = "{vault}"
-key_file = "{key}"
-
-[ui]
-public_base_url = "http://127.0.0.1:18392"
-operator_token_file = "{op}"
+vault_key_file = "{key}"
 
 [credentials.notion]
 type = "oauth_dcr"
 resource = "https://mcp.notion.com/mcp"
 
-[routes."/notion"]
+[upstreams.notion]
+url = "http://{up_addr}/mcp"
 credential = "notion"
-upstream = "http://{up_addr}/mcp"
 "#,
         vault = vault_dir.display(),
         key = sec.join("vault.key").display(),
-        op = sec.join("op.tok").display(),
     );
-    let spec: Spec<Parsed> = toml::from_str(&cfg).unwrap();
-    let cred_id = CredentialId::from_str("notion").unwrap();
-    let binding_hash = spec.credentials[&cred_id].binding_hash(&spec.ui.public_base_url, &cred_id);
+    let spec: VaultSpec<Parsed> = toml::from_str(&cfg).unwrap();
+    let cred_id = CredentialId::parse("notion").unwrap();
+    let binding_hash = spec.credentials[&cred_id].binding_hash(&spec.callback_base_url, &cred_id);
 
     // Craft exact oauth-broker OBV1 JSON snapshot & encrypt with AAD = "oauth-broker/vault/v2".
     let session_key = [0x33u8; 32];
@@ -1362,7 +1654,7 @@ upstream = "http://{up_addr}/mcp"
                 "grant": {
                     "access_token": "migrated-access-token-from-oauth-broker",
                     "refresh_token": "migrated-refresh-token",
-                    "expires_at": 4_100_000_000u64,
+                    "expires_at": 1_750_003_600u64,
                     "lifetime_secs": 3600u64
                 }
             }
@@ -1388,25 +1680,86 @@ upstream = "http://{up_addr}/mcp"
     fs::write(&state_path, &env).unwrap();
     fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    // Open migrated vault with token-vault: MUST hydrate immediately into Active!
-    let (vc, op, _) = open(spec, None).unwrap();
-    let (_, proof) = op.login(OP_TOKEN).unwrap();
-    let st = &op.status(&proof).credentials[0];
-    assert_eq!(st.state, CredentialStateKind::Active);
-    assert!(st.has_dcr_registration);
-    assert!(st.has_refresh_token);
+    // Open migrated vault with token-vault at TEST_NOW (1h before expires_at): hydrates Active!
+    {
+        let (vc, guarded_admin, _) = open::<TestOperatorProof>(spec, None, TEST_NOW).unwrap();
+        let proof = TestOperatorProof;
+        let admin = guarded_admin.access(&proof);
+
+        assert_eq!(vc.current_admin_epoch(), 5);
+        assert_eq!(admin.admin_epoch(), 5);
+        let report = admin.status();
+        assert_eq!(report.admin_epoch, 5);
+        let st = &report.credentials[0];
+        assert_eq!(st.state, CredentialStateKind::Active);
+        assert!(st.has_dcr_registration);
+        assert!(st.has_refresh_token);
+        assert_eq!(
+            st.pinned_endpoints.as_ref().unwrap().issuer.as_deref(),
+            Some("https://idp.notion.example")
+        );
+
+        // Forward immediately with migrated token (zero re-login!).
+        let uid = UpstreamId::parse("notion").unwrap();
+        let (code, _, body) = resp_json(
+            vc.send_rpc(&uid, mode_req(Method::POST, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["path"], "/mcp");
+        assert_eq!(
+            body["auth"],
+            "Bearer migrated-access-token-from-oauth-broker"
+        );
+
+        // Atomic rollback check: symlinked state.sealed.tmp fails bump_admin_epoch cleanly.
+        let decoy = tmp.path().join("decoy");
+        fs::write(&decoy, b"x").unwrap();
+        let tmp_file = vault_dir.join("state.sealed.tmp");
+        symlink(&decoy, &tmp_file).unwrap();
+        assert!(admin.bump_admin_epoch().await.is_err());
+        assert_eq!(admin.admin_epoch(), 5);
+        assert_eq!(vc.current_admin_epoch(), 5);
+        fs::remove_file(&tmp_file).unwrap();
+
+        // Successful bump persists session_epoch = 6 and updates in-memory admin_epoch.
+        assert_eq!(admin.bump_admin_epoch().await.unwrap(), 6);
+        assert_eq!(admin.admin_epoch(), 6);
+        assert_eq!(vc.current_admin_epoch(), 6);
+    }
+
+    // Raw-decrypt OBV1 file from disk and prove bidirectional compatibility!
+    let raw_disk = fs::read(&state_path).unwrap();
+    assert_eq!(&raw_disk[..4], b"OBV1");
+    let disk_nonce: [u8; 24] = raw_disk[4..28].try_into().unwrap();
+    let disk_pt = cipher
+        .decrypt(
+            &XNonce::from(disk_nonce),
+            Payload {
+                msg: &raw_disk[28..],
+                aad: b"oauth-broker/vault/v2",
+            },
+        )
+        .unwrap();
+    let disk_val: Value = serde_json::from_slice(&disk_pt).unwrap();
+    assert_eq!(disk_val["version"], 2);
+    assert_eq!(disk_val["session_epoch"], 6);
     assert_eq!(
-        st.pinned_endpoints.as_ref().unwrap().issuer.as_deref(),
-        Some("https://idp.notion.example")
+        disk_val["session_key"],
+        json!(session_key),
+        "legacy OBV1 session_key MUST round-trip verbatim"
+    );
+    assert_eq!(
+        disk_val["records"]["notion"]["grant"]["access_token"],
+        "migrated-access-token-from-oauth-broker"
     );
 
-    // Forward immediately with migrated token (zero re-login!).
-    let route = RoutePrefix::from_str("/notion").unwrap();
-    let (code, _, body) = resp_json(vc.send(&route, get_req("/")).await).await;
-    assert_eq!(code, StatusCode::OK);
-    assert_eq!(body["path"], "/mcp");
-    assert_eq!(
-        body["auth"],
-        "Bearer migrated-access-token-from-oauth-broker"
-    );
+    // Reopen vault: admin_epoch = 6 persists across restarts!
+    let spec2: VaultSpec<Parsed> = toml::from_str(&cfg).unwrap();
+    let (vc2, guarded_admin2, _) = open::<TestOperatorProof>(spec2, None, TEST_NOW).unwrap();
+    let proof2 = TestOperatorProof;
+    assert_eq!(vc2.current_admin_epoch(), 6);
+    assert_eq!(guarded_admin2.access(&proof2).admin_epoch(), 6);
 }

@@ -1,5 +1,5 @@
 //! Shared fail-closed HTTP guards (`Host`, CSRF `Sec-Fetch-Site`/`Origin`, strict zero-JS
-//! security headers, MCP `Origin` DNS-rebinding defense, and bounded body reading).
+//! security headers, prefetch detection, MCP `Origin` DNS-rebinding defense, and bounded body reading).
 
 use std::time::Duration;
 
@@ -13,15 +13,13 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use serde_json::json;
 
-use crate::serve::MAX_BODY_BYTES;
-
 /// Strict zero-JS CSP for HTTPS origins (only inline `<style>`, no script/frames/external loads).
 pub const CSP_HTTPS: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'";
 /// Strict zero-JS CSP for loopback HTTP origins.
 pub const CSP_HTTP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http:; frame-ancestors 'none'; base-uri 'none'";
 /// Maximum time allowed to finish receiving a buffered JSON/form request body.
 pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
-/// Maximum buffered body size for browser form submissions (`ui_listen` and `/authorize`).
+/// Maximum buffered body size for browser form submissions (`ui_listen` and `/authorize*`).
 pub const MAX_BROWSER_FORM_BYTES: usize = 256 * 1024;
 
 /// Configuration for [`browser_guard`], enforcing `Host` validation, Fetch Metadata /
@@ -39,6 +37,7 @@ pub struct BrowserGuardConfig {
 impl BrowserGuardConfig {
     /// Creates a guard configuration for a browser-facing origin with the standard 256 KiB
     /// form body limit.
+    #[must_use]
     pub fn new(expected_host: String, expected_origin: String, is_https: bool) -> Self {
         Self {
             expected_host,
@@ -52,6 +51,7 @@ impl BrowserGuardConfig {
 
     /// Exempts `GET`/`HEAD` requests to `/healthz` (and `{base_path}/healthz` when non-empty)
     /// from the `Host` header check so local health probes work without spoofing public hosts.
+    #[must_use]
     pub fn with_healthz_host_exemption(mut self, base_path: &str) -> Self {
         self.exempt_healthz = true;
         self.healthz_base_path =
@@ -60,8 +60,26 @@ impl BrowserGuardConfig {
     }
 }
 
+/// Configuration for [`security_headers`] middleware.
+#[derive(Clone, Copy, Debug)]
+pub struct SecurityHeadersConfig {
+    pub is_https: bool,
+    pub referrer_policy: &'static str,
+}
+
+impl SecurityHeadersConfig {
+    #[must_use]
+    pub const fn new(is_https: bool, referrer_policy: &'static str) -> Self {
+        Self {
+            is_https,
+            referrer_policy,
+        }
+    }
+}
+
 /// Joins an optional non-trailing-slash `base_path` (e.g. `""` or `"/admin"`) with a
 /// leading-slash `suffix` (e.g. `"/login"`).
+#[must_use]
 pub fn join_base_path(base_path: &str, suffix: &str) -> String {
     if base_path.is_empty() {
         suffix.to_owned()
@@ -111,27 +129,36 @@ pub async fn browser_guard(
 }
 
 /// Applies strict zero-JS security headers to every browser-facing response.
-pub async fn security_headers(State(is_https): State<bool>, req: Request, next: Next) -> Response {
-    let csp = if is_https { CSP_HTTPS } else { CSP_HTTP };
+pub async fn security_headers(
+    State(cfg): State<SecurityHeadersConfig>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let csp = if cfg.is_https { CSP_HTTPS } else { CSP_HTTP };
     let mut resp = next.run(req).await;
-    apply_security_headers(resp.headers_mut(), csp);
+    apply_security_headers(resp.headers_mut(), csp, cfg.referrer_policy);
     resp
 }
 
 /// Inserts the standard fail-closed browser security headers into `headers`.
 ///
-/// Preserves an existing `Content-Security-Policy` header when a handler has already set a
-/// request-specific policy (e.g. `/authorize` scoping `form-action` to a validated redirect
-/// origin, including RFC 8252 loopback HTTP callbacks).
-pub fn apply_security_headers(headers: &mut HeaderMap, csp: &'static str) {
+/// Preserves handler-specific `Content-Security-Policy` and `Referrer-Policy` headers when
+/// already set (e.g., `/authorize/poll` scoping `form-action` to the validated redirect origin).
+pub fn apply_security_headers(
+    headers: &mut HeaderMap,
+    csp: &'static str,
+    referrer_policy: &'static str,
+) {
     for (k, v) in [
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::X_FRAME_OPTIONS, "DENY"),
-        (header::REFERRER_POLICY, "same-origin"),
         (header::CACHE_CONTROL, "no-store"),
     ] {
         headers.insert(k, HeaderValue::from_static(v));
     }
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static(referrer_policy));
     headers
         .entry(header::CONTENT_SECURITY_POLICY)
         .or_insert_with(|| HeaderValue::from_static(csp));
@@ -139,6 +166,7 @@ pub fn apply_security_headers(headers: &mut HeaderMap, csp: &'static str) {
 
 /// Checks that the single `Host` header matches `expected` authority (accepting an explicit
 /// default `:443`/`:80` port when `expected` omits it).
+#[must_use]
 pub fn valid_host(headers: &HeaderMap, expected: &str, is_https: bool) -> bool {
     let Some(raw) = single_header_str(headers, &header::HOST) else {
         return false;
@@ -159,14 +187,7 @@ pub fn valid_host(headers: &HeaderMap, expected: &str, is_https: bool) -> bool {
 
 /// Verifies browser provenance on state-changing POST requests using `Sec-Fetch-Site`
 /// (with `Origin` fallback for non-Fetch-Metadata clients).
-///
-/// | `Sec-Fetch-Site` | `Origin`                    | verdict |
-/// |------------------|-----------------------------|---------|
-/// | `same-origin`    | ours, `null`, or absent     | accept  |
-/// | `same-origin`    | any other origin            | reject  |
-/// | any other value  | —                           | reject  |
-/// | absent           | ours                        | accept  |
-/// | absent           | `null`, absent, or foreign  | reject  |
+#[must_use]
 pub fn valid_post_csrf(headers: &HeaderMap, expected_origin: &str) -> bool {
     let Ok(origin) = at_most_one(headers, &header::ORIGIN) else {
         return false;
@@ -184,11 +205,7 @@ pub fn valid_post_csrf(headers: &HeaderMap, expected_origin: &str) -> bool {
 
 /// Validates the optional `Origin` header on MCP Streamable HTTP requests (`403` defense
 /// against browser DNS rebinding).
-///
-/// - Absent `Origin`: allowed (standard non-browser MCP clients omit `Origin`).
-/// - Present `Origin`: must occur at most once, be valid ASCII, and match either
-///   `expected_origin` or one of `allowed_origins` (case-insensitive). `Origin: null` and
-///   any foreign origin are rejected.
+#[must_use]
 pub fn valid_mcp_origin(
     headers: &HeaderMap,
     expected_origin: &str,
@@ -206,11 +223,30 @@ pub fn valid_mcp_origin(
     }
 }
 
-/// Reads a request body up to `max_bytes` (capped at [`MAX_BODY_BYTES`]) within
-/// [`BODY_READ_TIMEOUT`], returning `413` on overflow and `408` on timeout.
+/// Returns `true` if `headers` indicate a browser speculative prefetch, prerender, or preview
+/// request (`Sec-Purpose`, `Purpose`, or legacy `X-Moz`).
+#[must_use]
+pub fn is_prefetch_request(headers: &HeaderMap) -> bool {
+    for name in ["sec-purpose", "purpose", "x-moz"] {
+        for val in headers.get_all(name) {
+            if let Ok(s) = val.to_str() {
+                let lower = s.to_ascii_lowercase();
+                if lower.contains("prefetch")
+                    || lower.contains("prerender")
+                    || lower.contains("preview")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Reads a request body up to `max_bytes` within [`BODY_READ_TIMEOUT`], returning `413` on
+/// overflow and `408` on timeout.
 pub async fn read_bounded_body(body: Body, max_bytes: usize) -> Result<Bytes, Response> {
-    let limit = max_bytes.min(MAX_BODY_BYTES);
-    match tokio::time::timeout(BODY_READ_TIMEOUT, to_bytes(body, limit)).await {
+    match tokio::time::timeout(BODY_READ_TIMEOUT, to_bytes(body, max_bytes)).await {
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(_)) => Err(plain_err(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -242,6 +278,7 @@ pub fn at_most_one<'a>(
 }
 
 /// Returns the header's non-empty value if and only if it occurs exactly once and is ASCII.
+#[must_use]
 pub fn single_header_str<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> {
     let mut it = headers.get_all(name).iter();
     match (it.next(), it.next()) {
@@ -251,6 +288,7 @@ pub fn single_header_str<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Optio
 }
 
 /// Extracts a `Bearer <token>` credential from a single `Authorization` header.
+#[must_use]
 pub fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let (scheme, tok) = single_header_str(headers, &header::AUTHORIZATION)?.split_once(' ')?;
     scheme
@@ -369,6 +407,19 @@ mod tests {
     }
 
     #[test]
+    fn prefetch_detection_catches_standard_and_legacy_headers() {
+        assert!(!is_prefetch_request(&HeaderMap::new()));
+        assert!(is_prefetch_request(&hm(&[("sec-purpose", "prefetch")])));
+        assert!(is_prefetch_request(&hm(&[(
+            "sec-purpose",
+            "prefetch;prerender"
+        )])));
+        assert!(is_prefetch_request(&hm(&[("purpose", "prefetch")])));
+        assert!(is_prefetch_request(&hm(&[("x-moz", "prefetch")])));
+        assert!(!is_prefetch_request(&hm(&[("sec-purpose", "navigate")])));
+    }
+
+    #[test]
     fn mcp_origin_blocks_foreign_and_allows_absent_or_trusted() {
         let exp = "https://mcp.example.com";
         let allowed = vec!["https://app.example.com".to_owned()];
@@ -424,7 +475,6 @@ mod tests {
                 .layer(middleware::from_fn_with_state(cfg, browser_guard)),
         );
 
-        // Healthz exempts missing/localhost Host on GET
         let req = Request::builder()
             .method(Method::GET)
             .uri("/admin/healthz")
@@ -436,7 +486,6 @@ mod tests {
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], br#"{"status":"ok"}"#);
 
-        // Non-healthz rejects mismatched Host
         let req = Request::builder()
             .method(Method::POST)
             .uri("/admin/action")
@@ -446,7 +495,6 @@ mod tests {
         let resp = app.call(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
-        // Valid Host without CSRF headers rejected on POST
         let req = Request::builder()
             .method(Method::POST)
             .uri("/admin/action")
@@ -456,7 +504,6 @@ mod tests {
         let resp = app.call(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-        // Valid Host + same-origin Sec-Fetch-Site passes POST
         let req = Request::builder()
             .method(Method::POST)
             .uri("/admin/action")

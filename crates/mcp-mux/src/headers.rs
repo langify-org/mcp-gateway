@@ -1,9 +1,10 @@
-//! MCP `2026-07-28` Streamable HTTP header codec & validation (`M6`, `M12`).
+//! MCP `2026-07-28` Streamable HTTP header codec & strict validation (§4.2).
 //!
 //! Implements:
-//! - Exact base64 sentinel codec (`=?base64?{std_b64_utf8}?=`) for `Mcp-Name` and `Mcp-Param-*`
-//! - `Mcp-Method` / `Mcp-Name` / `MCP-Protocol-Version` validation against JSON-RPC body
-//! - Extraction of unrecognized `Mcp-Param-*` headers for verbatim pass-through
+//! - Canonical Base64 sentinel codec (`=?base64?{std_b64_utf8}?=`) for `Mcp-Name` and `Mcp-Param-*`
+//!   with decode -> re-encode canonical equality verification
+//! - Duplicate rejection for `Mcp-Method`, `Mcp-Name`, and `MCP-Protocol-Version`
+//! - Extraction of unrecognized `Mcp-Param-*` headers for single-upstream dispatch ONLY
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -15,7 +16,7 @@ pub const MCP_PROTOCOL_VERSION: &str = "mcp-protocol-version";
 pub const MCP_METHOD: &str = "mcp-method";
 /// MCP `2026-07-28` header: target name (`tools/call`, `prompts/get`) or URI (`resources/read`).
 pub const MCP_NAME: &str = "mcp-name";
-/// MCP `2026-07-28` header prefix for parameter routing hints forwarded unchanged.
+/// MCP `2026-07-28` header prefix for parameter routing hints forwarded ONLY on `dispatch_one`.
 pub const MCP_PARAM_PREFIX: &str = "mcp-param-";
 /// MCP `2025-xx` session header (used strictly on `2025-xx` upstreams, never issued downstream).
 pub const MCP_SESSION_ID: &str = "mcp-session-id";
@@ -26,15 +27,19 @@ const SENTINEL_PREFIX: &str = "=?base64?";
 const SENTINEL_SUFFIX: &str = "?=";
 const SENTINEL_MIN_LEN: usize = SENTINEL_PREFIX.len() + SENTINEL_SUFFIX.len();
 
-/// Error decoding a base64-sentinel encoded MCP header value.
+/// Error decoding or validating an MCP HTTP header.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HeaderCodecError {
-    #[error("header value is not valid UTF-8")]
+    #[error("header value is not valid ASCII/UTF-8")]
     InvalidHeaderStr,
     #[error("malformed base64 payload inside =?base64?...?= sentinel")]
     InvalidBase64,
+    #[error("non-canonical base64 payload inside =?base64?...?= sentinel")]
+    NonCanonicalBase64,
     #[error("decoded base64 sentinel payload is not valid UTF-8")]
     InvalidUtf8,
+    #[error("duplicate {0} header is forbidden")]
+    DuplicateHeader(&'static str),
 }
 
 /// Returns `true` if `s` has the exact lowercase case-sensitive `=?base64?...?=` envelope.
@@ -44,11 +49,6 @@ fn has_base64_sentinel(s: &str) -> bool {
 
 /// Returns `true` if `s` can be sent verbatim as plain ASCII in `Mcp-Name` / `Mcp-Param-*`
 /// without base64 sentinel encoding per MCP `2026-07-28` Streamable HTTP spec.
-///
-/// Rules:
-/// - Every byte is visible ASCII (`0x21..=0x7E`), space (`0x20`), or HTAB (`0x09`)
-/// - No leading or trailing whitespace (`0x20` or `0x09`)
-/// - Does NOT match `=?base64?...?=` (otherwise literal sentinel values would collide)
 fn is_plain_ascii_header_value(s: &str) -> bool {
     if has_base64_sentinel(s) {
         return false;
@@ -65,11 +65,7 @@ fn is_plain_ascii_header_value(s: &str) -> bool {
 }
 
 /// Encodes a UTF-8 string for `Mcp-Name` / `Mcp-Param-*` using the MCP `2026-07-28`
-/// base64 sentinel codec (`M6`).
-///
-/// Plain ASCII strings meeting all wire constraints are returned verbatim; any
-/// other string (non-ASCII UTF-8, control chars, leading/trailing whitespace, or
-/// a literal `=?base64?...?=` string) is encoded as `=?base64?{std_b64_utf8}?=`.
+/// base64 sentinel codec.
 #[must_use]
 pub fn encode_header_value(value: &str) -> String {
     if is_plain_ascii_header_value(value) {
@@ -84,17 +80,25 @@ pub fn encode_header_value(value: &str) -> String {
     }
 }
 
-/// Decodes an `Mcp-Name` / `Mcp-Param-*` header string (`M6`).
+/// Decodes an `Mcp-Name` / `Mcp-Param-*` header string with strict canonical Base64 validation (§4.2).
 ///
-/// If the value matches the lowercase, case-sensitive `=?base64?...?=` sentinel,
-/// decodes the standard Base64 UTF-8 payload; otherwise returns the string as-is.
+/// If the value matches the lowercase, case-sensitive `=?base64?<payload>?=` sentinel:
+/// 1. Decodes `<payload>` as standard padded Base64.
+/// 2. Validates the decoded bytes as UTF-8.
+/// 3. Re-encodes the UTF-8 bytes with standard Base64 and verifies verbatim equality with `raw`,
+///    rejecting any non-canonical Base64 representation with [`HeaderCodecError::NonCanonicalBase64`].
 pub fn decode_header_value(raw: &str) -> Result<String, HeaderCodecError> {
     if has_base64_sentinel(raw) {
         let b64 = &raw[SENTINEL_PREFIX.len()..raw.len() - SENTINEL_SUFFIX.len()];
         let bytes = STANDARD
             .decode(b64)
             .map_err(|_| HeaderCodecError::InvalidBase64)?;
-        String::from_utf8(bytes).map_err(|_| HeaderCodecError::InvalidUtf8)
+        let decoded = String::from_utf8(bytes).map_err(|_| HeaderCodecError::InvalidUtf8)?;
+        let canonical = STANDARD.encode(decoded.as_bytes());
+        if b64 != canonical {
+            return Err(HeaderCodecError::NonCanonicalBase64);
+        }
+        Ok(decoded)
     } else {
         Ok(raw.to_owned())
     }
@@ -109,9 +113,6 @@ pub fn decode_http_header_value(raw: &HeaderValue) -> Result<String, HeaderCodec
 }
 
 /// Encodes a string into an `http::HeaderValue` via [`encode_header_value`].
-///
-/// Because [`encode_header_value`] guarantees valid HTTP field-value ASCII bytes,
-/// conversion always succeeds.
 #[must_use]
 pub fn encode_http_header_value(value: &str) -> HeaderValue {
     let encoded = encode_header_value(value);
@@ -119,8 +120,26 @@ pub fn encode_http_header_value(value: &str) -> HeaderValue {
         .expect("encode_header_value always emits valid ASCII HTTP header bytes")
 }
 
-/// Extracts all `Mcp-Param-*` headers verbatim so intermediaries forward them
-/// untouched (`M6`).
+/// Extracts at most one header value for `name`, returning [`HeaderCodecError::DuplicateHeader`]
+/// if two or more headers with `name` are present (§4.2).
+pub fn get_single_header<'a>(
+    headers: &'a HeaderMap,
+    name: &'static str,
+) -> Result<Option<&'a HeaderValue>, HeaderCodecError> {
+    let mut iter = headers.get_all(name).iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.next().is_some() {
+        return Err(HeaderCodecError::DuplicateHeader(name));
+    }
+    Ok(Some(first))
+}
+
+/// Extracts all `Mcp-Param-*` headers verbatim.
+///
+/// Per §4.2, these MUST be forwarded ONLY on single-upstream dispatch (`dispatch_one`)
+/// and NEVER broadcast on `fan_out`, `server/discover`, or `subscriptions/listen`.
 #[must_use]
 pub fn extract_mcp_param_headers(headers: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
     headers
@@ -181,11 +200,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn m6_base64_sentinel_bijection_and_edge_cases() {
+    fn base64_sentinel_bijection_canonical_check_and_edge_cases() {
         let plain_cases = [
             "",
             "cal__list_events",
-            "mcp://cal/file:///a/b.txt",
+            "x-mcpgw:cal/file:///a/b.txt",
             "tool with internal space",
             "tool\twith\tinternal\ttab",
             "=?BASE64?uppercase_is_not_sentinel?=",
@@ -206,7 +225,7 @@ mod tests {
             "trailing_tab\t",
             " ",
             "cal__日本語ツール",
-            "mcp://docs/file:///日本語/ドキュメント.md",
+            "x-mcpgw:docs/file:///日本語/ドキュメント.md",
             "line1\nline2",
             "has\x00nul",
             "has\x7fdel",
@@ -219,11 +238,13 @@ mod tests {
                 enc.starts_with("=?base64?") && enc.ends_with("?="),
                 "expected sentinel for {s:?}, got {enc:?}"
             );
-            // Must always produce valid HTTP HeaderValue
             let hv = encode_http_header_value(s);
             assert_eq!(decode_http_header_value(&hv).unwrap(), s);
             assert_eq!(decode_header_value(&enc).unwrap(), s);
         }
+
+        // Canonical standard Base64 of ASCII is accepted (e.g. client chose sentinel encoding).
+        assert_eq!(decode_header_value("=?base64?dGVzdA==?=").unwrap(), "test");
 
         // Case-sensitivity of sentinel markers
         assert_eq!(
@@ -231,11 +252,21 @@ mod tests {
             "=?BASE64?dGVzdA==?="
         );
 
-        // Malformed sentinel payloads rejected
-        assert_eq!(
-            decode_header_value("=?base64?!!!not_b64!!!?="),
-            Err(HeaderCodecError::InvalidBase64)
-        );
+        // Non-canonical and malformed sentinel payloads MUST be rejected:
+        for bad in [
+            "=?base64?!!!not_b64!!!?=",
+            "=?base64?dGVzdA?=",     // missing == padding
+            "=?base64?dGVzdB==?=",   // non-zero trailing padding bits
+            "=?base64? dGVzdA== ?=", // surrounding whitespace
+            "=?base64?dGVzdA===?=",  // excess padding
+            "=?base64?YWJj\n?=",     // embedded newline
+        ] {
+            assert!(
+                decode_header_value(bad).is_err(),
+                "expected error for non-canonical/malformed {bad:?}"
+            );
+        }
+
         // Valid base64 of invalid UTF-8 bytes (0xFF, 0xFE)
         let bad_utf8 = format!("=?base64?{}?=", STANDARD.encode([0xFFu8, 0xFE]));
         assert_eq!(
@@ -245,7 +276,25 @@ mod tests {
     }
 
     #[test]
-    fn m6_extract_mcp_param_headers_preserves_unrecognized() {
+    fn get_single_header_rejects_duplicates() {
+        let mut map = HeaderMap::new();
+        assert_eq!(get_single_header(&map, MCP_METHOD).unwrap(), None);
+
+        map.append(MCP_METHOD, HeaderValue::from_static("tools/list"));
+        assert_eq!(
+            get_single_header(&map, MCP_METHOD).unwrap().unwrap(),
+            "tools/list"
+        );
+
+        map.append(MCP_METHOD, HeaderValue::from_static("tools/call"));
+        assert_eq!(
+            get_single_header(&map, MCP_METHOD),
+            Err(HeaderCodecError::DuplicateHeader(MCP_METHOD))
+        );
+    }
+
+    #[test]
+    fn extract_mcp_param_headers_preserves_unrecognized() {
         let mut map = HeaderMap::new();
         map.insert("mcp-param-tenant", HeaderValue::from_static("acme"));
         map.insert(

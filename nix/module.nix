@@ -23,7 +23,14 @@ let
         lib.hasPrefix "/nix/store/" p || lib.hasPrefix "${builtins.storeDir}/" p || builtins.hasContext p
       )
     );
-  isAbsRuntimePath = p: builtins.isString p && lib.hasPrefix "/" p && !(isStorePath p);
+
+  # Strict runtime directory path check: absolute, outside /nix/store, and restricted to
+  # safe path characters (no whitespace, newlines, quotes, backslashes, or control chars).
+  isSafeRuntimePath =
+    p:
+    builtins.isString p
+    && !(isStorePath p)
+    && builtins.match "/[A-Za-z0-9._@+-]+(/[A-Za-z0-9._@+-]+)*" p != null;
 
   normAbsPath =
     p:
@@ -55,41 +62,9 @@ let
     ) "${name} must not point to /nix/store or a Nix path literal";
 
   attrsOr = x: if builtins.isAttrs x then x else { };
-  serverCfg = attrsOr (cfg.settings.server or null);
   storageCfg = attrsOr (cfg.settings.storage or null);
   uiCfg = attrsOr (cfg.settings.ui or null);
   mcpCfg = attrsOr (cfg.settings.mcp or null);
-
-  allowUnauth = (uiCfg.allow_unauthenticated or false) == true;
-  uiPublicBaseUrl = uiCfg.public_base_url or null;
-  mcpPublicBaseUrl = mcpCfg.public_base_url or null;
-
-  isLoopbackHttpUrl =
-    u:
-    builtins.isString u
-    && (builtins.match "http://(127\\.0\\.0\\.1|\\[::1])(:[0-9]+)?(/.*)?" (lib.toLower u) != null);
-
-  isLoopbackListen =
-    addr:
-    builtins.isString addr
-    && (builtins.match "(127\\.[0-9]+\\.[0-9]+\\.[0-9]+|\\[::1]):[0-9]+" addr != null);
-
-  stripTrailingDots =
-    s: if lib.hasSuffix "." s then stripTrailingDots (lib.removeSuffix "." s) else s;
-
-  urlHostLower =
-    u:
-    if builtins.isString u then
-      let
-        lower = lib.toLower u;
-        m = builtins.match "https?://(\\[[^]]+]|[^:/]+)(:[0-9]+)?(/.*)?" lower;
-      in
-      if m == null then null else stripTrailingDots (builtins.head m)
-    else
-      null;
-
-  uiHost = urlHostLower uiPublicBaseUrl;
-  mcpHost = urlHostLower mcpPublicBaseUrl;
 
   storageDir = storageCfg.dir or "${cfg.stateDir}/vault";
   stateDirNorm = normAbsPath cfg.stateDir;
@@ -103,30 +78,22 @@ let
   );
   needsTmpfilesOrder = !(isUnderVarLib stateDirNorm && isUnderVarLib storageDirNorm);
 
-  keyFile = storageCfg.key_file or null;
+  # Inspect canonical `vault_key_file` (falling back to the serde compat alias `key_file`
+  # only for safety assertions; this module never emits `key_file`).
+  vaultKeyFile = storageCfg.vault_key_file or (storageCfg.key_file or null);
   credPaths = cfg.credentials // cfg.encryptedCredentials;
-  resolvedKeyFile =
+  resolvedVaultKeyFile =
     if
-      builtins.isString keyFile && !(lib.hasPrefix "/" keyFile) && builtins.hasAttr keyFile credPaths
+      builtins.isString vaultKeyFile
+      && !(lib.hasPrefix "/" vaultKeyFile)
+      && builtins.hasAttr vaultKeyFile credPaths
     then
-      credPaths.${keyFile}
+      credPaths.${vaultKeyFile}
     else
-      keyFile;
+      vaultKeyFile;
 
-  mcpListen = serverCfg.mcp_listen or "127.0.0.1:8080";
-  uiListen = serverCfg.ui_listen or "127.0.0.1:8092";
-  proxyListen = serverCfg.proxy_listen or null;
-
-  extractPort =
-    addr:
-    let
-      m = if builtins.isString addr then builtins.match ".*:([0-9]+)" addr else null;
-    in
-    if m == null then null else lib.toIntBase10 (builtins.head m);
-
-  mcpPort = extractPort mcpListen;
-  proxyPort = extractPort proxyListen;
-
+  # Single source of truth for offline schema, cross-reference, host-separation,
+  # plaintext extra_headers, /nix/store/ secret-path, and M-5 stream-budget checks.
   rawConfigFile = settingsFormat.generate "mcp-gateway-raw.toml" cfg.settings;
   configFile =
     if pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform then
@@ -143,29 +110,23 @@ let
       n: p: assertNotStore "services.mcp-gateway.encryptedCredentials.${n}" p
     ) cfg.encryptedCredentials
     ++ [
-      (assertNotStore "services.mcp-gateway.settings.storage.key_file" keyFile)
+      (assertNotStore "services.mcp-gateway.settings.storage.vault_key_file" vaultKeyFile)
       (assertNotStore "services.mcp-gateway.settings.ui.operator_token_file" (
         uiCfg.operator_token_file or null
       ))
       (assertNotStore "services.mcp-gateway.settings.mcp.signing_key_file" (
         mcpCfg.signing_key_file or null
       ))
-      (assertNotStore "services.mcp-gateway.settings.mcp.approve_token_file" (
-        mcpCfg.approve_token_file or null
+      (assertNotStore "services.mcp-gateway.settings.mcp.previous_signing_key_file" (
+        mcpCfg.previous_signing_key_file or null
       ))
     ]
     ++ lib.mapAttrsToList (
       n: c:
-      assertNotStore "services.mcp-gateway.settings.clients.${n}.token_file" (
-        (attrsOr c).token_file or null
-      )
-    ) (attrsOr (cfg.settings.clients or null))
-    ++ lib.mapAttrsToList (
-      n: c:
-      assertNotStore "services.mcp-gateway.settings.mcp.clients.${n}.client_secret_file" (
+      assertNotStore "services.mcp-gateway.settings.clients.${n}.client_secret_file" (
         (attrsOr c).client_secret_file or null
       )
-    ) (attrsOr (mcpCfg.clients or null))
+    ) (attrsOr (cfg.settings.clients or null))
     ++ lib.concatLists (
       lib.mapAttrsToList (
         n: c:
@@ -179,6 +140,17 @@ let
           ))
         ]
       ) (attrsOr (cfg.settings.credentials or null))
+    )
+    ++ lib.concatLists (
+      lib.mapAttrsToList (
+        u: up:
+        let
+          hdrFiles = attrsOr ((attrsOr up).extra_header_files or null);
+        in
+        lib.mapAttrsToList (
+          h: p: assertNotStore "services.mcp-gateway.settings.upstreams.${u}.extra_header_files.${h}" p
+        ) hdrFiles
+      ) (attrsOr (cfg.settings.upstreams or null))
     );
 in
 {
@@ -201,52 +173,31 @@ in
     encryptedCredentials =
       opt (t.attrsOf t.path) { }
         "Credential name to host path map passed via systemd LoadCredentialEncrypted=.";
-    openFirewall =
-      opt t.bool false
-        "Whether to open the MCP listener port (and optional proxy listener port) in the firewall; never opens ui_listen.";
     settings =
       opt settingsFormat.type { }
-        "Freeform TOML configuration written to /etc/mcp-gateway/config.toml.";
+        "Flat MCP-only TOML configuration written to /etc/mcp-gateway/config.toml (validated at build time by `mcp-gateway check --offline`).";
   };
 
   config = lib.mkIf cfg.enable {
     services.mcp-gateway.settings.storage.dir = lib.mkDefault "${cfg.stateDir}/vault";
 
     assertions = [
-      (assertThat (isAbsRuntimePath cfg.stateDir) "services.mcp-gateway.stateDir must be an absolute runtime path outside /nix/store")
-      (assertThat (isAbsRuntimePath storageDir) "services.mcp-gateway.settings.storage.dir must be an absolute runtime path outside /nix/store")
+      (assertThat (isSafeRuntimePath cfg.stateDir) "services.mcp-gateway.stateDir must be an absolute runtime path outside /nix/store containing only safe path characters (no whitespace, newlines, or control characters)")
+      (assertThat (isSafeRuntimePath storageDir) "services.mcp-gateway.settings.storage.dir must be an absolute runtime path outside /nix/store containing only safe path characters (no whitespace, newlines, or control characters)")
       (assertThat (
         cfg.uid == null || cfg.user == "mcp-gateway"
       ) "services.mcp-gateway.uid only applies when user is \"mcp-gateway\"")
       (assertThat (
         cfg.gid == null || cfg.group == "mcp-gateway"
       ) "services.mcp-gateway.gid only applies when group is \"mcp-gateway\"")
-      (assertThat (
-        resolvedKeyFile == null || !(isInsideDir storageDir resolvedKeyFile)
-      ) "services.mcp-gateway.settings.storage.key_file must not be located inside settings.storage.dir")
-      (assertThat (
-        !cfg.openFirewall || mcpPort != null
-      ) "services.mcp-gateway.openFirewall requires settings.server.mcp_listen to end with :<port>")
-      (assertThat (!cfg.openFirewall || proxyListen == null || proxyPort != null)
-        "services.mcp-gateway.openFirewall requires settings.server.proxy_listen to end with :<port> when set"
-      )
-      (assertThat (!allowUnauth || isLoopbackHttpUrl uiPublicBaseUrl)
-        "services.mcp-gateway.settings.ui.allow_unauthenticated requires settings.ui.public_base_url to start with http://127.0.0.1 or http://[::1]"
-      )
-      (assertThat (!allowUnauth || isLoopbackListen uiListen)
-        "services.mcp-gateway.settings.ui.allow_unauthenticated requires settings.server.ui_listen to bind a loopback address"
-      )
-      (assertThat (uiHost == null || mcpHost == null || uiHost != mcpHost)
-        "services.mcp-gateway.settings.ui.public_base_url and settings.mcp.public_base_url must not share the same hostname (cookie scope isolation)"
+      (assertThat (resolvedVaultKeyFile == null || !(isInsideDir storageDir resolvedVaultKeyFile))
+        "services.mcp-gateway.settings.storage.vault_key_file must not be located inside settings.storage.dir"
       )
     ]
     ++ secretFileAssertions;
 
     environment.systemPackages = [ cfg.package ];
     environment.etc."mcp-gateway/config.toml".source = configFile;
-    networking.firewall.allowedTCPPorts = lib.mkIf cfg.openFirewall (
-      [ mcpPort ] ++ lib.optional (proxyPort != null) proxyPort
-    );
 
     users.users = lib.optionalAttrs (cfg.user == "mcp-gateway") {
       mcp-gateway = {
@@ -260,7 +211,7 @@ in
       mcp-gateway = lib.optionalAttrs (cfg.gid != null) { inherit (cfg) gid; };
     };
 
-    systemd.tmpfiles.rules = map (d: "d ${d} 0700 ${cfg.user} ${cfg.group} -") (
+    systemd.tmpfiles.rules = map (d: "d \"${d}\" 0700 ${cfg.user} ${cfg.group} -") (
       lib.unique [
         cfg.stateDir
         storageDir
@@ -298,20 +249,32 @@ in
         Restart = "on-failure";
         RestartSec = 3;
         # Core security hardening (not mkDefault so overrides require explicit intent).
-        MemorySwapMax = 0;
-        LimitCORE = 0;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        PrivateUsers = true;
+        RemoveIPC = true;
         NoNewPrivileges = true;
+        RestrictNamespaces = true;
+        RestrictSUIDSGID = true;
+        LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        SystemCallArchitectures = "native";
+        SystemCallFilter = [
+          "@system-service"
+          "~@privileged"
+          "~@resources"
+        ];
         CapabilityBoundingSet = "";
         AmbientCapabilities = "";
-        SystemCallArchitectures = "native";
+        LimitNOFILE = 65536;
+        MemorySwapMax = 0;
+        LimitCORE = 0;
       }
       // lib.mapAttrs (_: lib.mkDefault) {
         ProtectProc = "invisible";
         ProcSubset = "pid";
-        PrivateTmp = true;
-        PrivateDevices = true;
-        ProtectSystem = "strict";
-        ProtectHome = true;
         ProtectKernelTunables = true;
         ProtectKernelModules = true;
         ProtectKernelLogs = true;
@@ -323,16 +286,7 @@ in
           "AF_INET6"
           "AF_UNIX"
         ];
-        RestrictNamespaces = true;
         RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
-        SystemCallFilter = [
-          "@system-service"
-          "~@privileged"
-          "~@resources"
-        ];
       };
     };
   };

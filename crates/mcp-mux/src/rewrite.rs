@@ -1,17 +1,23 @@
-//! Recursive response and notification rewriter (`M5`, `M7`, `M11`).
+//! Recursive response and notification rewriter (§4.1).
 //!
-//! Ensures every returned embedded resource URI, resource link URI, `GetTaskResult.result`
-//! URI, and task ID (both `ext-tasks` v2 flat `result.taskId` and v1 nested
-//! `result.task.taskId`) is qualified so it commutes directly into follow-up
-//! `resources/read` and `tasks/get|update|cancel|result` calls.
+//! Uniformly rewrites EVERY returned embedded resource URI, `resource_link.uri`
+//! (including `https://`), `contents[].uri`, `GetTaskResult.result` URI, and task ID
+//! (both `ext-tasks` v2 flat `result.taskId` and v1 nested `result.task.taskId`) so
+//! every returned URI or `taskId` commutes directly into follow-up `resources/read`
+//! and `tasks/get|update|cancel|result` calls.
 
+use gateway_core::UpstreamId;
 use serde_json::{Map, Value};
 
 use crate::cache::{CacheHint, is_mrtr_input_required_result, strip_cache_hints};
-use crate::codec::{UpstreamId, encode_name, encode_uri};
+use crate::codec::{encode_name, encode_uri};
 use crate::protocol::{ClientProtocol, META_SUBSCRIPTION_ID};
 
 /// Rewrites a single MCP content item (`resource` or `resource_link`) in place.
+///
+/// Per official MCP `2026-07-28` schema (`ResourceLink extends Resource`), ALL
+/// `resource_link.uri` values — including `https://` — are uniformly qualified via
+/// [`encode_uri`].
 fn rewrite_content_item(upstream: &UpstreamId, item: &mut Value) {
     let Some(obj) = item.as_object_mut() else {
         return;
@@ -114,10 +120,11 @@ pub fn rewrite_embedded_payload(upstream: &UpstreamId, value: &mut Value) {
     }
 }
 
-/// Rewrites a single-upstream RPC `result` for downstream delivery (`M5`, `M7`, `M11`).
+/// Rewrites a single-upstream RPC `result` for downstream delivery.
 ///
 /// Returns `true` if the HTTP response MUST carry `Cache-Control: no-store`
-/// (i.e. MRTR `input_required` or retried MRTR request carrying `inputResponses`).
+/// (i.e. MRTR `input_required`, retried MRTR request carrying `inputResponses`,
+/// or `tasks/update`).
 pub fn rewrite_single_response_result(
     upstream: &UpstreamId,
     method: &str,
@@ -137,7 +144,7 @@ pub fn rewrite_single_response_result(
     if client_proto.is_2026()
         && let Some(obj) = result.as_object_mut()
     {
-        // Inject "resultType": "complete" when bridging 2025-xx upstream -> 2026-07-28 client (M11).
+        // Inject "resultType": "complete" when bridging 2025-xx upstream -> 2026-07-28 client.
         if !obj.contains_key("resultType") {
             obj.insert(
                 "resultType".to_owned(),
@@ -159,7 +166,7 @@ pub fn rewrite_single_response_result(
     non_cacheable
 }
 
-/// Rewrites an upstream JSON-RPC notification in place (`M5`, `M9`).
+/// Rewrites an upstream JSON-RPC notification in place.
 ///
 /// - `notifications/resources/updated`: rewrites `params.uri` with [`encode_uri`]
 /// - `notifications/tasks` / `notifications/tasks/status`: rewrites `params.taskId`
@@ -229,13 +236,13 @@ mod tests {
     use crate::codec::{decode_name, decode_uri};
 
     #[test]
-    fn m5_rewrite_embedded_uris_and_task_ids_commute() {
+    fn rewrite_embedded_uris_resource_link_and_task_ids_commute() {
         let u = UpstreamId::parse("docs-1").unwrap();
 
-        // tools/call with embedded resource, resource_link, and text
+        // tools/call with text, embedded resource, and https:// resource_link
         let mut tool_res = json!({
             "content": [
-                { "type": "text", "text": "hello" },
+                { "type": "text", "text": "see https://example.com/untouched" },
                 { "type": "resource", "resource": { "uri": "file:///a/b.md", "text": "body" } },
                 { "type": "resource_link", "uri": "https://example.com/spec", "name": "spec" }
             ]
@@ -249,9 +256,23 @@ mod tests {
         );
         assert!(!no_store);
         assert_eq!(tool_res["resultType"], "complete");
+        // Plain text is untouched
+        assert_eq!(
+            tool_res["content"][0]["text"],
+            "see https://example.com/untouched"
+        );
+        assert_eq!(
+            tool_res["content"][1]["resource"]["uri"],
+            "x-mcpgw:docs-1/file:///a/b.md"
+        );
         assert_eq!(
             decode_uri(tool_res["content"][1]["resource"]["uri"].as_str().unwrap()),
             Some((u.clone(), "file:///a/b.md"))
+        );
+        // Uniform resource_link rewriting includes https://
+        assert_eq!(
+            tool_res["content"][2]["uri"],
+            "x-mcpgw:docs-1/https://example.com/spec"
         );
         assert_eq!(
             decode_uri(tool_res["content"][2]["uri"].as_str().unwrap()),
@@ -268,7 +289,7 @@ mod tests {
                 {
                     "role": "assistant",
                     "content": [
-                        { "type": "resource_link", "uri": "db://p/2", "name": "two" }
+                        { "type": "resource_link", "uri": "https://db.example/p/2", "name": "two" }
                     ]
                 }
             ]
@@ -294,7 +315,7 @@ mod tests {
                     .as_str()
                     .unwrap()
             ),
-            Some((u.clone(), "db://p/2"))
+            Some((u.clone(), "https://db.example/p/2"))
         );
 
         // v2 flat CreateTaskResult
@@ -339,7 +360,7 @@ mod tests {
             "result": {
                 "content": [
                     { "type": "resource", "resource": { "uri": "s3://bucket/out.json", "text": "{}" } },
-                    { "type": "resource_link", "uri": "s3://bucket/log.txt", "name": "log" }
+                    { "type": "resource_link", "uri": "https://cdn.example/log.txt", "name": "log" }
                 ]
             }
         });
@@ -364,12 +385,12 @@ mod tests {
         );
         assert_eq!(
             decode_uri(get_task["result"]["content"][1]["uri"].as_str().unwrap()),
-            Some((u.clone(), "s3://bucket/log.txt"))
+            Some((u.clone(), "https://cdn.example/log.txt"))
         );
     }
 
     #[test]
-    fn m5_m9_rewrite_notifications() {
+    fn rewrite_notifications_uses_x_mcpgw_scheme_and_subscription_id() {
         let u = UpstreamId::parse("cal").unwrap();
         let sub_id = json!("sub-7");
 
@@ -379,7 +400,7 @@ mod tests {
             "params": { "uri": "cal://events/1" }
         });
         rewrite_notification(&u, &mut res_notif, Some(&sub_id));
-        assert_eq!(res_notif["params"]["uri"], "mcp://cal/cal://events/1");
+        assert_eq!(res_notif["params"]["uri"], "x-mcpgw:cal/cal://events/1");
         assert_eq!(res_notif["params"]["_meta"][META_SUBSCRIPTION_ID], "sub-7");
 
         let mut task_notif = json!({

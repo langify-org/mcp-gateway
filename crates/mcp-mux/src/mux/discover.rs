@@ -1,24 +1,33 @@
-//! Parallel `server/discover` synthesis and stateless `2025-xx` `initialize` adapter (`M7`, `M8`, `M11`).
+//! Parallel `server/discover` synthesis and delegation to `compat2025` `initialize` adapter (§4.3, §4.4).
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
 
+use gateway_core::UpstreamId;
 use http::{Response, StatusCode};
 use serde_json::{Map, Value, json};
 use tokio::task::JoinSet;
 use tracing::warn;
 
 use crate::cache::CacheHint;
+use crate::compat2025::build_initialize_2025_response;
 use crate::protocol::{
-    ClientProtocol, META_CLIENT_CAPABILITIES, META_SERVER_INFO, MuxBody, PROTOCOL_2025_11_25,
-    SUPPORTED_VERSIONS, jsonrpc_result_response, merge_capabilities,
+    META_FAILED_UPSTREAMS, META_SERVER_INFO, MuxBody, jsonrpc_result_response, merge_capabilities,
+    supported_versions,
 };
 use crate::transport::UpstreamTransport;
 use crate::upstream::DiscoverOutcome;
 
 use super::McpMux;
 
+struct DiscoverAggregate {
+    capabilities: Value,
+    instructions: Option<String>,
+    hint: CacheHint,
+    failed_upstreams: BTreeSet<UpstreamId>,
+}
+
 impl<T: UpstreamTransport + 'static> McpMux<T> {
-    /// Aggregates `server/discover` across all configured upstreams in parallel (`M7`, `M8`, `M11`).
+    /// Aggregates `server/discover` across all configured upstreams in parallel (§4.3).
     pub(super) async fn handle_discover(
         &self,
         req_id: Value,
@@ -31,7 +40,8 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
             .cloned()
             .unwrap_or_default();
 
-        let (capabilities, instructions, hint) = self.aggregate_discover(&client_meta).await;
+        let agg = self.aggregate_discover(&client_meta).await;
+        let cfg = &self.inner.snapshot.config;
 
         let mut result = Map::new();
         result.insert(
@@ -41,118 +51,81 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
         result.insert(
             "supportedVersions".to_owned(),
             Value::Array(
-                SUPPORTED_VERSIONS
+                supported_versions(cfg.allow_legacy_2025)
                     .iter()
                     .map(|v| Value::String((*v).to_owned()))
                     .collect(),
             ),
         );
-        result.insert("capabilities".to_owned(), capabilities);
-        if let Some(instr) = instructions {
+        result.insert("capabilities".to_owned(), agg.capabilities);
+        if let Some(instr) = agg.instructions {
             result.insert("instructions".to_owned(), Value::String(instr));
         }
-        hint.apply_to_result(&mut result);
-        result.insert(
-            "_meta".to_owned(),
+        agg.hint.apply_to_result(&mut result);
+
+        let mut meta = Map::new();
+        meta.insert(
+            META_SERVER_INFO.to_owned(),
             json!({
-                META_SERVER_INFO: {
-                    "name": self.inner.config.server_info.name,
-                    "version": self.inner.config.server_info.version,
-                }
+                "name": cfg.server_info.name,
+                "version": cfg.server_info.version,
             }),
         );
+        if !agg.failed_upstreams.is_empty() {
+            meta.insert(
+                META_FAILED_UPSTREAMS.to_owned(),
+                Value::Array(
+                    agg.failed_upstreams
+                        .into_iter()
+                        .map(|u| Value::String(u.as_str().to_owned()))
+                        .collect(),
+                ),
+            );
+        }
+        result.insert("_meta".to_owned(), Value::Object(meta));
 
         jsonrpc_result_response(StatusCode::OK, &req_id, Value::Object(result), false)
     }
 
-    /// Downstream `2025-xx` stateless `initialize` adapter (`M11`).
-    ///
-    /// Never issues `Mcp-Session-Id`; forces `subscribe: false` and `listChanged: false`.
+    /// Delegates downstream `2025-xx` stateless `initialize` to `compat2025::downstream` (§4.4).
     pub(super) async fn handle_initialize_2025(
         &self,
         req_id: Value,
         params: Option<&Value>,
     ) -> Response<MuxBody> {
-        let requested_version = params
-            .and_then(Value::as_object)
-            .and_then(|p| p.get("protocolVersion"))
-            .and_then(Value::as_str);
-
-        let negotiated_version = match requested_version {
-            Some(v) if matches!(ClientProtocol::parse(v), Some(ClientProtocol::V2025(_))) => v,
-            _ => PROTOCOL_2025_11_25,
-        };
-
-        let mut client_meta = Map::new();
-        if let Some(caps) = params
-            .and_then(Value::as_object)
-            .and_then(|p| p.get("capabilities"))
-        {
-            client_meta.insert(META_CLIENT_CAPABILITIES.to_owned(), caps.clone());
-        }
-
-        let (mut capabilities, instructions, _hint) = self.aggregate_discover(&client_meta).await;
-
-        // Enforce stateless 2025-xx capability invariants: subscribe: false, listChanged: false (M11).
-        if let Some(caps_obj) = capabilities.as_object_mut() {
-            if let Some(tools) = caps_obj.get_mut("tools").and_then(Value::as_object_mut) {
-                tools.insert("listChanged".to_owned(), Value::Bool(false));
-            }
-            if let Some(prompts) = caps_obj.get_mut("prompts").and_then(Value::as_object_mut) {
-                prompts.insert("listChanged".to_owned(), Value::Bool(false));
-            }
-            let res_entry = caps_obj
-                .entry("resources".to_owned())
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Some(resources) = res_entry.as_object_mut() {
-                resources.insert("subscribe".to_owned(), Value::Bool(false));
-                resources.insert("listChanged".to_owned(), Value::Bool(false));
-            }
-        }
-
-        let mut result = Map::new();
-        result.insert(
-            "protocolVersion".to_owned(),
-            Value::String(negotiated_version.to_owned()),
-        );
-        result.insert("capabilities".to_owned(), capabilities);
-        result.insert(
-            "serverInfo".to_owned(),
-            json!({
-                "name": self.inner.config.server_info.name,
-                "version": self.inner.config.server_info.version,
-            }),
-        );
-        if let Some(instr) = instructions {
-            result.insert("instructions".to_owned(), Value::String(instr));
-        }
-
-        // Explicitly NO Mcp-Session-Id header (stateless 2025-xx adapter).
-        jsonrpc_result_response(StatusCode::OK, &req_id, Value::Object(result), false)
+        // Discover upstreams with fixed empty meta (caller-independent; Compat2025 sessions
+        // always initialize with `{}` capabilities regardless of downstream caller).
+        let agg = self.aggregate_discover(&Map::new()).await;
+        build_initialize_2025_response(
+            &req_id,
+            params,
+            &agg.capabilities,
+            agg.instructions,
+            &self.inner.snapshot.config.server_info,
+        )
     }
 
-    async fn aggregate_discover(
-        &self,
-        client_meta: &Map<String, Value>,
-    ) -> (Value, Option<String>, CacheHint) {
-        // JoinSet aborts all remaining upstream probes immediately if this request is dropped (M10).
+    async fn aggregate_discover(&self, client_meta: &Map<String, Value>) -> DiscoverAggregate {
+        // JoinSet aborts all remaining upstream probes immediately if this request is dropped.
         let mut tasks = JoinSet::new();
-        for u in &self.inner.upstreams {
-            let mgr = Arc::clone(&self.inner.manager);
+        for u in self.inner.snapshot.upstreams() {
+            let cli = self.inner.client.clone();
             let upstream = u.clone();
             let meta = client_meta.clone();
             tasks.spawn(async move {
-                let res = mgr.discover(&upstream, &meta).await;
+                let res = cli.discover(&upstream, &meta).await;
                 (upstream, res)
             });
         }
 
-        let mut results = Vec::with_capacity(self.inner.upstreams.len());
-        let mut had_failure = false;
+        let mut results = Vec::with_capacity(self.inner.snapshot.upstreams().len());
+        let mut failed_upstreams: BTreeSet<UpstreamId> = BTreeSet::new();
+        let mut had_task_failure = false;
+
         while let Some(res) = tasks.join_next().await {
             match res {
                 Ok(item) => results.push(item),
-                Err(_) => had_failure = true,
+                Err(_) => had_task_failure = true,
             }
         }
         // Sort by UpstreamId so merged capabilities and instructions are deterministic.
@@ -185,16 +158,15 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
                     hints.push(CacheHint::CONSERVATIVE);
                 }
                 Err(e) => {
-                    had_failure = true;
                     warn!(upstream = %upstream, error = %e, "upstream failed during server/discover");
+                    failed_upstreams.insert(upstream);
                 }
             }
         }
 
         let mut merged_hint = CacheHint::merge_all(hints);
-        if had_failure {
-            // Partial failure -> ttlMs = 0 so clients do not cache incomplete discovery.
-            merged_hint.ttl_ms = 0;
+        if had_task_failure || !failed_upstreams.is_empty() {
+            merged_hint = CacheHint::CONSERVATIVE;
         }
         let instructions = if instr_parts.is_empty() {
             None
@@ -202,6 +174,11 @@ impl<T: UpstreamTransport + 'static> McpMux<T> {
             Some(instr_parts.join("\n\n"))
         };
 
-        (merged_caps, instructions, merged_hint)
+        DiscoverAggregate {
+            capabilities: merged_caps,
+            instructions,
+            hint: merged_hint,
+            failed_upstreams,
+        }
     }
 }

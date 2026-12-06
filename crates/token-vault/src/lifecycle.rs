@@ -2,11 +2,11 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gateway_core::clamp_token_lifetime_secs;
 use serde::Serialize;
 
 use crate::chain::{Chain, Displaced, Grant, Issuer, StoredRecord};
-use crate::pipeline::Post;
-use crate::refined::{clamp_token_lifetime_secs, safe_mono_add};
+use crate::refined::safe_mono_add;
 use crate::secret::{Access, Pkce, Refresh, Secret, ct_eq_bytes};
 
 pub(crate) const FORCED_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
@@ -24,8 +24,17 @@ pub enum CredentialStateKind {
     Backoff,
 }
 
+/// Lifecycle failure reasons emitted by [`Slot::step`] (mapped exhaustively to
+/// `gateway_core::TransportError` in `pipeline.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LifecycleFailure {
+    NeedsLogin,
+    Backoff,
+    UpstreamUnauthorized,
+}
+
 // =============================================================================
-// Definition #1 — Total 16-Cell `lease`, 32-Cell `on_401`, 16-Cell `view_state`
+// Total 16-Cell `lease`, 32-Cell `on_401`, 16-Cell `view_state`
 // =============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -36,12 +45,42 @@ pub(crate) enum Freshness {
     Expired,
 }
 
+impl Freshness {
+    const FIRST: Self = Self::Missing;
+
+    /// Exhaustive successor over every `Freshness` variant (compiler rejects adding
+    /// a variant without updating the exhaustive proof below).
+    const fn next(self) -> Option<Self> {
+        match self {
+            Self::Missing => Some(Self::Fresh),
+            Self::Fresh => Some(Self::Stale),
+            Self::Stale => Some(Self::Expired),
+            Self::Expired => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Repair {
     Spawn,
     Join,
     Cooling,
     Impossible,
+}
+
+impl Repair {
+    const FIRST: Self = Self::Spawn;
+
+    /// Exhaustive successor over every `Repair` variant (compiler rejects adding
+    /// a variant without updating the exhaustive proof below).
+    const fn next(self) -> Option<Self> {
+        match self {
+            Self::Spawn => Some(Self::Join),
+            Self::Join => Some(Self::Cooling),
+            Self::Cooling => Some(Self::Impossible),
+            Self::Impossible => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,48 +138,72 @@ pub(crate) const fn view_state(f: Freshness, r: Repair) -> CredentialStateKind {
     }
 }
 
-// Theorems T8, T9, T10 — Compile-time exhaustive proof over all 16 `lease` + 32 `on_401` + 16 `view_state` cells.
-const _: () = {
+/// Compiler-enforced exhaustive proof over every `(Freshness, Repair)` pair (16 cells),
+/// every `(Freshness, Repair, held_cur)` triple (32 cells), and `view_state`/`lease`
+/// coherence (16 cells), driven by exhaustive `match` successors (`Freshness::next` /
+/// `Repair::next`, zero hand-maintained arrays).
+const fn prove_decision_tables() -> (usize, usize) {
     use {CredentialStateKind as CS, Freshness as F, LeaseDecision as LD, Repair as R};
-    const FS: [F; 4] = [F::Missing, F::Fresh, F::Stale, F::Expired];
-    const RS: [R; 4] = [R::Spawn, R::Join, R::Cooling, R::Impossible];
-    let mut fi = 0;
-    while fi < 4 {
-        let mut ri = 0;
-        while ri < 4 {
-            let (f, r) = (FS[fi], RS[ri]);
-            let (d, vs) = (lease(f, r), view_state(f, r));
-            if matches!(f, F::Missing | F::Expired) {
-                assert!(!matches!(d, LD::Serve | LD::ServeAndSpawn));
+
+    let mut lease_cells = 0usize;
+    let mut replay_cells = 0usize;
+    let mut cur_f = Some(F::FIRST);
+    while let Some(f) = cur_f {
+        let mut cur_r = Some(R::FIRST);
+        while let Some(r) = cur_r {
+            let d = lease(f, r);
+            let vs = view_state(f, r);
+
+            // Lease soundness: never serve a Missing or Expired grant.
+            match f {
+                F::Missing | F::Expired => assert!(!matches!(d, LD::Serve | LD::ServeAndSpawn)),
+                F::Fresh | F::Stale => {}
             }
-            if matches!(r, R::Join | R::Impossible | R::Cooling) {
-                assert!(!matches!(d, LD::ServeAndSpawn | LD::SpawnAndWait));
+            // Singleflight / repair soundness: never spawn unless Repair::Spawn.
+            match r {
+                R::Join | R::Impossible | R::Cooling => {
+                    assert!(!matches!(d, LD::ServeAndSpawn | LD::SpawnAndWait));
+                }
+                R::Spawn => {}
             }
+            // View/lease coherence: operator status agrees with lease fail states.
             assert!(matches!(vs, CS::NeedsLogin) == matches!(d, LD::NeedsLogin));
             assert!(matches!(vs, CS::Backoff) == matches!(d, LD::Backoff));
-            let mut bi = 0;
+            lease_cells += 1;
+
+            let mut bi = 0u8;
             while bi < 2 {
-                let cur = bi == 1;
-                let rd = on_401(f, r, cur);
-                if !cur && matches!(f, F::Fresh | F::Stale) {
+                let held_cur = bi == 1;
+                let rd = on_401(f, r, held_cur);
+                if !held_cur && matches!(f, F::Fresh | F::Stale) {
                     assert!(matches!(rd, ReplayDecision::RetryNow));
                 }
                 if let ReplayDecision::Then(ld) = rd {
                     assert!(!matches!(ld, LD::Serve | LD::ServeAndSpawn));
-                    if matches!(r, R::Join | R::Impossible | R::Cooling) {
-                        assert!(!matches!(ld, LD::SpawnAndWait));
+                    match r {
+                        R::Join | R::Impossible | R::Cooling => {
+                            assert!(!matches!(ld, LD::SpawnAndWait));
+                        }
+                        R::Spawn => {}
                     }
                 }
+                replay_cells += 1;
                 bi += 1;
             }
-            ri += 1;
+            cur_r = r.next();
         }
-        fi += 1;
+        cur_f = f.next();
     }
+    (lease_cells, replay_cells)
+}
+
+const _: () = {
+    let (lease_cells, replay_cells) = prove_decision_tables();
+    assert!(lease_cells == 16 && replay_cells == 32);
 };
 
 // =============================================================================
-// Definition #3 — Pure Synchronous Mealy Machine `Slot::step`
+// Pure Synchronous Mealy Machine `Slot::step`
 // =============================================================================
 
 #[derive(Debug)]
@@ -187,14 +250,14 @@ pub(crate) enum Event {
 pub(crate) enum LeaseEffect {
     Serve(Arc<Secret<Access>>, u64),
     WaitFlight,
-    Fail(Post),
+    Fail(LifecycleFailure),
 }
 
 #[derive(Debug)]
 pub(crate) enum ReplayEffect {
     RetryNow(Arc<Secret<Access>>),
     WaitFlight,
-    Fail(Post),
+    Fail(LifecycleFailure),
 }
 
 #[derive(Debug)]
@@ -296,6 +359,11 @@ impl Slot {
     }
     pub(crate) fn backoff_active(&self, now: Instant) -> bool {
         self.backoff_until.is_some_and(|u| now < u)
+    }
+    pub(crate) fn backoff_remaining_secs(&self, now: Instant) -> Option<u64> {
+        self.backoff_until
+            .filter(|&u| now < u)
+            .map(|u| u.saturating_duration_since(now).as_secs().max(1))
     }
     pub(crate) fn is_refresh_in_flight(&self) -> bool {
         self.flight.is_some() || self.pending_commits.iter().any(|c| !c.is_handshake)
@@ -474,14 +542,14 @@ impl Slot {
                     .map(|g| (Arc::clone(&g.access), g.token_gen));
                 let r = match d {
                     LeaseDecision::Serve => cur
-                        .map_or(LeaseEffect::Fail(Post::NeedsLogin), |(a, g)| {
+                        .map_or(LeaseEffect::Fail(LifecycleFailure::NeedsLogin), |(a, g)| {
                             LeaseEffect::Serve(a, g)
                         }),
                     LeaseDecision::ServeAndSpawn => {
                         if let Some(job) = self.spawn_refresh(now_m, false) {
                             eff.push(Effect::SpawnRefresh(job));
                         }
-                        cur.map_or(LeaseEffect::Fail(Post::NeedsLogin), |(a, g)| {
+                        cur.map_or(LeaseEffect::Fail(LifecycleFailure::NeedsLogin), |(a, g)| {
                             LeaseEffect::Serve(a, g)
                         })
                     }
@@ -490,11 +558,11 @@ impl Slot {
                             eff.push(Effect::SpawnRefresh(job));
                             LeaseEffect::WaitFlight
                         }
-                        None => LeaseEffect::Fail(Post::NeedsLogin),
+                        None => LeaseEffect::Fail(LifecycleFailure::NeedsLogin),
                     },
                     LeaseDecision::Join => LeaseEffect::WaitFlight,
-                    LeaseDecision::Backoff => LeaseEffect::Fail(Post::Backoff),
-                    LeaseDecision::NeedsLogin => LeaseEffect::Fail(Post::NeedsLogin),
+                    LeaseDecision::Backoff => LeaseEffect::Fail(LifecycleFailure::Backoff),
+                    LeaseDecision::NeedsLogin => LeaseEffect::Fail(LifecycleFailure::NeedsLogin),
                 };
                 eff.push(Effect::LeaseReply(r));
             }
@@ -512,7 +580,7 @@ impl Slot {
                     ReplayDecision::RetryNow => self
                         .chain
                         .grant()
-                        .map_or(ReplayEffect::Fail(Post::NeedsLogin), |g| {
+                        .map_or(ReplayEffect::Fail(LifecycleFailure::NeedsLogin), |g| {
                             ReplayEffect::RetryNow(Arc::clone(&g.access))
                         }),
                     ReplayDecision::Then(LeaseDecision::SpawnAndWait) => {
@@ -521,17 +589,19 @@ impl Slot {
                                 eff.push(Effect::SpawnRefresh(job));
                                 ReplayEffect::WaitFlight
                             }
-                            None => ReplayEffect::Fail(Post::NeedsLogin),
+                            None => ReplayEffect::Fail(LifecycleFailure::NeedsLogin),
                         }
                     }
                     ReplayDecision::Then(LeaseDecision::Join) => ReplayEffect::WaitFlight,
                     ReplayDecision::Then(LeaseDecision::Backoff) => {
-                        ReplayEffect::Fail(Post::Backoff)
+                        ReplayEffect::Fail(LifecycleFailure::Backoff)
                     }
                     ReplayDecision::Then(LeaseDecision::NeedsLogin) => {
-                        ReplayEffect::Fail(Post::NeedsLogin)
+                        ReplayEffect::Fail(LifecycleFailure::NeedsLogin)
                     }
-                    ReplayDecision::Then(_) => ReplayEffect::Fail(Post::UpstreamUnauthorized),
+                    ReplayDecision::Then(_) => {
+                        ReplayEffect::Fail(LifecycleFailure::UpstreamUnauthorized)
+                    }
                 };
                 eff.push(Effect::ReplayReply(r));
             }
@@ -686,7 +756,7 @@ impl Slot {
                 }
             }
         }
-        // Theorem T16 — Unified RFC 7009 §2.1 safety filter: never remotely revoke any token whose
+        // Unified RFC 7009 §2.1 safety filter: never remotely revoke any token whose
         // issuer shares grant scope with the live grant (prevents grant-wide self-revocation
         // across re-login, failed persist, drained stale commits, and stale-epoch orphans).
         if let Chain::Granted(live_iss, _) = &self.chain {
@@ -718,15 +788,15 @@ pub(crate) fn grant_freshness(g: &Grant, now: Instant, margin: u64) -> Freshness
 }
 
 // =============================================================================
-// Non-Destructive Flow-Bound PendingTable (Owned Exclusively by Operator)
+// Non-Destructive Flow-Bound PendingTable (Owned Exclusively by VaultAdmin)
 // =============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PendingError {
     #[error("unknown state")]
     UnknownState,
-    #[error("flow cookie mismatch")]
-    FlowCookieMismatch,
+    #[error("flow nonce mismatch")]
+    FlowNonceMismatch,
     #[error("authorization state expired")]
     Expired,
     #[error("authorization flow superseded")]
@@ -786,7 +856,7 @@ impl PendingTable {
             return Err(PendingError::Expired);
         }
         if !ct_eq_bytes(&self.0[i].flow_hash, flow) {
-            return Err(PendingError::FlowCookieMismatch);
+            return Err(PendingError::FlowNonceMismatch);
         }
         if self.0[i].birth_epoch != epoch {
             self.0.remove(i);
@@ -801,8 +871,8 @@ impl PendingTable {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-    use std::str::FromStr;
 
+    use gateway_core::UnixSecs;
     use zeroize::Zeroizing;
 
     use super::*;
@@ -813,20 +883,23 @@ mod tests {
     const TEST_MARGIN: u64 = 300;
     const TEST_LIFETIME: u64 = 1000;
 
+    #[test]
+    fn exhaustive_decision_table_proof_covers_all_cells() {
+        assert_eq!(prove_decision_tables(), (16, 32));
+    }
+
     fn test_issuer(id: u8) -> Arc<Issuer> {
         Arc::new(Issuer {
             endpoints: PinnedEndpoints {
                 issuer: Some(format!("https://idp{id}.example.com")),
-                authorization_endpoint: OutboundUrl::from_str(&format!(
+                authorization_endpoint: OutboundUrl::parse(&format!(
                     "https://idp{id}.example.com/auth"
                 ))
                 .unwrap(),
-                token_endpoint: OutboundUrl::from_str(&format!(
-                    "https://idp{id}.example.com/token"
-                ))
-                .unwrap(),
+                token_endpoint: OutboundUrl::parse(&format!("https://idp{id}.example.com/token"))
+                    .unwrap(),
                 revocation_endpoint: Some(
-                    OutboundUrl::from_str(&format!("https://idp{id}.example.com/revoke")).unwrap(),
+                    OutboundUrl::parse(&format!("https://idp{id}.example.com/revoke")).unwrap(),
                 ),
                 registration_endpoint: None,
                 iss_param_supported: true,
@@ -927,9 +1000,11 @@ mod tests {
         fn snapshot_clone(&self) -> Self {
             let clone_grant = |issuer: &Arc<Issuer>, g: &Grant| {
                 let rec = StoredRecord::from_grant(self.slot.binding, issuer, g);
-                let Chain::Granted(_, mut cloned) =
-                    rec.hydrate_chain(self.slot.binding, self.now_mono, self.now_unix)
-                else {
+                let Chain::Granted(_, mut cloned) = rec.hydrate_chain(
+                    self.slot.binding,
+                    self.now_mono,
+                    UnixSecs::new(self.now_unix),
+                ) else {
                     panic!("hydrate_chain must preserve Granted");
                 };
                 cloned.expires_mono = g.expires_mono;
@@ -1069,7 +1144,7 @@ mod tests {
                             if let Chain::Granted(live_iss, _) = &self.slot.chain {
                                 assert!(
                                     !item.issuer.same_grant_scope(live_iss),
-                                    "T16 violated: RevokeRemote item shares grant scope with live grant"
+                                    "RFC 7009 same-grant filter violated: RevokeRemote shares live grant scope"
                                 );
                             }
                             let tok = match item.token {
@@ -1083,7 +1158,7 @@ mod tests {
                             assert_ne!(
                                 self.ledger.get(&tok),
                                 Some(&TokenState::SupersededSameIssuer),
-                                "T16 violated: same-issuer superseded token {tok} sent to RFC 7009"
+                                "RFC 7009 filter violated: same-issuer superseded token {tok} sent to revoke"
                             );
                             self.ledger.insert(tok, TokenState::Revoked);
                             metrics.orphan_or_displaced_revokes += 1;
@@ -1134,7 +1209,7 @@ mod tests {
                 assert!(!d.has_grant || d.has_endpoints, "disk telescope violated");
                 assert!(
                     d.last_epoch >= self.committed_disk_epoch,
-                    "T15 violated: disk epoch {} regressed below committed {}",
+                    "epoch monotonicity violated: disk epoch {} regressed below committed {}",
                     d.last_epoch,
                     self.committed_disk_epoch
                 );
@@ -1148,7 +1223,7 @@ mod tests {
                         assert_eq!(
                             d.access_id.as_deref(),
                             Some(live_acc),
-                            "T15 violated: stale persist overwrote committed grant on disk"
+                            "epoch fence violated: stale persist overwrote committed grant on disk"
                         );
                         assert_eq!(d.issuer_id, Some(issuer_id(iss)));
                     }
@@ -1272,7 +1347,7 @@ mod tests {
         disk_key: Option<(bool, bool, bool, u8, i8)>,
     }
 
-    #[derive(Default, Debug)]
+    #[derive(Default, Debug, PartialEq, Eq)]
     struct BfsMetrics {
         states: usize,
         transitions: usize,
@@ -1505,7 +1580,7 @@ mod tests {
                         if let Some(prev) = &w.disk {
                             assert!(
                                 job.epoch >= prev.last_epoch,
-                                "T15 violated: lower-epoch write passed fence"
+                                "epoch fence violated: lower-epoch write passed fence"
                             );
                         }
                         effective_ok = true;
@@ -1691,6 +1766,21 @@ mod tests {
         acts
     }
 
+    /// Production-driving deterministic BFS over [`Slot::step`].
+    ///
+    /// Invariants mechanically checked at EVERY reachable state & transition:
+    /// 1. Singleflight refresh: `|active_flights| + |pending_refresh_commits| <= 1` and no two
+    ///    concurrent HTTP flights share an epoch or refresh token.
+    /// 2. Persist-before-publish: every served access token (`Serve` / `RetryNow`) is already
+    ///    durably persisted and matches the current epoch's disk snapshot.
+    /// 3. Token conservation & linearity: every minted token belongs to exactly one live owner
+    ///    (`Grant ⊔ http_flights ⊔ pending_commits`) OR `{Revoked, Invalidated, SupersededSameIssuer}`.
+    /// 4. Epoch-fenced monotonic disk: `(epoch, txn) <= last_written` is fenced; committed disk
+    ///    epoch never regresses; disk preserves `has_grant => has_endpoints`.
+    /// 5. RFC 7009 §2.1 same-grant-scope exit filter: `RevokeRemote` never targets any token
+    ///    whose issuer shares grant scope with the live grant.
+    /// 6. Watchdog & late same-epoch recovery: timed-out refreshes clear flights without losing
+    ///    linear refresh tokens or double-backing off on late recovery.
     #[test]
     fn bfs_exhaustive_model_check_with_token_conservation() {
         let mut metrics = BfsMetrics::default();
@@ -1717,33 +1807,19 @@ mod tests {
                 }
             }
         }
-        assert!(metrics.states >= 500, "too few states: {metrics:?}");
-        assert!(metrics.active_no_refresh > 0);
-        assert!(
-            metrics.visited_issuer2_granted > 0,
-            "BFS never reached issuer 2 granted: {metrics:?}"
-        );
-        assert!(
-            metrics.visited_refreshless_handshake_committed > 0,
-            "BFS never committed refreshless handshake: {metrics:?}"
-        );
-        assert!(metrics.watchdog_recoveries > 0);
-        assert!(
-            metrics.post_watchdog_refresh_recoveries > 0,
-            "BFS never exercised post-watchdog same-epoch refresh recovery: {metrics:?}"
-        );
-        assert!(metrics.persist_failures > 0);
-        assert!(
-            metrics.stale_persist_fenced > 0,
-            "BFS never exercised epoch-fenced stale persist rejection: {metrics:?}"
-        );
-        assert!(
-            metrics.same_issuer_silent_drops > 0,
-            "BFS never exercised same-issuer silent drop (T16): {metrics:?}"
-        );
-        assert!(metrics.orphan_or_displaced_revokes > 0);
-        assert_eq!(metrics.conservation_checks, metrics.transitions);
-        eprintln!("BFS_METRICS: {metrics:?}");
+        // Regression-detection pins for exact explored state space of production `Slot::step`.
+        assert_eq!(metrics.states, 9_937);
+        assert_eq!(metrics.transitions, 129_378);
+        assert_eq!(metrics.conservation_checks, 129_378);
+        assert_eq!(metrics.active_no_refresh, 2_208);
+        assert_eq!(metrics.visited_issuer2_granted, 288);
+        assert_eq!(metrics.visited_refreshless_handshake_committed, 1_293);
+        assert_eq!(metrics.watchdog_recoveries, 7_033);
+        assert_eq!(metrics.post_watchdog_refresh_recoveries, 3_168);
+        assert_eq!(metrics.persist_failures, 16_397);
+        assert_eq!(metrics.stale_persist_fenced, 8_205);
+        assert_eq!(metrics.same_issuer_silent_drops, 13_682);
+        assert_eq!(metrics.orphan_or_displaced_revokes, 37_052);
     }
 
     #[test]
@@ -1920,7 +1996,7 @@ mod tests {
         assert_eq!(
             tbl.take_matching("state-aaa", &[0x22; 32], 5, now)
                 .unwrap_err(),
-            PendingError::FlowCookieMismatch
+            PendingError::FlowNonceMismatch
         );
         assert_eq!(tbl.len(), 1);
         assert_eq!(
@@ -2002,7 +2078,7 @@ mod tests {
             !orphan_effs
                 .iter()
                 .any(|x| matches!(x, Effect::RevokeRemote(_))),
-            "T16: stale-epoch refresh orphan for same live grant scope MUST be silently dropped"
+            "stale-epoch refresh orphan for same live grant scope MUST be silently dropped"
         );
 
         // 2. In-flight refresh superseded by explicit Revoke -> stale orphan STILL hits RFC 7009!

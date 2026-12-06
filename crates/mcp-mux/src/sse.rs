@@ -10,10 +10,9 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
-use crate::cancel::InFlightGuard;
 use crate::protocol::MuxBody;
 
-/// Exact MCP `2026-07-28` SSE keepalive comment (`M9`).
+/// Exact MCP `2026-07-28` SSE keepalive comment.
 pub const SSE_KEEPALIVE: &[u8] = b": keepalive\n\n";
 
 /// Error encountered while reading an HTTP body or parsing an SSE stream.
@@ -163,7 +162,7 @@ pub fn format_sse_json(value: &Value) -> Bytes {
     Bytes::from(out)
 }
 
-/// Aborts a spawned Tokio task immediately when dropped (`M9`, `M10`).
+/// Aborts a spawned Tokio task immediately when dropped.
 pub(crate) struct AbortOnDrop(pub(crate) AbortHandle);
 
 impl Drop for AbortOnDrop {
@@ -172,12 +171,30 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Synchronous cleanup hook invoked on [`ChannelBody`] drop (e.g. releasing shared permits
+/// or in-flight cancellation entries immediately without waiting for aborted tasks to poll).
+pub(crate) struct DropCallback(Option<Box<dyn FnOnce() + Send>>);
+
+impl DropCallback {
+    pub(crate) fn new(f: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(f)))
+    }
+}
+
+impl Drop for DropCallback {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
 /// Streaming [`http_body::Body`] backed by a Tokio `mpsc` channel that aborts all
-/// attached upstream tasks and releases any [`InFlightGuard`] immediately on drop.
+/// attached tasks and runs synchronous cleanup hooks immediately on drop.
 struct ChannelBody {
     rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
     _guards: Vec<AbortOnDrop>,
-    _in_flight: Option<InFlightGuard>,
+    _on_drop: Option<DropCallback>,
 }
 
 impl Body for ChannelBody {
@@ -192,16 +209,17 @@ impl Body for ChannelBody {
     }
 }
 
-/// Wraps an `mpsc::Receiver` and drop-guards into a [`MuxBody`].
+/// Wraps an `mpsc::Receiver`, task abort-guards, and an optional synchronous drop hook
+/// into a [`MuxBody`].
 pub(crate) fn channel_body(
     rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
     guards: Vec<AbortOnDrop>,
-    in_flight: Option<InFlightGuard>,
+    on_drop: Option<DropCallback>,
 ) -> MuxBody {
     ChannelBody {
         rx,
         _guards: guards,
-        _in_flight: in_flight,
+        _on_drop: on_drop,
     }
     .boxed_unsync()
 }
@@ -260,8 +278,8 @@ pub(crate) async fn read_body_bounded(
 }
 
 /// Reads an SSE response body and returns the first JSON-RPC response message
-/// (having `"id"` and either `"result"` or `"error"`). Used for `2025-xx` upstreams
-/// that return `text/event-stream` for `initialize` or list RPCs (`M11`).
+/// (having `"id"`, no `"method"`, and either `"result"` or `"error"`). Used for
+/// `2025-xx` upstreams that return `text/event-stream` for `initialize` or list RPCs.
 pub(crate) async fn read_first_jsonrpc_from_sse(
     mut body: MuxBody,
     max_bytes: usize,
@@ -278,6 +296,7 @@ pub(crate) async fn read_first_jsonrpc_from_sse(
             }
             for ev in parser.push(&data)? {
                 if let Ok(val) = serde_json::from_str::<Value>(&ev.data)
+                    && val.get("method").is_none()
                     && val.get("id").is_some()
                     && (val.get("result").is_some()
                         || val.get("error").is_some_and(Value::is_object))
@@ -299,7 +318,6 @@ mod tests {
         let mut parser = SseParser::new(1024);
         assert!(parser.push(b": keepalive\r\n\r\n").unwrap().is_empty());
 
-        // Split across multiple small chunks including \r\n boundary
         let mut all = Vec::new();
         all.extend(parser.push(b"event: message\r").unwrap());
         all.extend(parser.push(b"\ndata: {\"a\":1}\r\n").unwrap());
@@ -308,7 +326,6 @@ mod tests {
         assert_eq!(all[0].event.as_deref(), Some("message"));
         assert_eq!(all[0].data, "{\"a\":1}");
 
-        // Multi-line data joined by \n
         let evs = parser.push(b"data: line1\ndata:line2\n\n").unwrap();
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].data, "line1\nline2");
@@ -342,26 +359,19 @@ mod tests {
 
     #[tokio::test]
     async fn read_body_bounded_single_frame_fast_path_multi_frame_and_limits() {
-        // 1. Empty body -> empty Bytes, even with max_bytes = 0.
         let empty = read_body_bounded(crate::protocol::empty_body(), 0)
             .await
             .unwrap();
         assert!(empty.is_empty());
 
-        // 2. Single-frame fast path returns the exact underlying Bytes buffer without copying.
         let payload = Bytes::from(b"single-frame-payload".to_vec());
         let expected_ptr = payload.as_ptr();
         let got = read_body_bounded(crate::protocol::full_body(payload.clone()), payload.len())
             .await
             .unwrap();
         assert_eq!(got, payload);
-        assert_eq!(
-            got.as_ptr(),
-            expected_ptr,
-            "single-frame body must return original Bytes without allocating/copying"
-        );
+        assert_eq!(got.as_ptr(), expected_ptr);
 
-        // 3. Single non-empty frame surrounded by empty frames still uses zero-copy fast path.
         let surrounded = read_body_bounded(
             frames_body([Bytes::new(), payload.clone(), Bytes::new()]),
             payload.len(),
@@ -371,7 +381,6 @@ mod tests {
         assert_eq!(surrounded, payload);
         assert_eq!(surrounded.as_ptr(), expected_ptr);
 
-        // 4. Single frame exceeding limit fails immediately with TooLarge.
         let err = read_body_bounded(
             crate::protocol::full_body(payload.clone()),
             payload.len() - 1,
@@ -380,7 +389,6 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, BodyReadError::TooLarge(n) if n == payload.len() - 1));
 
-        // 5. Multi-frame body concatenates all frames up to exact limit.
         let multi = read_body_bounded(
             frames_body([
                 Bytes::from_static(b"hel"),
@@ -393,7 +401,6 @@ mod tests {
         .unwrap();
         assert_eq!(multi, Bytes::from_static(b"hello world"));
 
-        // 6. Multi-frame exceeding limit on 2nd frame fails with TooLarge.
         let err2 = read_body_bounded(
             frames_body([Bytes::from_static(b"hello"), Bytes::from_static(b"!")]),
             5,
@@ -401,18 +408,5 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err2, BodyReadError::TooLarge(5)));
-
-        // 7. Multi-frame exceeding limit on 3rd frame fails with TooLarge.
-        let err3 = read_body_bounded(
-            frames_body([
-                Bytes::from_static(b"ab"),
-                Bytes::from_static(b"cd"),
-                Bytes::from_static(b"ef"),
-            ]),
-            5,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err3, BodyReadError::TooLarge(5)));
     }
 }

@@ -1,0 +1,81 @@
+# Mechanically enforce Layer 0 purity for `gateway-core`:
+# zero filesystem I/O, zero process environment access, zero networking,
+# zero process spawning/exit, zero stdio, and zero wall-clock/monotonic time.
+
+disallowed-types = [
+    # std::fs
+    { path = "std::fs::File", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::OpenOptions", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::ReadDir", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::DirEntry", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::DirBuilder", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::Metadata", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::Permissions", reason = "gateway-core must perform zero filesystem I/O" },
+    # std::io
+    { path = "std::io::Stdin", reason = "gateway-core must perform zero I/O" },
+    { path = "std::io::Stdout", reason = "gateway-core must perform zero I/O" },
+    { path = "std::io::Stderr", reason = "gateway-core must perform zero I/O" },
+    { path = "std::io::BufReader", reason = "gateway-core must perform zero I/O" },
+    { path = "std::io::BufWriter", reason = "gateway-core must perform zero I/O" },
+    { path = "std::io::Error", reason = "gateway-core must perform zero I/O" },
+    # std::net (sockets; pure IP value types Ipv4Addr/Ipv6Addr remain allowed)
+    { path = "std::net::TcpListener", reason = "gateway-core must perform zero network I/O" },
+    { path = "std::net::TcpStream", reason = "gateway-core must perform zero network I/O" },
+    { path = "std::net::UdpSocket", reason = "gateway-core must perform zero network I/O" },
+    { path = "std::os::unix::net::UnixListener", reason = "gateway-core must perform zero network I/O" },
+    { path = "std::os::unix::net::UnixStream", reason = "gateway-core must perform zero network I/O" },
+    { path = "std::os::unix::net::UnixDatagram", reason = "gateway-core must perform zero network I/O" },
+    # std::process
+    { path = "std::process::Command", reason = "gateway-core must not spawn processes" },
+    { path = "std::process::Child", reason = "gateway-core must not spawn processes" },
+    # std::time (clock values must be passed explicitly via UnixSecs)
+    { path = "std::time::SystemTime", reason = "gateway-core must not read wall-clock time; pass UnixSecs explicitly" },
+    { path = "std::time::Instant", reason = "gateway-core must not read monotonic clocks" },
+]
+
+disallowed-methods = [
+    # std::fs
+    { path = "std::fs::read", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::read_to_string", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::write", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::metadata", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::symlink_metadata", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::canonicalize", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::create_dir", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::create_dir_all", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::remove_file", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::remove_dir", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::remove_dir_all", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::rename", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::copy", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::hard_link", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::read_dir", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::read_link", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::set_permissions", reason = "gateway-core must perform zero filesystem I/O" },
+    { path = "std::fs::exists", reason = "gateway-core must perform zero filesystem I/O" },
+    # std::env
+    { path = "std::env::var", reason = "gateway-core must not read process environment; pass config explicitly" },
+    { path = "std::env::var_os", reason = "gateway-core must not read process environment; pass config explicitly" },
+    { path = "std::env::vars", reason = "gateway-core must not read process environment; pass config explicitly" },
+    { path = "std::env::vars_os", reason = "gateway-core must not read process environment; pass config explicitly" },
+    { path = "std::env::current_dir", reason = "gateway-core must not read process environment" },
+    { path = "std::env::set_current_dir", reason = "gateway-core must not mutate process environment" },
+    { path = "std::env::current_exe", reason = "gateway-core must not read process environment" },
+    { path = "std::env::args", reason = "gateway-core must not read process arguments" },
+    { path = "std::env::args_os", reason = "gateway-core must not read process arguments" },
+    { path = "std::env::temp_dir", reason = "gateway-core must not read process environment" },
+    # std::io
+    { path = "std::io::stdin", reason = "gateway-core must perform zero I/O" },
+    { path = "std::io::stdout", reason = "gateway-core must perform zero I/O" },
+    { path = "std::io::stderr", reason = "gateway-core must perform zero I/O" },
+    { path = "std::io::copy", reason = "gateway-core must perform zero I/O" },
+    # std::net
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "gateway-core must not perform DNS or network resolution" },
+    # std::process
+    { path = "std::process::exit", reason = "gateway-core must not terminate the process" },
+    { path = "std::process::abort", reason = "gateway-core must not abort the process" },
+    { path = "std::process::id", reason = "gateway-core must not query process state" },
+    # std::time
+    { path = "std::time::SystemTime::now", reason = "gateway-core must not read wall-clock time; pass UnixSecs explicitly" },
+    { path = "std::time::Instant::now", reason = "gateway-core must not read monotonic clocks" },
+]

@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 base64 = "0.23"
 bytes = "1"
+gateway-core = { path = "../gateway-core" }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
@@ -19,4 +20,6 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 tracing = "0.1"
 
 [dev-dependencies]
+boon = "0.6"
 tokio = { version = "1", features = ["full", "test-util"] }
+url = "2"

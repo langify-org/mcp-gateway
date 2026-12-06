@@ -1,11 +1,11 @@
-//! MCP `2026-07-28` and `2025-xx` HTTP header, protocol version, and `_meta` validation (`M6`, `M12`).
+//! Strict MCP `2026-07-28` and `2025-xx` HTTP header, protocol version, and `_meta` validation (§4.2, §4.4).
 
 use http::{HeaderMap, Response};
 use serde_json::Value;
 
 use crate::headers::{
     MCP_METHOD, MCP_NAME, MCP_PROTOCOL_VERSION, decode_http_header_value,
-    expected_mcp_name_from_params, method_uses_mcp_name,
+    expected_mcp_name_from_params, get_single_header, method_uses_mcp_name,
 };
 use crate::protocol::{
     ClientProtocol, META_CLIENT_CAPABILITIES, META_PROTOCOL_VERSION, MuxBody, PROTOCOL_2025_03_26,
@@ -24,8 +24,17 @@ impl<T> McpMux<T> {
         id_opt: &Option<Value>,
     ) -> Result<ClientProtocol, Response<MuxBody>> {
         let err_id = id_opt.clone().unwrap_or(Value::Null);
+        let allow_legacy = self.inner.snapshot.config.allow_legacy_2025;
 
-        let header_version = match headers.get(MCP_PROTOCOL_VERSION) {
+        // 1. Reject duplicate MCP-Protocol-Version, Mcp-Method, or Mcp-Name headers (-32020, 400).
+        let raw_version = get_single_header(headers, MCP_PROTOCOL_VERSION)
+            .map_err(|e| err_header_mismatch(err_id.clone(), e.to_string()))?;
+        let raw_method = get_single_header(headers, MCP_METHOD)
+            .map_err(|e| err_header_mismatch(err_id.clone(), e.to_string()))?;
+        let header_name_raw = get_single_header(headers, MCP_NAME)
+            .map_err(|e| err_header_mismatch(err_id.clone(), e.to_string()))?;
+
+        let header_version = match raw_version {
             Some(hv) => match hv.to_str() {
                 Ok(s) => Some(s),
                 Err(_) => {
@@ -38,7 +47,7 @@ impl<T> McpMux<T> {
             None => None,
         };
 
-        let header_method = match headers.get(MCP_METHOD) {
+        let header_method = match raw_method {
             Some(hv) => match hv.to_str() {
                 Ok(s) => Some(s),
                 Err(_) => {
@@ -51,8 +60,6 @@ impl<T> McpMux<T> {
             None => None,
         };
 
-        let header_name_raw = headers.get(MCP_NAME);
-
         let meta_obj = params
             .and_then(Value::as_object)
             .and_then(|p| p.get("_meta"))
@@ -62,7 +69,7 @@ impl<T> McpMux<T> {
             .and_then(|m| m.get(META_PROTOCOL_VERSION))
             .and_then(Value::as_str);
 
-        // Determine protocol generation and validate header/body version consistency.
+        // 2. Determine protocol generation and validate header/body version consistency.
         let client_proto = match (header_version, body_version) {
             (Some(hv), Some(bv)) => {
                 if hv != bv {
@@ -75,11 +82,13 @@ impl<T> McpMux<T> {
                 }
                 match ClientProtocol::parse(hv) {
                     Some(p) => p,
-                    None => return Err(err_unsupported_protocol_version(err_id, hv)),
+                    None => {
+                        return Err(err_unsupported_protocol_version(err_id, hv, allow_legacy));
+                    }
                 }
             }
             (Some(hv), None) => match ClientProtocol::parse(hv) {
-                None => return Err(err_unsupported_protocol_version(err_id, hv)),
+                None => return Err(err_unsupported_protocol_version(err_id, hv, allow_legacy)),
                 Some(ClientProtocol::V2026_07_28) => {
                     if id_opt.is_some() {
                         return Err(err_invalid_params(
@@ -92,7 +101,7 @@ impl<T> McpMux<T> {
                 Some(v2025) => v2025,
             },
             (None, Some(bv)) => match ClientProtocol::parse(bv) {
-                None => return Err(err_unsupported_protocol_version(err_id, bv)),
+                None => return Err(err_unsupported_protocol_version(err_id, bv, allow_legacy)),
                 Some(ClientProtocol::V2026_07_28) => {
                     return Err(err_header_mismatch(
                         err_id,
@@ -112,19 +121,32 @@ impl<T> McpMux<T> {
             }
         };
 
+        // 3. Enforce allow_legacy_2025 knob (§4.4): reject any 2025-xx request with -32022 (HTTP 400).
+        if !client_proto.is_2026() && !allow_legacy {
+            let requested = header_version
+                .or(body_version)
+                .or_else(|| {
+                    params
+                        .and_then(Value::as_object)
+                        .and_then(|p| p.get("protocolVersion"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or(client_proto.as_str());
+            return Err(err_unsupported_protocol_version(err_id, requested, false));
+        }
+
         if client_proto.is_2026() {
-            // Mcp-Method MUST match JSON-RPC method (M6).
+            // Mcp-Method MUST match JSON-RPC method.
             if header_method != Some(method) {
                 return Err(err_header_mismatch(
                     err_id,
                     format!(
-                        "Mcp-Method header ({:?}) does not match body method ({method})",
-                        header_method
+                        "Mcp-Method header ({header_method:?}) does not match body method ({method})"
                     ),
                 ));
             }
 
-            // Required _meta fields on 2026-07-28 requests (M12).
+            // Required _meta fields on 2026-07-28 requests.
             if id_opt.is_some() {
                 let Some(client_caps) = meta_obj
                     .and_then(|m| m.get(META_CLIENT_CAPABILITIES))
@@ -138,7 +160,7 @@ impl<T> McpMux<T> {
                     ));
                 };
 
-                if let Some(ref req_caps) = self.inner.config.required_client_capabilities
+                if let Some(ref req_caps) = self.inner.snapshot.config.required_client_capabilities
                     && !client_capabilities_satisfy(client_caps, req_caps)
                 {
                     return Err(err_missing_required_client_capability(
@@ -148,8 +170,8 @@ impl<T> McpMux<T> {
                 }
             }
 
-            // Mcp-Name MUST be present and match decoded body target ONLY for
-            // tools/call (params.name), prompts/get (params.name), resources/read (params.uri) (M6).
+            // Mcp-Name MUST be present, canonical Base64 if sentinel-encoded, and match body target
+            // ONLY for tools/call (params.name), prompts/get (params.name), resources/read (params.uri).
             if method_uses_mcp_name(method) {
                 let Some(expected) = expected_mcp_name_from_params(method, params) else {
                     return Err(err_invalid_params(
@@ -179,7 +201,8 @@ impl<T> McpMux<T> {
                 ));
             }
         } else {
-            // 2025-xx compat: if Mcp-Method or Mcp-Name is explicitly provided, still enforce match.
+            // 2025-xx compat: if Mcp-Method or Mcp-Name is explicitly provided, still enforce match
+            // and canonical Base64 validation.
             if let Some(hm) = header_method
                 && hm != method
             {
@@ -188,14 +211,14 @@ impl<T> McpMux<T> {
                     format!("Mcp-Method header ({hm}) does not match body method ({method})"),
                 ));
             }
-            if let Some(raw_name) = header_name_raw
-                && method_uses_mcp_name(method)
-                && let Some(expected) = expected_mcp_name_from_params(method, params)
-            {
+            if let Some(raw_name) = header_name_raw {
                 let decoded = decode_http_header_value(raw_name).map_err(|e| {
                     err_header_mismatch(err_id.clone(), format!("invalid Mcp-Name header: {e}"))
                 })?;
-                if decoded != expected {
+                if method_uses_mcp_name(method)
+                    && let Some(expected) = expected_mcp_name_from_params(method, params)
+                    && decoded != expected
+                {
                     return Err(err_header_mismatch(
                         err_id,
                         "Mcp-Name header does not match request body parameter",

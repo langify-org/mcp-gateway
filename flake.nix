@@ -65,32 +65,48 @@
                     "storage.key" = "/run/secrets/mcp-gateway/storage.key";
                     "operator.token" = "/run/secrets/mcp-gateway/operator.token";
                     "mcp_signing.key" = "/run/secrets/mcp-gateway/mcp_signing.key";
-                    "mcp_approve.token" = "/run/secrets/mcp-gateway/mcp_approve.token";
-                    "mcp_client.secret" = "/run/secrets/mcp-gateway/mcp_client.secret";
-                    "proxy_client.token" = "/run/secrets/mcp-gateway/proxy_client.token";
+                    "mcp_signing_prev.key" = "/run/secrets/mcp-gateway/mcp_signing_prev.key";
+                    "assistant.secret" = "/run/secrets/mcp-gateway/assistant.secret";
                     "static-api.token" = "/run/secrets/mcp-gateway/static-api.token";
                     "oauth-provider.client_secret" = "/run/secrets/mcp-gateway/oauth-provider.client_secret";
+                    "docs-header.secret" = "/run/secrets/mcp-gateway/docs-header.secret";
                   };
 
                   settings = {
                     server = {
                       mcp_listen = "127.0.0.1:8080";
                       ui_listen = "127.0.0.1:8092";
-                      proxy_listen = "127.0.0.1:8090";
+                      max_mcp_connections = 512;
+                      max_ui_connections = 64;
                       refresh_margin_secs = 300;
-                      pending_auth_ttl_secs = 600;
+                      upstream_oauth_ttl_secs = 600;
                       connect_timeout_secs = 10;
-                      max_concurrent_requests = 256;
+                      rpc_header_timeout_secs = 30;
+                      rpc_json_total_timeout_secs = 120;
+                      stream_idle_timeout_secs = 300;
+                      downstream_sse_write_timeout_secs = 30;
+                      max_concurrent_rpc = 256;
+                      max_concurrent_streams = 64;
                     };
 
                     storage = {
-                      key_file = "storage.key";
+                      vault_key_file = "storage.key";
                     };
 
                     ui = {
                       public_base_url = "https://admin.example.com";
                       title = "Example MCP Gateway";
                       operator_token_file = "operator.token";
+                    };
+
+                    mcp = {
+                      public_base_url = "https://mcp.example.com";
+                      signing_key_file = "mcp_signing.key";
+                      previous_signing_key_file = "mcp_signing_prev.key";
+                      tv_login_ttl_secs = 300;
+                      access_token_ttl_secs = 3600;
+                      refresh_token_ttl_secs = 2592000;
+                      max_grant_lifetime_secs = 7776000;
                     };
 
                     credentials = {
@@ -121,52 +137,51 @@
                       };
                     };
 
-                    routes = {
-                      "/static" = {
+                    upstreams = {
+                      static-svc = {
+                        url = "https://static.example.com/mcp";
                         credential = "static-api";
-                        upstream = "https://static.example.com/mcp";
+                        protocol = "2026-07-28";
                       };
-                      "/oauth/calendar" = {
+                      calendar = {
+                        url = "https://calendar.example.com/mcp";
                         credential = "oauth-provider";
-                        upstream = "https://calendar.example.com/mcp";
+                        protocol = "auto";
                       };
-                      "/dcr" = {
+                      dcr-svc = {
+                        url = "https://mcp-upstream.example.com/v1";
                         credential = "dcr-provider";
-                        upstream = "https://mcp-upstream.example.com/v1";
+                        protocol = "auto";
+                      };
+                      public-docs = {
+                        url = "https://docs.example.com/mcp";
+                        protocol = "2025-11-25";
+                        extra_header_files = {
+                          X-Docs-Token = "docs-header.secret";
+                        };
                       };
                     };
 
                     clients = {
-                      legacy = {
-                        token_file = "proxy_client.token";
-                        routes = [ "/static" ];
+                      assistant = {
+                        client_secret_file = "assistant.secret";
+                        redirect_uris = [ "https://client.example.com/oauth/callback" ];
+                        revocation_epoch = 0;
                       };
                     };
 
-                    mcp = {
-                      public_base_url = "https://mcp.example.com";
-                      signing_key_file = "mcp_signing.key";
-                      approve_token_file = "mcp_approve.token";
-                      access_token_ttl_secs = 3600;
-                      refresh_token_ttl_secs = 2592000;
-
-                      clients = {
-                        example = {
-                          client_id = "my-mcp-client";
-                          client_secret_file = "mcp_client.secret";
-                          redirect_uri_prefixes = [ "https://client.example.com/oauth/callback" ];
-                        };
-                      };
-
-                      endpoints = {
-                        default = {
-                          path = "/mcp";
-                          clients = [ "example" ];
-                          upstreams = {
-                            calendar = "/oauth/calendar";
-                            static = "/static";
-                          };
-                        };
+                    endpoints = {
+                      default = {
+                        path = "/mcp";
+                        upstreams = [
+                          "calendar"
+                          "static-svc"
+                          "public-docs"
+                        ];
+                        clients = [ "assistant" ];
+                        allow_legacy_2025 = true;
+                        max_concurrent_subscriptions = 16;
+                        max_subscriptions_per_caller = 4;
                       };
                     };
                   };

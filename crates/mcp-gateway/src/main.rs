@@ -7,15 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use mcp_gateway::config::{self, CliError};
-use mcp_gateway::{mcp_http, proxy, serve, ui};
-use oauth_server::{AuthServer, StaticBearerGate};
-use token_vault::UiPublicInfo;
+use mcp_gateway::config::{self, CliError, UiPublicSettings};
+use mcp_gateway::{mcp_http, serve, state, ui};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-
-const HTTP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
-const REFRESH_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -30,7 +25,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Start the MCP, operator UI, and optional proxy HTTP/1.1 listeners.
+    /// Start the public MCP/OAuth 2.1 and private operator UI HTTP/1.1 listeners.
     Serve {
         #[arg(short, long, env = "MCP_GATEWAY_CONFIG")]
         config: PathBuf,
@@ -62,14 +57,13 @@ async fn main() -> ExitCode {
 fn run_check(config_path: PathBuf, offline: bool) -> Result<(), CliError> {
     let cfg = config::load_config(&config_path)?;
     let summary = config::check_config(cfg, config::credentials_directory().as_deref(), offline)?;
+    for warning in &summary.warnings {
+        eprintln!("warning: {warning}");
+    }
     let mode = if offline { "offline" } else { "online" };
     println!(
-        "ok ({mode}): {} credentials, {} routes, {} mcp_clients, {} mcp_endpoints, {} proxy_clients",
-        summary.credentials,
-        summary.routes,
-        summary.mcp_clients,
-        summary.mcp_endpoints,
-        summary.proxy_clients,
+        "ok ({mode}): {} credentials, {} upstreams, {} clients, {} endpoints",
+        summary.credentials, summary.upstreams, summary.clients, summary.endpoints,
     );
     Ok(())
 }
@@ -89,20 +83,22 @@ fn spawn_server(
     listener: TcpListener,
     router: axum::Router,
     rx: watch::Receiver<bool>,
+    header_read_timeout: Duration,
+    max_connections: usize,
 ) -> ServerTask {
     tokio::spawn(serve::serve(
         listener,
         router,
         rx,
-        serve::HEADER_READ_TIMEOUT,
+        header_read_timeout,
+        max_connections,
     ))
 }
 
 fn warn_about_exposure(
     mcp_listen: SocketAddr,
     ui_listen: SocketAddr,
-    proxy_listen: Option<SocketAddr>,
-    ui: &UiPublicInfo,
+    ui: &UiPublicSettings,
     mcp_base_path: &str,
 ) {
     if mcp_listen.ip().is_unspecified() {
@@ -122,15 +118,7 @@ fn warn_about_exposure(
             "operator UI listens on a non-loopback address over plain HTTP; sit behind a TLS-terminating reverse proxy"
         );
     }
-    if let Some(proxy) = proxy_listen
-        && proxy.ip().is_unspecified()
-    {
-        tracing::warn!(
-            %proxy,
-            "proxy listener binds every interface over plain HTTP; restrict via loopback, private overlay, or firewall"
-        );
-    }
-    if !ui.public_base_url.base_path().is_empty() {
+    if !ui.public_base_url.base_path_prefix().is_empty() {
         tracing::warn!(
             public_base_url = %ui.public_base_url,
             "operator UI is mounted under a subpath; prefer a dedicated hostname"
@@ -151,115 +139,92 @@ async fn run_serve(config_path: PathBuf) -> Result<(), CliError> {
 
     let cfg = config::load_config(&config_path)?;
     let creds_dir = config::credentials_directory();
-    let (parts, _summary) = cfg.into_validated_parts(creds_dir.as_deref())?;
-
-    let (mcp_listen, ui_listen, proxy_listen) = (
-        parts.server.mcp_listen,
-        parts.server.ui_listen,
-        parts.server.proxy_listen,
-    );
-
-    let (vault_client, operator, shutdown_handle) =
-        token_vault::open(parts.vault, creds_dir.as_deref())?;
-    let auth_server = Arc::new(AuthServer::open(parts.oauth, creds_dir.as_deref())?);
-    let static_gate = match parts.static_gate {
-        Some(gate_spec) => Some(Arc::new(StaticBearerGate::open(
-            gate_spec,
-            &parts.static_routes,
-            creds_dir.as_deref(),
-        )?)),
-        None => None,
-    };
-
-    let ui_cfg = operator.ui_config().clone();
-    if ui_cfg.is_unauthenticated {
-        tracing::warn!(
-            ui_listen = %ui_listen,
-            "UI authentication is DISABLED (allow_unauthenticated = true); loopback-only"
-        );
+    let (parts, summary) = cfg.into_validated_parts(creds_dir.as_deref())?;
+    for w in &summary.warnings {
+        tracing::warn!(code = w.code, "{}", w.message);
     }
+    for w in config::collect_secret_permission_warnings(&parts, creds_dir.as_deref()) {
+        tracing::warn!(code = w.code, "{}", w.message);
+    }
+
+    let (snapshot, runtime, shutdown_handle) =
+        state::open_gateway(parts, creds_dir.as_deref(), state::unix_now())?;
+
+    let mcp_listen = snapshot.server.mcp_listen;
+    let ui_listen = snapshot.server.ui_listen;
+    let header_timeout = Duration::from_secs(snapshot.server.header_read_timeout_secs);
+    let drain_timeout = Duration::from_secs(snapshot.server.graceful_shutdown_secs);
+    let max_mcp_conns = snapshot.server.max_mcp_connections;
+    let max_ui_conns = snapshot.server.max_ui_connections;
+
     warn_about_exposure(
         mcp_listen,
         ui_listen,
-        proxy_listen,
-        &ui_cfg,
-        auth_server.public_base_url().base_path(),
+        &snapshot.ui,
+        snapshot.auth_config.public_base_url().base_path_prefix(),
     );
 
     let mcp_listener = bind(mcp_listen, "MCP").await?;
     let ui_listener = bind(ui_listen, "UI").await?;
-    let proxy_listener = match proxy_listen {
-        Some(addr) => Some(bind(addr, "proxy").await?),
-        None => None,
-    };
 
     tracing::info!(
         mcp_listen = %mcp_listen,
         ui_listen = %ui_listen,
-        proxy_listen = ?proxy_listen,
-        mcp_public_base_url = %auth_server.issuer(),
-        ui_public_base_url = %ui_cfg.public_base_url,
+        max_mcp_connections = max_mcp_conns,
+        max_ui_connections = max_ui_conns,
+        mcp_public_base_url = %snapshot.auth_config.issuer(),
+        ui_public_base_url = %snapshot.ui.public_base_url,
         "mcp-gateway listening"
     );
 
     let (tx, _) = watch::channel(false);
 
-    // Strict listener separation:
-    // - mcp_listen:   AuthServer + McpMux<VaultTransport>
-    // - ui_listen:    Operator only
-    // - proxy_listen: VaultClient + StaticBearerGate (optional)
-    let mcp_router = mcp_http::router(
-        Arc::clone(&auth_server),
-        vault_client.clone(),
-        parts.endpoint_upstreams,
-        parts.mcp_http,
+    // Strict listener separation with independent accept-loop connection semaphores (§6.2):
+    // - mcp_listen: OAuth 2.1 AS + TV-Login + capability-gated EndpointTable<Arc<McpMux>>
+    // - ui_listen:  OperatorProof-gated TV-Login approval + Guarded<VaultAdmin, OperatorProof>
+    let mcp_router = mcp_http::router(Arc::clone(&snapshot), Arc::clone(&runtime));
+    let ui_router = ui::router(Arc::clone(&snapshot), Arc::clone(&runtime));
+
+    let mut mcp_task = spawn_server(
+        mcp_listener,
+        mcp_router,
+        tx.subscribe(),
+        header_timeout,
+        max_mcp_conns,
     );
-    let mut mcp_task = spawn_server(mcp_listener, mcp_router, tx.subscribe());
-    let mut ui_task = spawn_server(ui_listener, ui::router(operator), tx.subscribe());
-    let mut proxy_task = match (proxy_listener, static_gate) {
-        (Some(listener), Some(gate)) => Some(spawn_server(
-            listener,
-            proxy::router(vault_client, gate, parts.proxy_route_prefixes),
-            tx.subscribe(),
-        )),
-        _ => None,
-    };
+    let mut ui_task = spawn_server(
+        ui_listener,
+        ui_router,
+        tx.subscribe(),
+        header_timeout,
+        max_ui_conns,
+    );
 
     let outcome = tokio::select! {
         () = shutdown_signal() => {
-            tracing::info!("shutdown signal received; draining HTTP listeners");
+            tracing::info!("shutdown signal received; closing active streams and draining HTTP listeners");
+            runtime.trigger_shutdown();
             let _ = tx.send(true);
             let drain = async {
                 let (m, u) = tokio::join!(mcp_task, ui_task);
                 log_server_result("mcp", m);
                 log_server_result("ui", u);
-                if let Some(p) = proxy_task {
-                    log_server_result("proxy", p.await);
-                }
             };
-            if tokio::time::timeout(HTTP_SHUTDOWN_TIMEOUT, drain).await.is_err() {
-                tracing::warn!(timeout_secs = HTTP_SHUTDOWN_TIMEOUT.as_secs(), "HTTP shutdown timed out");
+            if tokio::time::timeout(drain_timeout, drain).await.is_err() {
+                tracing::warn!(timeout_secs = drain_timeout.as_secs(), "HTTP shutdown timed out");
             }
             Ok(())
         }
         res = &mut mcp_task => {
-            abort_remaining(&tx, Some(ui_task), proxy_task, "mcp", res).await
+            abort_remaining(&runtime, &tx, ui_task, "mcp", res, drain_timeout).await
         }
         res = &mut ui_task => {
-            abort_remaining(&tx, Some(mcp_task), proxy_task, "ui", res).await
-        }
-        res = async {
-            match proxy_task.as_mut() {
-                Some(task) => task.await,
-                None => std::future::pending().await,
-            }
-        } => {
-            abort_remaining(&tx, Some(mcp_task), Some(ui_task), "proxy", res).await
+            abort_remaining(&runtime, &tx, mcp_task, "ui", res, drain_timeout).await
         }
     };
 
-    tracing::info!("draining in-flight token refresh tasks");
-    shutdown_handle.drain(REFRESH_DRAIN_TIMEOUT).await;
+    tracing::info!("draining in-flight token vault refresh tasks");
+    shutdown_handle.drain(drain_timeout).await;
     outcome
 }
 
@@ -273,22 +238,16 @@ fn log_server_result(name: &'static str, res: Result<std::io::Result<()>, tokio:
 }
 
 async fn abort_remaining(
+    runtime: &state::GatewayRuntimeState,
     tx: &watch::Sender<bool>,
-    other_a: Option<ServerTask>,
-    other_b: Option<ServerTask>,
+    other: ServerTask,
     server: &'static str,
     res: Result<std::io::Result<()>, tokio::task::JoinError>,
+    drain_timeout: Duration,
 ) -> Result<(), CliError> {
+    runtime.trigger_shutdown();
     let _ = tx.send(true);
-    let drain = async {
-        if let Some(t) = other_a {
-            let _ = t.await;
-        }
-        if let Some(t) = other_b {
-            let _ = t.await;
-        }
-    };
-    let _ = tokio::time::timeout(HTTP_SHUTDOWN_TIMEOUT, drain).await;
+    let _ = tokio::time::timeout(drain_timeout, other).await;
     let detail = match res {
         Ok(Ok(())) => "stopped unexpectedly".into(),
         Ok(Err(e)) => e.to_string(),

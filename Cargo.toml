@@ -1,7 +1,8 @@
 [workspace]
 members = [
+    "crates/gateway-core",
     "crates/token-vault",
-    "crates/oauth-server",
+    "crates/gateway-auth",
     "crates/mcp-mux",
     "crates/mcp-gateway",
 ]

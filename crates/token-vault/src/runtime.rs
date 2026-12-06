@@ -1,15 +1,22 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use gateway_core::{
+    CleanPath, Guarded, Parsed, PublicBaseUrl, TransportError, UnixSecs, UpstreamId,
+};
+use http::StatusCode;
 use http::header::{HeaderName, HeaderValue};
-use http::{Request, Response, StatusCode};
 use http_body::Body;
 use http_body_util::{BodyExt, Limited};
 use serde::Serialize;
+use subtle::ConstantTimeEq;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use zeroize::Zeroizing;
 
@@ -17,8 +24,9 @@ use crate::chain::{
     Chain, Displaced, EndpointsSummary, Issuer, PinnedEndpoints, VaultOpenError, VaultStore,
 };
 use crate::lifecycle::{
-    CredentialStateKind, Effect, Event, HandshakeResult, LeaseEffect, MAX_PENDING_GLOBAL,
-    PendingEntry, PendingError, PendingTable, RefreshHttpOutcome, RefreshJob, ReplayEffect, Slot,
+    CredentialStateKind, Effect, Event, HandshakeResult, LeaseEffect, LifecycleFailure,
+    MAX_PENDING_GLOBAL, PendingEntry, PendingError, PendingTable, RefreshHttpOutcome, RefreshJob,
+    ReplayEffect, Slot,
 };
 use crate::oauth::{
     self, AuthorizeUrlParams, CallbackParseError, ExchangeCodeParams, OAuthError,
@@ -26,26 +34,30 @@ use crate::oauth::{
 };
 use crate::outbound::{OutboundClient, OutboundError, UpstreamAuthRef};
 use crate::pipeline::{
-    Armed, Post, Req, RouteEntry, RouteTable, VaultBody, finalize_upstream_response, full_body,
+    Armed, EffectiveTimeouts, OutboundRequest, OutboundResponse, Post, Req, ResponseTimeoutPolicy,
+    UpstreamEntry, UpstreamTable, VaultBody, finalize_upstream_response, full_body,
 };
-use crate::refined::{CleanPath, CredentialId, PublicBaseUrl, RoutePrefix};
+use crate::refined::CredentialId;
 use crate::secret::{
-    Access, AuthGate, ExposeWitness, OAuthClient, OperatorVerifier, Secret, SecretError, Static,
-    hex_decode_32, hmac_sha256, random_bytes, random_urlsafe,
+    Access, OAuthClient, Secret, SecretError, Static, hex_decode_32, hmac_sha256, random_key_bytes,
+    random_urlsafe,
 };
 use crate::spec::{
-    ConfigError, CredentialSpec, EndpointMode, InjectAs, Loaded, OAuthCommon, Parsed, Spec,
+    ConfigError, CredentialSpec, EndpointMode, InjectAs, Loaded, OAuthCommon, VaultSpec,
 };
-use crate::time::{format_unix_rfc3339, unix_now};
+use crate::time::unix_now;
 
 const REPLAY_MAX_BYTES: u64 = 65_536;
 const WATCH_TIMEOUT: Duration = Duration::from_secs(35);
+const FLOW_NONCE_ENCODED_LEN: usize = 43;
 
 /// `tracing` target of the audit trail: one `INFO` event per forwarded request and per
-/// operator action. Events carry route/credential names, queryless paths, and outcomes —
-/// never tokens, header values, query strings, or bodies.
+/// admin action. Events carry upstream/credential IDs and outcomes — never tokens,
+/// header values, query strings, or bodies.
 pub const AUDIT_TARGET: &str = "token_vault::audit";
 
+/// Parses a 64-character hexadecimal endpoints fingerprint (returned in [`BeginOutcome::Confirm`]).
+#[must_use]
 pub fn parse_endpoints_fingerprint_hex(hex: &str) -> Option<[u8; 32]> {
     hex_decode_32(hex).ok()
 }
@@ -63,6 +75,7 @@ pub enum OpenError {
     #[error("secret initialization failed: {0}")]
     Secret(String),
 }
+
 impl From<VaultOpenError> for OpenError {
     fn from(e: VaultOpenError) -> Self {
         match e {
@@ -74,27 +87,97 @@ impl From<VaultOpenError> for OpenError {
         }
     }
 }
+
 impl From<OutboundError> for OpenError {
     fn from(e: OutboundError) -> Self {
         Self::Outbound(e.to_string())
     }
 }
+
 impl From<SecretError> for OpenError {
     fn from(e: SecretError) -> Self {
         Self::Secret(e.to_string())
     }
 }
 
+/// Error decoding an opaque [`FlowNonce`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum LoginError {
-    #[error("UI is in unauthenticated mode")]
-    UnauthenticatedMode,
-    #[error("invalid operator token")]
-    InvalidToken,
+pub enum FlowNonceError {
+    #[error("invalid flow nonce (expected canonical 43-char base64url encoding of 32 bytes)")]
+    InvalidFormat,
+}
+
+/// Opaque 256-bit CSPRNG token binding an upstream OAuth connect initiation
+/// ([`VaultAdmin::begin_connect`]) to its callback completion ([`VaultAdmin::finish_connect`]).
+///
+/// Layer 2 (`mcp-gateway`) stores [`FlowNonce::encode`] in an `HttpOnly` cookie
+/// (`__Host-mcpgw_oauth_flow` / `mcpgw_oauth_flow`) and reconstructs it with
+/// [`FlowNonce::decode`]; `token-vault` itself has zero cookie logic.
+///
+/// `!Clone`, zeroized on drop, redacted in `Debug`, and compared in constant time.
+pub struct FlowNonce(Zeroizing<[u8; 32]>);
+
+impl FlowNonce {
+    pub(crate) fn generate() -> Result<Self, SecretError> {
+        Ok(Self(random_key_bytes::<32>()?))
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Encodes the 256-bit nonce as a canonical 43-character unpadded URL-safe Base64 string.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.0.as_slice())
+    }
+
+    /// Strictly decodes a canonical 43-character unpadded URL-safe Base64 string into a [`FlowNonce`].
+    pub fn decode(raw: &str) -> Result<Self, FlowNonceError> {
+        if raw.len() != FLOW_NONCE_ENCODED_LEN {
+            return Err(FlowNonceError::InvalidFormat);
+        }
+        let decoded = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(raw)
+                .map_err(|_| FlowNonceError::InvalidFormat)?,
+        );
+        if decoded.len() != 32 {
+            return Err(FlowNonceError::InvalidFormat);
+        }
+        let mut buf = Zeroizing::new([0u8; 32]);
+        buf.copy_from_slice(&decoded);
+        if URL_SAFE_NO_PAD.encode(buf.as_slice()) != raw {
+            return Err(FlowNonceError::InvalidFormat);
+        }
+        Ok(Self(buf))
+    }
+}
+
+impl PartialEq for FlowNonce {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ct_eq(&*other.0).into()
+    }
+}
+
+impl Eq for FlowNonce {}
+
+impl fmt::Debug for FlowNonce {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FlowNonce([redacted])")
+    }
+}
+
+impl FromStr for FlowNonce {
+    type Err = FlowNonceError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::decode(s)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum OperatorError {
+pub enum VaultAdminError {
     #[error("unknown credential `{0}`")]
     UnknownCredential(CredentialId),
     #[error("credential `{0}` is static")]
@@ -116,12 +199,14 @@ pub enum OperatorError {
     #[error("entropy error: {0}")]
     Entropy(String),
 }
-impl From<OAuthError> for OperatorError {
+
+impl From<OAuthError> for VaultAdminError {
     fn from(e: OAuthError) -> Self {
         Self::OAuth(e.to_string())
     }
 }
-impl From<CallbackParseError> for OperatorError {
+
+impl From<CallbackParseError> for VaultAdminError {
     fn from(e: CallbackParseError) -> Self {
         match e {
             CallbackParseError::Invalid(m) => Self::InvalidCallback(m),
@@ -129,7 +214,8 @@ impl From<CallbackParseError> for OperatorError {
         }
     }
 }
-impl From<PendingError> for OperatorError {
+
+impl From<PendingError> for VaultAdminError {
     fn from(e: PendingError) -> Self {
         match e {
             PendingError::StaleEpoch => Self::StaleFlow,
@@ -138,37 +224,11 @@ impl From<PendingError> for OperatorError {
     }
 }
 
-/// Unforgeable proof of authenticated operator access (private constructor, `!Clone`).
-#[derive(Debug)]
-pub struct SessionProof(());
-
-/// Opaque flow-cookie binding token (never exposes raw HMAC bytes publicly).
-#[derive(Clone)]
-pub struct FlowBinding([u8; 32]);
-impl fmt::Debug for FlowBinding {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("FlowBinding([redacted])")
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UiPublicInfo {
-    pub title: String,
-    pub public_base_url: PublicBaseUrl,
-    pub is_https: bool,
-    pub is_unauthenticated: bool,
-    pub flow_cookie_name: &'static str,
-    pub session_cookie_name: &'static str,
-    /// `Path` attribute of both cookies: `/`, or the `public_base_url` subpath so that other
-    /// applications sharing the origin do not receive them.
-    pub cookie_path: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CredentialStatus {
     pub id: CredentialId,
     pub kind: &'static str,
-    pub routes: Vec<RoutePrefix>,
+    pub upstreams: Vec<UpstreamId>,
     pub state: CredentialStateKind,
     pub expires_at: Option<String>,
     pub has_refresh_token: bool,
@@ -181,10 +241,11 @@ pub struct CredentialStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatusReport {
+    pub admin_epoch: u64,
     pub credentials: Vec<CredentialStatus>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum BeginOutcome {
     Confirm {
         endpoints: EndpointsSummary,
@@ -193,6 +254,7 @@ pub enum BeginOutcome {
     },
     Redirect {
         authorize_url: String,
+        flow_nonce: FlowNonce,
         manual_paste_redirect_uri: Option<String>,
     },
 }
@@ -205,6 +267,7 @@ struct StaticCred {
     secret: Secret<Static>,
     inject: InjectAs,
 }
+
 enum ClientKind {
     Static(String, Option<Secret<OAuthClient>>),
     Dcr(String),
@@ -219,14 +282,15 @@ struct SlotHandle {
     client: ClientKind,
     redir: String,
     manual_paste: bool,
-    routes: Vec<RoutePrefix>,
+    upstreams: Vec<UpstreamId>,
 }
+
 impl SlotHandle {
     fn lock(&self) -> MutexGuard<'_, Slot> {
         self.slot.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn step(&self, ev: Event) -> Vec<Effect> {
-        self.lock().step(Instant::now(), unix_now(), ev)
+        self.lock().step(Instant::now(), unix_now().as_u64(), ev)
     }
     fn notify(&self) {
         self.watch_tx.send_modify(|v| *v = v.wrapping_add(1));
@@ -257,6 +321,7 @@ struct RefreshTracker {
     in_flight: AtomicUsize,
     drained: Notify,
 }
+
 impl RefreshTracker {
     fn track(self: &Arc<Self>) -> InFlightGuard {
         self.in_flight.fetch_add(1, Ordering::AcqRel);
@@ -281,6 +346,7 @@ struct RefreshGuard {
     epoch: u64,
     disarmed: bool,
 }
+
 impl Drop for RefreshGuard {
     fn drop(&mut self) {
         if !self.disarmed {
@@ -298,6 +364,7 @@ struct RefreshSink {
     outbound: OutboundClient,
     tracker: Arc<RefreshTracker>,
 }
+
 impl RefreshSink {
     fn spawn(&self, slot: Arc<SlotHandle>, job: RefreshJob) {
         let (vault, out) = (self.vault.clone(), self.outbound.clone());
@@ -404,11 +471,12 @@ async fn interpret_effects(
 }
 
 // =============================================================================
-// Public Disjoint Handles: `ShutdownHandle`, `VaultClient`, `Operator`
+// Public Disjoint Handles: `ShutdownHandle`, `VaultClient`, `VaultAdmin` (!Clone)
 // =============================================================================
 
 #[derive(Clone)]
 pub struct ShutdownHandle(Arc<RefreshTracker>);
+
 impl ShutdownHandle {
     pub async fn drain(&self, timeout: Duration) {
         let dl = tokio::time::Instant::now() + timeout;
@@ -424,21 +492,88 @@ impl ShutdownHandle {
     }
 }
 
-/// Outbound authenticated HTTP/SSE forwarding handle.
+/// Outbound HTTP/SSE transport handle keyed by global [`UpstreamId`].
 ///
-/// Knows zero about downstream clients, OAuth servers, MCP, or operator UI state.
-/// Never emits HTTP `401` (upstream `401` is mapped to `502` after at most one replay).
+/// Supports authenticated (OAuth 2.1 or static) and unauthenticated (`credential = None`)
+/// upstreams with separate [`rpc_permits`](Self::send_rpc) and
+/// [`stream_permits`](Self::open_stream) concurrency pools and typed
+/// [`gateway_core::TransportError`] returns (never emits HTTP `401` or synthetic JSON errors).
 #[derive(Clone)]
 pub struct VaultClient(Arc<VaultClientInner>);
 
 struct VaultClientInner {
-    routes: RouteTable,
+    upstreams: UpstreamTable,
     static_creds: BTreeMap<CredentialId, StaticCred>,
     slots: BTreeMap<CredentialId, Arc<SlotHandle>>,
     outbound: OutboundClient,
-    concurrency: Arc<Semaphore>,
+    rpc_permits: Arc<Semaphore>,
+    stream_permits: Arc<Semaphore>,
     margin: u64,
     refresher: Arc<RefreshSink>,
+    admin_epoch: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for VaultClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultClient")
+            .field("upstreams", &self.0.upstreams.ids())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DispatchPool {
+    Rpc,
+    Stream { idle_timeout: Option<Duration> },
+}
+
+fn map_outbound_err(err: OutboundError, upstream: UpstreamId) -> TransportError {
+    match err {
+        OutboundError::ConnectTimeout => {
+            Post::ConnectTimeout.into_transport_error(upstream, None, None)
+        }
+        OutboundError::HeaderTimeout | OutboundError::Timeout => {
+            Post::HeaderTimeout.into_transport_error(upstream, None, None)
+        }
+        OutboundError::InvalidAuthHeader => Post::Protocol.into_transport_error(
+            upstream,
+            None,
+            Some("invalid upstream auth header".to_owned()),
+        ),
+        OutboundError::Build(msg) => Post::Protocol.into_transport_error(upstream, None, Some(msg)),
+        OutboundError::Request(e) => {
+            Post::UpstreamUnreachable.into_transport_error(upstream, None, Some(e.to_string()))
+        }
+        OutboundError::Body(e) => {
+            Post::UpstreamUnreachable.into_transport_error(upstream, None, Some(e.to_string()))
+        }
+        OutboundError::ResponseTooLarge(n) => Post::Protocol.into_transport_error(
+            upstream,
+            None,
+            Some(format!("response exceeded {n} bytes")),
+        ),
+        OutboundError::HttpStatus(st) => Post::Protocol.into_transport_error(
+            upstream,
+            None,
+            Some(format!("unexpected HTTP {st}")),
+        ),
+        OutboundError::Json(e) => {
+            Post::Protocol.into_transport_error(upstream, None, Some(e.to_string()))
+        }
+    }
+}
+
+fn map_lifecycle_failure(
+    slot: &SlotHandle,
+    fail: LifecycleFailure,
+    upstream: UpstreamId,
+) -> TransportError {
+    let post = Post::from(fail);
+    let retry_after = match fail {
+        LifecycleFailure::Backoff => slot.lock().backoff_remaining_secs(Instant::now()),
+        LifecycleFailure::NeedsLogin | LifecycleFailure::UpstreamUnauthorized => None,
+    };
+    post.into_transport_error(upstream, retry_after, None)
 }
 
 impl VaultClient {
@@ -450,87 +585,156 @@ impl VaultClient {
         }
     }
 
-    /// Matches a validated incoming path against registered routes (longest-prefix first),
-    /// returning the matched `&RoutePrefix` and the stripped relative `CleanPath` remainder
-    /// (preserving trailing slashes, e.g. `/svc/` vs `/svc`).
-    pub fn match_route(&self, path: &CleanPath) -> Option<(&RoutePrefix, CleanPath)> {
-        self.0
-            .routes
-            .match_path(path)
-            .map(|(entry, rem)| (&entry.prefix, rem))
+    /// Returns `true` if `upstream` is configured in this vault.
+    #[must_use]
+    pub fn has_upstream(&self, upstream: &UpstreamId) -> bool {
+        self.0.upstreams.contains(upstream)
     }
 
-    /// Sends `req` to the registered `route`, interpreting `req.uri().path()` as a sub-path
-    /// appended to `route.upstream` (e.g. `"/"` targets `route.upstream` verbatim).
+    /// Returns all configured [`UpstreamId`]s in deterministic sorted order.
+    #[must_use]
+    pub fn upstreams(&self) -> Vec<UpstreamId> {
+        self.0.upstreams.ids()
+    }
+
+    /// Returns the current persisted vault `admin_epoch` (read-only bootstrap helper so
+    /// Layer 2 can initialize `gateway-auth` session verification at startup without
+    /// requiring an `OperatorProof`). Mutating `admin_epoch` requires
+    /// `Guarded<VaultAdmin, P>::access(&proof).bump_admin_epoch()`.
+    #[must_use]
+    pub fn current_admin_epoch(&self) -> u64 {
+        self.0.admin_epoch.load(Ordering::Acquire)
+    }
+
+    /// Sends an RPC request using the dedicated `rpc_permits` pool.
     ///
-    /// Performs `CleanPath` validation, inbound/response header sanitization, upstream
-    /// credential injection (`set_sensitive(true)`), bounded 1× reactive `401` replay, and
-    /// `PermitBody` concurrency accounting.
-    pub async fn send(&self, route: &RoutePrefix, req: Request<VaultBody>) -> Response<VaultBody> {
-        self.send_inner(route, None, req).await
+    /// - Enforces `connect_timeout` and `rpc_header_timeout` (with optional per-upstream override).
+    /// - If the upstream responds with `Content-Type: text/event-stream`, switches body reading
+    ///   to `stream_idle_timeout` and lifts `rpc_json_total_timeout` so long-running SSE
+    ///   `tools/call` progress streams are not prematurely aborted.
+    /// - Otherwise enforces both `rpc_json_total_timeout` and `stream_idle_timeout`.
+    pub async fn send_rpc(
+        &self,
+        upstream: &UpstreamId,
+        req: OutboundRequest,
+    ) -> Result<OutboundResponse, TransportError> {
+        self.send_inner(upstream, req, DispatchPool::Rpc).await
     }
 
-    /// Companion to [`VaultClient::match_route`] for raw HTTP proxies that already parsed
-    /// and stripped a `CleanPath` remainder (preserving `/prefix/` trailing slashes).
-    pub async fn send_path(
+    /// Opens a long-lived upstream stream (e.g. `subscriptions/listen`) using the dedicated
+    /// `stream_permits` pool (isolated from `rpc_permits`).
+    ///
+    /// Enforces `connect_timeout` and `rpc_header_timeout`, and does **not** enforce total or
+    /// idle timeouts so quiet subscription streams stay alive until closed or dropped.
+    pub async fn open_stream(
         &self,
-        route: &RoutePrefix,
-        sub_path: CleanPath,
-        req: Request<VaultBody>,
-    ) -> Response<VaultBody> {
-        self.send_inner(route, Some(sub_path), req).await
+        upstream: &UpstreamId,
+        req: OutboundRequest,
+    ) -> Result<OutboundResponse, TransportError> {
+        self.open_stream_with_idle_timeout(upstream, req, None)
+            .await
+    }
+
+    /// Like [`VaultClient::open_stream`], with an optional per-call idle timeout.
+    pub async fn open_stream_with_idle_timeout(
+        &self,
+        upstream: &UpstreamId,
+        req: OutboundRequest,
+        idle_timeout: Option<Duration>,
+    ) -> Result<OutboundResponse, TransportError> {
+        self.send_inner(upstream, req, DispatchPool::Stream { idle_timeout })
+            .await
     }
 
     async fn send_inner(
         &self,
-        route: &RoutePrefix,
-        pre_parsed: Option<CleanPath>,
-        req: Request<VaultBody>,
-    ) -> Response<VaultBody> {
-        let Ok(permit) = Arc::clone(&self.0.concurrency).try_acquire_owned() else {
-            return Post::Busy.into_response();
+        upstream: &UpstreamId,
+        req: OutboundRequest,
+        pool: DispatchPool,
+    ) -> Result<OutboundResponse, TransportError> {
+        let sem = match pool {
+            DispatchPool::Rpc => Arc::clone(&self.0.rpc_permits),
+            DispatchPool::Stream { .. } => Arc::clone(&self.0.stream_permits),
         };
+        let Ok(permit) = sem.try_acquire_owned() else {
+            return Err(Post::Overloaded.into_transport_error(upstream.clone(), None, None));
+        };
+
         let started = Instant::now();
-        let method = req.method().clone();
-        let path = pre_parsed
-            .as_ref()
-            .map_or_else(|| req.uri().path().to_owned(), CleanPath::to_url_path);
-        let (entry, resp) = match Req::from_http(req).sanitize() {
-            Err(pre) => (None, pre.into_response()),
-            Ok(sanitized) => match sanitized.route(route, &self.0.routes, pre_parsed) {
-                Err(pre) => (None, pre.into_response()),
-                Ok(routed) => match routed.arm() {
-                    Err(post) => (None, post.into_response()),
-                    Ok(armed) => {
-                        let entry = armed.route;
-                        let resp = self.forward_armed(armed, permit).await;
-                        (Some(entry), resp.unwrap_or_else(Post::into_response))
-                    }
-                },
-            },
+        let request_started = tokio::time::Instant::now();
+        let method = req.method.clone();
+        let pool_name = match pool {
+            DispatchPool::Rpc => "rpc",
+            DispatchPool::Stream { .. } => "stream",
         };
-        tracing::info!(
-            target: AUDIT_TARGET,
-            %method,
-            path,
-            route = %route,
-            credential = entry.map(|r| tracing::field::display(&r.credential)),
-            status = resp.status().as_u16(),
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "vault upstream request"
-        );
-        resp
+
+        let armed = Req::from_outbound(req)
+            .sanitize()
+            .map_err(|pre| pre.into_transport_error(upstream.clone()))?
+            .route(upstream, &self.0.upstreams)
+            .map_err(|pre| pre.into_transport_error(upstream.clone()))?
+            .arm()
+            .map_err(|post| {
+                post.into_transport_error(
+                    upstream.clone(),
+                    None,
+                    Some("armed URI failed canonical postcondition".to_owned()),
+                )
+            })?;
+
+        let entry = armed.upstream;
+        let policy = match pool {
+            DispatchPool::Rpc => ResponseTimeoutPolicy::Rpc {
+                request_started,
+                json_total: entry.timeouts.json_total,
+                stream_idle: entry.timeouts.stream_idle,
+            },
+            DispatchPool::Stream { idle_timeout } => ResponseTimeoutPolicy::Stream { idle_timeout },
+        };
+        let cred_id = entry.credential.clone();
+        let result = self.forward_armed(armed, permit, policy).await;
+
+        match &result {
+            Ok(resp) => {
+                tracing::info!(
+                    target: AUDIT_TARGET,
+                    %method,
+                    %upstream,
+                    pool = pool_name,
+                    credential = cred_id.as_ref().map(tracing::field::display),
+                    status = resp.status.as_u16(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "vault upstream request"
+                );
+            }
+            Err(err) => {
+                tracing::info!(
+                    target: AUDIT_TARGET,
+                    %method,
+                    %upstream,
+                    pool = pool_name,
+                    credential = cred_id.as_ref().map(tracing::field::display),
+                    error = %err,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "vault upstream request failed"
+                );
+            }
+        }
+        result
     }
 
     async fn dispatch_upstream(
         &self,
         req: Armed<'_, VaultBody>,
-        auth: UpstreamAuthRef<'_>,
-    ) -> Result<Response<hyper::body::Incoming>, Post> {
-        let ob = &self.0.outbound;
-        ob.send_upstream_request(req, auth)
+        auth: Option<UpstreamAuthRef<'_>>,
+    ) -> Result<http::Response<hyper::body::Incoming>, TransportError> {
+        let upstream = req.upstream.id.clone();
+        let header_timeout = req.upstream.timeouts.header;
+        self.0
+            .outbound
+            .send_upstream_request(req, auth, header_timeout)
             .await
-            .map_err(|_| Post::UpstreamFailed)
+            .map_err(|e| map_outbound_err(e, upstream))
     }
 
     fn step_slot(&self, slot: &Arc<SlotHandle>, ev: Event) -> Vec<Effect> {
@@ -545,76 +749,98 @@ impl VaultClient {
         rest
     }
 
-    /// Outbound forwarder: return type `Result<_, Post>` makes HTTP `401` unrepresentable.
     async fn forward_armed(
         &self,
         armed: Armed<'_, VaultBody>,
         permit: OwnedSemaphorePermit,
-    ) -> Result<Response<VaultBody>, Post> {
-        if let Some(sc) = self.0.static_creds.get(&armed.route.credential) {
+        policy: ResponseTimeoutPolicy,
+    ) -> Result<OutboundResponse, TransportError> {
+        let upstream_id = armed.upstream.id.clone();
+        let Some(cred_id) = armed.upstream.credential.as_ref() else {
+            let resp = self.dispatch_upstream(armed, None).await?;
+            return finalize_upstream_response(resp, permit, policy)
+                .map_err(|post| post.into_transport_error(upstream_id, None, None));
+        };
+        if let Some(sc) = self.0.static_creds.get(cred_id) {
             let auth = UpstreamAuthRef::Static {
                 secret: &sc.secret,
                 inject: &sc.inject,
             };
-            return Ok(finalize_upstream_response(
-                self.dispatch_upstream(armed, auth).await?,
-                permit,
-            ));
+            let resp = self.dispatch_upstream(armed, Some(auth)).await?;
+            return finalize_upstream_response(resp, permit, policy)
+                .map_err(|post| post.into_transport_error(upstream_id, None, None));
         }
-        let slot = self
-            .0
-            .slots
-            .get(&armed.route.credential)
-            .ok_or(Post::UpstreamFailed)?;
+        let slot = self.0.slots.get(cred_id).ok_or_else(|| {
+            Post::UpstreamUnreachable.into_transport_error(
+                upstream_id.clone(),
+                None,
+                Some("configured credential missing at runtime".to_owned()),
+            )
+        })?;
+
         if armed
             .body
             .size_hint()
             .exact()
             .is_none_or(|n| n > REPLAY_MAX_BYTES)
         {
-            let (acc, token_gen) = self.lease_oauth(slot).await?;
+            let (acc, token_gen) = self.lease_oauth(slot, &upstream_id).await?;
             let resp = self
-                .dispatch_upstream(armed, UpstreamAuthRef::Bearer(&acc))
+                .dispatch_upstream(armed, Some(UpstreamAuthRef::Bearer(&acc)))
                 .await?;
             if resp.status() == StatusCode::UNAUTHORIZED {
                 return Err(match self.dispatch_401(slot, token_gen) {
-                    ReplayEffect::RetryNow(_) | ReplayEffect::WaitFlight => Post::Refreshing,
-                    ReplayEffect::Fail(p) => p,
+                    ReplayEffect::RetryNow(_) | ReplayEffect::WaitFlight => {
+                        Post::Refreshing.into_transport_error(upstream_id, Some(1), None)
+                    }
+                    ReplayEffect::Fail(f) => map_lifecycle_failure(slot, f, upstream_id),
                 });
             }
-            return Ok(finalize_upstream_response(resp, permit));
+            return finalize_upstream_response(resp, permit, policy)
+                .map_err(|post| post.into_transport_error(upstream_id, None, None));
         }
+
         let tmpl = armed.with_body(());
         let lim = Limited::new(armed.body, REPLAY_MAX_BYTES as usize);
         let bytes = lim
             .collect()
             .await
-            .map_err(|_| Post::UpstreamFailed)?
+            .map_err(|e| {
+                Post::UpstreamUnreachable.into_transport_error(
+                    upstream_id.clone(),
+                    None,
+                    Some(format!("failed to buffer replayable request body: {e}")),
+                )
+            })?
             .to_bytes();
-        let (acc, token_gen) = self.lease_oauth(slot).await?;
+        let (acc, token_gen) = self.lease_oauth(slot, &upstream_id).await?;
         let r1 = self
             .dispatch_upstream(
                 tmpl.with_body(full_body(bytes.clone())),
-                UpstreamAuthRef::Bearer(&acc),
+                Some(UpstreamAuthRef::Bearer(&acc)),
             )
             .await?;
         if r1.status() != StatusCode::UNAUTHORIZED {
-            return Ok(finalize_upstream_response(r1, permit));
+            return finalize_upstream_response(r1, permit, policy)
+                .map_err(|post| post.into_transport_error(upstream_id, None, None));
         }
-        let acc2 = self.resolve_401(slot, token_gen).await?;
+        drop(r1);
+        let acc2 = self.resolve_401(slot, token_gen, &upstream_id).await?;
         let r2 = self
             .dispatch_upstream(
                 tmpl.with_body(full_body(bytes)),
-                UpstreamAuthRef::Bearer(&acc2),
+                Some(UpstreamAuthRef::Bearer(&acc2)),
             )
             .await?;
-        Ok(finalize_upstream_response(r2, permit))
+        finalize_upstream_response(r2, permit, policy)
+            .map_err(|post| post.into_transport_error(upstream_id, None, None))
     }
 
     async fn lease_oauth(
         &self,
         slot: &Arc<SlotHandle>,
-    ) -> Result<(Arc<Secret<Access>>, u64), Post> {
+        upstream: &UpstreamId,
+    ) -> Result<(Arc<Secret<Access>>, u64), TransportError> {
         let mut rx = slot.watch_tx.subscribe();
         let dl = tokio::time::Instant::now() + WATCH_TIMEOUT;
         loop {
@@ -630,13 +856,23 @@ impl VaultClient {
                 });
             match reply {
                 Some(LeaseEffect::Serve(a, g)) => return Ok((a, g)),
-                Some(LeaseEffect::Fail(p)) => return Err(p),
+                Some(LeaseEffect::Fail(f)) => {
+                    return Err(map_lifecycle_failure(slot, f, upstream.clone()));
+                }
                 Some(LeaseEffect::WaitFlight) => {
                     let _ = tokio::time::timeout_at(dl, rx.changed())
                         .await
-                        .map_err(|_| Post::Backoff)?;
+                        .map_err(|_| {
+                            Post::Backoff.into_transport_error(upstream.clone(), Some(1), None)
+                        })?;
                 }
-                None => return Err(Post::NeedsLogin),
+                None => {
+                    return Err(Post::NeedsLogin.into_transport_error(
+                        upstream.clone(),
+                        None,
+                        None,
+                    ));
+                }
             }
         }
     }
@@ -655,44 +891,63 @@ impl VaultClient {
                     None
                 }
             })
-            .unwrap_or(ReplayEffect::Fail(Post::UpstreamUnauthorized))
+            .unwrap_or(ReplayEffect::Fail(LifecycleFailure::UpstreamUnauthorized))
     }
 
     async fn resolve_401(
         &self,
         slot: &Arc<SlotHandle>,
         held_gen: u64,
-    ) -> Result<Arc<Secret<Access>>, Post> {
+        upstream: &UpstreamId,
+    ) -> Result<Arc<Secret<Access>>, TransportError> {
         let mut rx = slot.watch_tx.subscribe();
         match self.dispatch_401(slot, held_gen) {
             ReplayEffect::RetryNow(a) => Ok(a),
-            ReplayEffect::Fail(p) => Err(p),
+            ReplayEffect::Fail(f) => Err(map_lifecycle_failure(slot, f, upstream.clone())),
             ReplayEffect::WaitFlight => {
                 let _ = tokio::time::timeout(WATCH_TIMEOUT, rx.changed())
                     .await
-                    .map_err(|_| Post::UpstreamUnauthorized)?;
-                let (a, g) = self.lease_oauth(slot).await?;
+                    .map_err(|_| {
+                        Post::UpstreamUnauthorized.into_transport_error(
+                            upstream.clone(),
+                            None,
+                            None,
+                        )
+                    })?;
+                let (a, g) = self.lease_oauth(slot, upstream).await?;
                 if g != held_gen {
                     Ok(a)
                 } else {
-                    Err(Post::UpstreamUnauthorized)
+                    Err(Post::UpstreamUnauthorized.into_transport_error(
+                        upstream.clone(),
+                        None,
+                        None,
+                    ))
                 }
             }
         }
     }
 }
 
-/// Control-plane handle (ZERO secret/header returns; `&SessionProof` required for all actions).
-#[derive(Clone)]
-pub struct Operator(Arc<OperatorInner>);
+/// Control-plane handle for managing upstream credentials and vault `admin_epoch`.
+///
+/// # Capability Security
+/// - **`!Clone` and private constructor**: returned exclusively inside
+///   [`Guarded<VaultAdmin, P>`] by [`open::<P>`], so bare `VaultAdmin` never escapes
+///   outside `token-vault` and every call requires presenting `&P` (e.g. `&OperatorProof`).
+/// - **Zero UI/cookie/downstream-auth logic**: `begin_connect` returns an opaque
+///   [`FlowNonce`] + `authorize_url`, and `finish_connect` verifies `&FlowNonce` in
+///   constant time; Layer 2 (`mcp-gateway`) manages browser cookies.
+pub struct VaultAdmin {
+    inner: Arc<VaultAdminInner>,
+}
 
-struct OperatorInner {
-    ui_info: UiPublicInfo,
-    auth_gate: AuthGate,
-    last_auth_failure_log: AtomicU64,
+struct VaultAdminInner {
+    callback_base_url: PublicBaseUrl,
+    admin_epoch: Arc<AtomicU64>,
     flow_key: Zeroizing<[u8; 32]>,
     pending: Mutex<BTreeMap<CredentialId, PendingTable>>,
-    static_routes: BTreeMap<CredentialId, Vec<RoutePrefix>>,
+    static_upstreams: BTreeMap<CredentialId, Vec<UpstreamId>>,
     slots: BTreeMap<CredentialId, Arc<SlotHandle>>,
     vault: VaultStore,
     outbound: OutboundClient,
@@ -701,95 +956,68 @@ struct OperatorInner {
     pending_ttl: u64,
 }
 
-impl Operator {
-    pub fn ui_config(&self) -> &UiPublicInfo {
-        &self.0.ui_info
+impl fmt::Debug for VaultAdmin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultAdmin").finish_non_exhaustive()
     }
-    pub fn login(&self, token: &str) -> Result<(String, SessionProof), LoginError> {
-        if self.0.auth_gate.is_unauthenticated() {
-            return Err(LoginError::UnauthenticatedMode);
-        }
-        self.verify_operator(token, "login")?;
-        tracing::info!(target: AUDIT_TARGET, "operator logged in");
-        Ok((self.0.auth_gate.mint_session(unix_now()), SessionProof(())))
+}
+
+impl VaultAdmin {
+    /// Returns the public base URL used for computing default OAuth callback URIs.
+    #[must_use]
+    pub fn callback_base_url(&self) -> &PublicBaseUrl {
+        &self.inner.callback_base_url
     }
-    fn verify_operator(&self, candidate: &str, via: &'static str) -> Result<(), LoginError> {
-        if self.0.auth_gate.verify_operator(candidate) {
-            return Ok(());
-        }
-        // At most one line per second: leaves evidence of guessing without letting an
-        // anonymous peer flood the log.
-        let now = unix_now();
-        if self.0.last_auth_failure_log.swap(now, Ordering::AcqRel) != now {
-            tracing::warn!(target: AUDIT_TARGET, via, "operator authentication failed");
-        }
-        Err(LoginError::InvalidToken)
+
+    /// Returns the current persisted neutral `admin_epoch` (backed by OBV1 `session_epoch`).
+    #[must_use]
+    pub fn admin_epoch(&self) -> u64 {
+        self.inner.admin_epoch.load(Ordering::Acquire)
     }
-    pub fn check_session(&self, cookie: &str) -> Option<SessionProof> {
-        self.0
-            .auth_gate
-            .verify_session(cookie, unix_now())
-            .then_some(SessionProof(()))
-    }
-    pub fn check_operator_bearer(&self, bearer: &str) -> Result<SessionProof, LoginError> {
-        self.verify_operator(bearer, "bearer")?;
-        Ok(SessionProof(()))
-    }
-    pub fn unauthenticated_proof(&self) -> Option<SessionProof> {
-        self.0
-            .auth_gate
-            .is_unauthenticated()
-            .then_some(SessionProof(()))
-    }
-    pub fn mint_flow_cookie(&self) -> Result<(String, FlowBinding), OperatorError> {
-        let raw = random_urlsafe(32).map_err(|e| OperatorError::Entropy(e.to_string()))?;
-        let binding = self.parse_flow_cookie(&raw);
-        Ok((raw, binding))
-    }
-    pub fn parse_flow_cookie(&self, raw: &str) -> FlowBinding {
-        FlowBinding(hmac_sha256(&*self.0.flow_key, raw.as_bytes()))
-    }
-    async fn run_effects(
-        &self,
-        slot: &Arc<SlotHandle>,
-        effects: Vec<Effect>,
-        feed_persisted: bool,
-    ) -> Result<EffectReport, OperatorError> {
-        let in_flight = self.0.tracker.track();
-        let (slot, vault, out) = (
-            Arc::clone(slot),
-            self.0.vault.clone(),
-            self.0.outbound.clone(),
-        );
-        tokio::spawn(async move {
+
+    /// Atomically increments and persists `admin_epoch` (`OBV1` `session_epoch`) to
+    /// `state.sealed` before updating the in-memory epoch, enabling server-side UI
+    /// session revocation on `POST /logout` across restarts.
+    pub async fn bump_admin_epoch(&self) -> Result<u64, VaultAdminError> {
+        let in_flight = self.inner.tracker.track();
+        let inner = Arc::clone(&self.inner);
+        let new_epoch = tokio::spawn(async move {
             let _guard = in_flight;
-            interpret_effects(&slot, &vault, &out, effects, feed_persisted).await
+            let new_ep = inner.vault.bump_and_save_admin_epoch().await?;
+            inner.admin_epoch.fetch_max(new_ep, Ordering::AcqRel);
+            tracing::info!(
+                target: AUDIT_TARGET,
+                admin_epoch = new_ep,
+                "vault admin_epoch bumped"
+            );
+            Ok::<u64, crate::sealed::SealedError>(new_ep)
         })
         .await
-        .map_err(|e| OperatorError::Vault(format!("effect task join failed: {e}")))
+        .map_err(|e| VaultAdminError::Vault(format!("admin_epoch bump task join failed: {e}")))?
+        .map_err(|e| VaultAdminError::Vault(e.to_string()))?;
+        Ok(new_epoch)
     }
-    pub async fn logout(&self, _: &SessionProof) -> Result<(), OperatorError> {
-        let in_flight = self.0.tracker.track();
-        let inner = Arc::clone(&self.0);
-        tokio::spawn(async move {
-            let _guard = in_flight;
-            let new_ep = inner.vault.bump_and_save_session_epoch().await?;
-            inner.auth_gate.set_session_epoch(new_ep);
-            tracing::info!(target: AUDIT_TARGET, "operator logged out; all sessions revoked");
-            Ok::<(), crate::sealed::SealedError>(())
-        })
-        .await
-        .map_err(|e| OperatorError::Vault(format!("logout task join failed: {e}")))?
-        .map_err(|e| OperatorError::Vault(e.to_string()))
+
+    /// Returns the full credential status report and current `admin_epoch`.
+    #[must_use]
+    pub fn status(&self) -> StatusReport {
+        StatusReport {
+            admin_epoch: self.admin_epoch(),
+            credentials: self.list_credentials(),
+        }
     }
-    pub fn status(&self, _: &SessionProof) -> StatusReport {
+
+    /// Lists all configured credentials and their current status in deterministic ID order.
+    #[must_use]
+    pub fn list_credentials(&self) -> Vec<CredentialStatus> {
         let now = Instant::now();
-        let mut creds = Vec::with_capacity(self.0.static_routes.len() + self.0.slots.len());
-        for (id, routes) in &self.0.static_routes {
+        let mut creds =
+            Vec::with_capacity(self.inner.static_upstreams.len() + self.inner.slots.len());
+        for (id, upstreams) in &self.inner.static_upstreams {
             creds.push(CredentialStatus {
                 id: id.clone(),
                 kind: "static",
-                routes: routes.clone(),
+                upstreams: upstreams.clone(),
                 state: CredentialStateKind::Static,
                 expires_at: None,
                 has_refresh_token: false,
@@ -800,19 +1028,19 @@ impl Operator {
                 manual_paste: false,
             });
         }
-        for (id, h) in &self.0.slots {
+        for (id, h) in &self.inner.slots {
             let mut s = h.lock();
             let woke = s.check_watchdog(now);
             let st = CredentialStatus {
                 id: id.clone(),
                 kind: h.kind,
-                routes: h.routes.clone(),
-                state: s.state_kind(now, self.0.margin),
+                upstreams: h.upstreams.clone(),
+                state: s.state_kind(now, self.inner.margin),
                 expires_at: s
                     .chain()
                     .grant()
                     .and_then(|g| g.expires_at)
-                    .map(format_unix_rfc3339),
+                    .map(|secs| UnixSecs::new(secs).format_rfc3339()),
                 has_refresh_token: s.has_refresh_capability(),
                 has_dcr_registration: s.chain().registration().is_some(),
                 pinned_endpoints: s.chain().endpoints().map(PinnedEndpoints::summary),
@@ -827,24 +1055,54 @@ impl Operator {
             creds.push(st);
         }
         creds.sort_by(|a, b| a.id.cmp(&b.id));
-        StatusReport { credentials: creds }
+        creds
     }
-    fn oauth_slot(&self, id: &CredentialId) -> Result<&Arc<SlotHandle>, OperatorError> {
-        self.0.slots.get(id).ok_or_else(|| {
-            if self.0.static_routes.contains_key(id) {
-                OperatorError::NotOAuthCredential(id.clone())
+
+    fn oauth_slot(&self, id: &CredentialId) -> Result<&Arc<SlotHandle>, VaultAdminError> {
+        self.inner.slots.get(id).ok_or_else(|| {
+            if self.inner.static_upstreams.contains_key(id) {
+                VaultAdminError::NotOAuthCredential(id.clone())
             } else {
-                OperatorError::UnknownCredential(id.clone())
+                VaultAdminError::UnknownCredential(id.clone())
             }
         })
     }
-    pub async fn begin(
+
+    fn flow_digest(&self, nonce: &FlowNonce) -> [u8; 32] {
+        hmac_sha256(&*self.inner.flow_key, nonce.as_bytes())
+    }
+
+    async fn run_effects(
         &self,
-        _: &SessionProof,
+        slot: &Arc<SlotHandle>,
+        effects: Vec<Effect>,
+        feed_persisted: bool,
+    ) -> Result<EffectReport, VaultAdminError> {
+        let in_flight = self.inner.tracker.track();
+        let (slot, vault, out) = (
+            Arc::clone(slot),
+            self.inner.vault.clone(),
+            self.inner.outbound.clone(),
+        );
+        tokio::spawn(async move {
+            let _guard = in_flight;
+            interpret_effects(&slot, &vault, &out, effects, feed_persisted).await
+        })
+        .await
+        .map_err(|e| VaultAdminError::Vault(format!("effect task join failed: {e}")))
+    }
+
+    /// Initiates an upstream OAuth 2.1 authorization flow for `id`.
+    ///
+    /// On unpinned or changed discovered endpoints without a matching `confirmed_fp`,
+    /// returns [`BeginOutcome::Confirm`]. Otherwise generates a fresh 256-bit CSPRNG
+    /// [`FlowNonce`] and returns [`BeginOutcome::Redirect`] containing `authorize_url`
+    /// and `flow_nonce` for Layer 2 to store in its flow-binding cookie.
+    pub async fn begin_connect(
+        &self,
         id: &CredentialId,
-        flow: &FlowBinding,
         confirmed_fp: Option<[u8; 32]>,
-    ) -> Result<BeginOutcome, OperatorError> {
+    ) -> Result<BeginOutcome, VaultAdminError> {
         let slot = Arc::clone(self.oauth_slot(id)?);
         let (cur_ep, cur_reg, has_grant, birth_epoch) = {
             let s = slot.lock();
@@ -859,7 +1117,7 @@ impl Operator {
             slot.common.endpoint_mode(),
             Some(EndpointMode::Explicit { .. })
         );
-        let ep = oauth::discover(&self.0.outbound, &slot.common).await?;
+        let ep = oauth::discover(&self.inner.outbound, &slot.common).await?;
         let fp = ep.fingerprint();
         let same = cur_ep.as_ref().is_some_and(|e| e.fingerprint() == fp);
         if is_disc && !same && confirmed_fp != Some(fp) {
@@ -878,9 +1136,9 @@ impl Operator {
                         let url = ep
                             .registration_endpoint
                             .as_ref()
-                            .ok_or(OperatorError::MissingRegistrationEndpoint)?;
+                            .ok_or(VaultAdminError::MissingRegistrationEndpoint)?;
                         oauth::register_client(
-                            &self.0.outbound,
+                            &self.inner.outbound,
                             url,
                             name,
                             &slot.redir,
@@ -899,14 +1157,17 @@ impl Operator {
         if !has_grant {
             let effs = slot.step(Event::InstallInitialStage12(Arc::clone(&issuer)));
             if let Some(e) = self.run_effects(&slot, effs, false).await?.vault_error {
-                return Err(OperatorError::Vault(e));
+                return Err(VaultAdminError::Vault(e));
             }
         }
         let cid = slot
             .cid(&issuer)
-            .ok_or(OperatorError::MissingRegistrationEndpoint)?
+            .ok_or(VaultAdminError::MissingRegistrationEndpoint)?
             .to_owned();
-        let state = random_urlsafe(32).map_err(|e| OperatorError::Entropy(e.to_string()))?;
+        let state = random_urlsafe(32).map_err(|e| VaultAdminError::Entropy(e.to_string()))?;
+        let flow_nonce =
+            FlowNonce::generate().map_err(|e| VaultAdminError::Entropy(e.to_string()))?;
+        let flow_hash = self.flow_digest(&flow_nonce);
         let (pkce_verifier, ch) = oauth::generate_pkce()?;
         let c = &slot.common;
         let authorize_url = oauth::build_authorize_url(&AuthorizeUrlParams {
@@ -921,7 +1182,7 @@ impl Operator {
         });
         let now = Instant::now();
         {
-            let mut map = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
             map.values_mut().for_each(|t| t.prune(now));
             if map.values().map(PendingTable::len).sum::<usize>() >= MAX_PENDING_GLOBAL {
                 return Err(PendingError::TooManyPending.into());
@@ -929,36 +1190,40 @@ impl Operator {
             let entry = PendingEntry {
                 state,
                 pkce_verifier,
-                flow_hash: flow.0,
+                flow_hash,
                 issuer,
                 redirect_uri: slot.redir.clone(),
                 birth_epoch,
-                expires_mono: now + Duration::from_secs(self.0.pending_ttl),
+                expires_mono: now + Duration::from_secs(self.inner.pending_ttl),
             };
             map.entry(id.clone()).or_default().insert(entry, now);
         }
-        tracing::info!(target: AUDIT_TARGET, credential = %id, "operator started authorization");
+        tracing::info!(target: AUDIT_TARGET, credential = %id, "admin started upstream OAuth connect");
         Ok(BeginOutcome::Redirect {
             authorize_url,
+            flow_nonce,
             manual_paste_redirect_uri: slot.manual_paste.then(|| slot.redir.clone()),
         })
     }
-    pub async fn complete(
+
+    /// Completes an upstream OAuth 2.1 authorization flow, verifying `flow_nonce` and `state`
+    /// in constant time (non-destructively on nonce mismatch) and checking RFC 9207 `iss`.
+    pub async fn finish_connect(
         &self,
-        _: &SessionProof,
         id: &CredentialId,
-        flow: &FlowBinding,
         code: &str,
         state: &str,
         iss: Option<&str>,
-    ) -> Result<(), OperatorError> {
+        flow_nonce: &FlowNonce,
+    ) -> Result<(), VaultAdminError> {
         let slot = Arc::clone(self.oauth_slot(id)?);
         let cur_epoch = slot.lock().epoch();
+        let flow_hash = self.flow_digest(flow_nonce);
         let entry = {
-            let mut map = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
             map.entry(id.clone()).or_default().take_matching(
                 state,
-                &flow.0,
+                &flow_hash,
                 cur_epoch,
                 Instant::now(),
             )?
@@ -966,11 +1231,11 @@ impl Operator {
         oauth::verify_callback_iss(&entry.issuer.endpoints, iss)?;
         let cid = slot
             .cid(&entry.issuer)
-            .ok_or(OperatorError::MissingRegistrationEndpoint)?
+            .ok_or(VaultAdminError::MissingRegistrationEndpoint)?
             .to_owned();
         let res = slot.common.resource.as_ref();
         let tokens = oauth::exchange_code(
-            &self.0.outbound,
+            &self.inner.outbound,
             ExchangeCodeParams {
                 endpoints: &entry.issuer.endpoints,
                 client_id: &cid,
@@ -991,40 +1256,41 @@ impl Operator {
         let report = self.run_effects(&slot, effs, true).await?;
         match (report.handshake, report.vault_error) {
             (Some(HandshakeResult::Committed), _) => {
-                tracing::info!(target: AUDIT_TARGET, credential = %id, "operator connected credential");
+                tracing::info!(target: AUDIT_TARGET, credential = %id, "admin connected upstream credential");
                 Ok(())
             }
-            (Some(HandshakeResult::StaleFlow), _) | (None, None) => Err(OperatorError::StaleFlow),
-            (_, Some(e)) => Err(OperatorError::Vault(e)),
-            _ => Err(OperatorError::Vault("vault commit failed".into())),
+            (Some(HandshakeResult::StaleFlow), _) | (None, None) => Err(VaultAdminError::StaleFlow),
+            (_, Some(e)) => Err(VaultAdminError::Vault(e)),
+            _ => Err(VaultAdminError::Vault("vault commit failed".into())),
         }
     }
-    pub async fn complete_from_url(
+
+    /// Parses a manual-paste callback URL/query and completes the OAuth flow via [`Self::finish_connect`].
+    pub async fn finish_connect_from_url(
         &self,
-        proof: &SessionProof,
         id: &CredentialId,
-        flow: &FlowBinding,
         pasted: &str,
-    ) -> Result<(), OperatorError> {
+        flow_nonce: &FlowNonce,
+    ) -> Result<(), VaultAdminError> {
         let cb = oauth::parse_pasted_callback(pasted)?;
-        self.complete(proof, id, flow, &cb.code, &cb.state, cb.iss.as_deref())
+        self.finish_connect(id, &cb.code, &cb.state, cb.iss.as_deref(), flow_nonce)
             .await
     }
-    /// Clears the local grant and reports what the provider confirmed.
+
+    /// Clears the local grant for `id` (preserving pinned endpoints & DCR registration) and
+    /// reports honestly what the upstream provider confirmed via RFC 7009.
     ///
-    /// `Ok(_)` means the grant is gone from the vault. Whether the tokens are also dead
-    /// at the provider is a separate fact, carried by the returned [`RemoteRevocation`] —
-    /// callers must not say "revoked" on anything but `Confirmed`.
-    pub async fn revoke(
-        &self,
-        _: &SessionProof,
-        id: &CredentialId,
-    ) -> Result<RemoteRevocation, OperatorError> {
+    /// `Ok(_)` means the grant is removed from the vault. Callers must not claim provider-side
+    /// revocation unless the returned [`RemoteRevocation`] is [`RemoteRevocation::Confirmed`].
+    pub async fn disconnect(&self, id: &CredentialId) -> Result<RemoteRevocation, VaultAdminError> {
         let slot = Arc::clone(self.oauth_slot(id)?);
         let (refresh_in_flight, effs) = {
             let mut s = slot.lock();
             let in_flight = s.is_refresh_in_flight();
-            (in_flight, s.step(Instant::now(), unix_now(), Event::Revoke))
+            (
+                in_flight,
+                s.step(Instant::now(), unix_now().as_u64(), Event::Revoke),
+            )
         };
         let report = self.run_effects(&slot, effs, false).await?;
         let remote = if refresh_in_flight {
@@ -1037,47 +1303,43 @@ impl Operator {
             credential = %id,
             ?remote,
             vault_persisted = report.vault_error.is_none(),
-            "operator revoked credential"
+            "admin disconnected upstream credential"
         );
         match report.vault_error {
-            Some(e) => Err(OperatorError::Vault(e)),
+            Some(e) => Err(VaultAdminError::Vault(e)),
             None => Ok(remote),
         }
     }
 }
 
 // =============================================================================
-// Top-Level Runtime Construction: `open()`
+// Top-Level Runtime Construction: `open::<P>()`
 // =============================================================================
 
-type CredRoutes = BTreeMap<CredentialId, Vec<RoutePrefix>>;
+type CredUpstreams = BTreeMap<CredentialId, Vec<UpstreamId>>;
 
-/// Cookie names and `Path` attribute for the operator UI: `(flow, session, path)`.
-fn ui_cookie_scope(is_https: bool, base_path: &str) -> (&'static str, &'static str, String) {
-    let scoped = !base_path.is_empty()
-        && base_path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~'));
-    let path = if scoped { base_path } else { "/" }.to_owned();
-    match (is_https, scoped) {
-        (true, false) => ("__Host-gateway_flow", "__Host-gateway_session", path),
-        (true, true) => ("__Secure-gateway_flow", "__Secure-gateway_session", path),
-        (false, _) => ("gateway_flow", "gateway_session", path),
-    }
-}
-
-fn build_routes(loaded: &Spec<Loaded>) -> Result<(RouteTable, CredRoutes), ConfigError> {
-    let (mut by_cred, mut routes) = (CredRoutes::new(), Vec::with_capacity(loaded.routes.len()));
+fn build_upstreams(
+    loaded: &mut VaultSpec<Loaded>,
+) -> Result<(UpstreamTable, CredUpstreams), ConfigError> {
+    let mut by_cred = CredUpstreams::new();
+    let mut entries = BTreeMap::new();
     let bad = |e: &dyn fmt::Display| ConfigError::Invalid(e.to_string());
-    for (prefix, r) in &loaded.routes {
-        by_cred
-            .entry(r.credential.clone())
-            .or_default()
-            .push(prefix.clone());
-        let inject_header = loaded.credentials[&r.credential].inject_as().header;
-        let upstream_base_path =
-            CleanPath::parse(r.upstream.as_url().path()).map_err(|e| bad(&e))?;
-        let extra_headers = r
+
+    let default_header = Duration::from_secs(loaded.runtime.rpc_header_timeout_secs);
+    let default_json_total = Duration::from_secs(loaded.runtime.rpc_json_total_timeout_secs);
+    let default_stream_idle = Duration::from_secs(loaded.runtime.stream_idle_timeout_secs);
+
+    let raw_upstreams = std::mem::take(&mut loaded.upstreams);
+    for (uid, up) in raw_upstreams {
+        let inject_header = match &up.credential {
+            Some(cid) => {
+                by_cred.entry(cid.clone()).or_default().push(uid.clone());
+                Some(loaded.credentials[cid].inject_as().header)
+            }
+            None => None,
+        };
+        let expected_path = CleanPath::parse(up.url.as_url().path()).map_err(|e| bad(&e))?;
+        let extra_headers = up
             .extra_headers
             .iter()
             .map(|(k, v)| {
@@ -1086,54 +1348,78 @@ fn build_routes(loaded: &Spec<Loaded>) -> Result<(RouteTable, CredRoutes), Confi
                 Ok((n, val))
             })
             .collect::<Result<Vec<_>, ConfigError>>()?;
-        routes.push(RouteEntry {
-            prefix: prefix.clone(),
-            credential: r.credential.clone(),
-            upstream: r.upstream.clone(),
-            upstream_base_path,
-            inject_header,
-            extra_headers,
-        });
+        let extra_header_secrets = up
+            .extra_header_files
+            .into_iter()
+            .map(|(k, sec)| {
+                let n = HeaderName::from_bytes(k.as_bytes()).map_err(|e| bad(&e))?;
+                Ok((n, sec))
+            })
+            .collect::<Result<Vec<_>, ConfigError>>()?;
+
+        let timeouts = EffectiveTimeouts {
+            header: up
+                .timeouts
+                .rpc_header_timeout_secs
+                .map_or(default_header, Duration::from_secs),
+            json_total: up
+                .timeouts
+                .rpc_json_total_timeout_secs
+                .map_or(default_json_total, Duration::from_secs),
+            stream_idle: up
+                .timeouts
+                .stream_idle_timeout_secs
+                .map_or(default_stream_idle, Duration::from_secs),
+        };
+
+        entries.insert(
+            uid.clone(),
+            UpstreamEntry {
+                id: uid,
+                upstream: up.url,
+                expected_path,
+                credential: up.credential,
+                inject_header,
+                extra_headers,
+                extra_header_secrets,
+                timeouts,
+            },
+        );
     }
-    Ok((RouteTable::new(routes), by_cred))
+    Ok((UpstreamTable::new(entries), by_cred))
 }
 
-pub fn open(
-    spec: Spec<Parsed>,
+/// Opens the AEAD-sealed `OBV1` token vault, loads all configured upstream secrets from
+/// `creds_dir`, hydrates stored OAuth grants relative to `now`, and returns the disjoint
+/// runtime handles:
+///
+/// - [`VaultClient`]: outbound `send_rpc` / `open_stream` data plane
+/// - [`Guarded<VaultAdmin, P>`]: capability-gated control plane (bare `VaultAdmin` is `!Clone`
+///   and never escapes `token-vault`)
+/// - [`ShutdownHandle`]: drains detached background refreshes and vault writes on shutdown
+pub fn open<P>(
+    spec: VaultSpec<Parsed>,
     creds_dir: Option<&Path>,
-) -> Result<(VaultClient, Operator, ShutdownHandle), OpenError> {
-    let loaded = spec.load(creds_dir)?;
+    now: UnixSecs,
+) -> Result<(VaultClient, Guarded<VaultAdmin, P>, ShutdownHandle), OpenError> {
+    let mut loaded = spec.load(creds_dir)?;
     let outbound = OutboundClient::new(Duration::from_secs(loaded.runtime.connect_timeout_secs))?;
-    let (routes, mut by_cred) = build_routes(&loaded)?;
-    let base = &loaded.ui.public_base_url;
+    let (upstreams, mut by_cred) = build_upstreams(&mut loaded)?;
+    let base = &loaded.callback_base_url;
     let bindings: BTreeMap<_, _> = loaded
         .credentials
         .iter()
         .filter(|(_, c)| !matches!(c, CredentialSpec::Static(_)))
         .map(|(id, c)| (id.clone(), c.binding_hash(base, id)))
         .collect();
-    let vkey = loaded.storage.key_file;
-    let (vault, skey, sepoch, mut chains) = VaultStore::open(
-        loaded.storage.dir,
-        &vkey,
-        &bindings,
-        Instant::now(),
-        unix_now(),
-    )?;
-    let skey = Zeroizing::new(skey);
-    let (op_v, effective_skey) = match loaded.ui.operator_token_file {
-        Some(s) => {
-            let bytes = s.expose(ExposeWitness::for_wire()).as_bytes();
-            let v = OperatorVerifier::new(bytes)?;
-            (Some(v), hmac_sha256(&*skey, bytes))
-        }
-        None => (None, *skey),
-    };
-    let auth_gate = AuthGate::new(op_v, effective_skey, sepoch);
-    let (mut static_creds, mut static_routes, mut slots) =
+    let vkey = loaded.storage.vault_key_file;
+    let (vault, initial_admin_epoch, mut chains) =
+        VaultStore::open(loaded.storage.dir, &vkey, &bindings, Instant::now(), now)?;
+
+    let (mut static_creds, mut static_upstreams, mut slots) =
         (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     for (id, cred) in loaded.credentials {
-        let rlist = by_cred.remove(&id).unwrap_or_default();
+        let ulist = by_cred.remove(&id).unwrap_or_default();
         let (kind, common, client) = match cred {
             CredentialSpec::Static(st) => {
                 let inject = st.inject_as();
@@ -1144,7 +1430,7 @@ pub fn open(
                         inject,
                     },
                 );
-                static_routes.insert(id, rlist);
+                static_upstreams.insert(id, ulist);
                 continue;
             }
             CredentialSpec::OAuthStatic {
@@ -1174,22 +1460,11 @@ pub fn open(
             client,
             redir,
             manual_paste,
-            routes: rlist,
+            upstreams: ulist,
         };
         slots.insert(id, Arc::new(handle));
     }
-    let is_https = loaded.ui.public_base_url.is_https();
-    let (flow_cookie_name, session_cookie_name, cookie_path) =
-        ui_cookie_scope(is_https, loaded.ui.public_base_url.base_path());
-    let ui_info = UiPublicInfo {
-        title: loaded.ui.title,
-        public_base_url: loaded.ui.public_base_url,
-        is_https,
-        is_unauthenticated: loaded.ui.allow_unauthenticated,
-        flow_cookie_name,
-        session_cookie_name,
-        cookie_path,
-    };
+
     let tracker = Arc::new(RefreshTracker {
         in_flight: AtomicUsize::new(0),
         drained: Notify::new(),
@@ -1199,31 +1474,72 @@ pub fn open(
         outbound: outbound.clone(),
         tracker: Arc::clone(&tracker),
     });
-    let sem = Arc::new(Semaphore::new(
-        loaded.runtime.max_concurrent_requests.max(1),
-    ));
+    let admin_epoch = Arc::new(AtomicU64::new(initial_admin_epoch));
+    let rpc_permits = Arc::new(Semaphore::new(loaded.runtime.max_concurrent_rpc.max(1)));
+    let stream_permits = Arc::new(Semaphore::new(loaded.runtime.max_concurrent_streams.max(1)));
+
     let client = VaultClient(Arc::new(VaultClientInner {
-        routes,
+        upstreams,
         static_creds,
         slots: slots.clone(),
         outbound: outbound.clone(),
-        concurrency: sem,
+        rpc_permits,
+        stream_permits,
         margin: loaded.runtime.refresh_margin_secs,
         refresher,
+        admin_epoch: Arc::clone(&admin_epoch),
     }));
-    let op = Operator(Arc::new(OperatorInner {
-        ui_info,
-        auth_gate,
-        last_auth_failure_log: AtomicU64::new(0),
-        flow_key: Zeroizing::new(random_bytes::<32>()?),
-        pending: Mutex::new(BTreeMap::new()),
-        static_routes,
-        slots,
-        vault,
-        outbound,
-        tracker: Arc::clone(&tracker),
-        margin: loaded.runtime.refresh_margin_secs,
-        pending_ttl: loaded.runtime.pending_auth_ttl_secs,
-    }));
-    Ok((client, op, ShutdownHandle(tracker)))
+
+    let admin = VaultAdmin {
+        inner: Arc::new(VaultAdminInner {
+            callback_base_url: loaded.callback_base_url,
+            admin_epoch,
+            flow_key: random_key_bytes::<32>()?,
+            pending: Mutex::new(BTreeMap::new()),
+            static_upstreams,
+            slots,
+            vault,
+            outbound,
+            tracker: Arc::clone(&tracker),
+            margin: loaded.runtime.refresh_margin_secs,
+            pending_ttl: loaded.runtime.upstream_oauth_ttl_secs,
+        }),
+    };
+
+    Ok((client, Guarded::new(admin), ShutdownHandle(tracker)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_nonce_encodes_decodes_canonically_redacts_debug_and_compares_ct() {
+        let a = FlowNonce::generate().unwrap();
+        let b = FlowNonce::generate().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(format!("{a:?}"), "FlowNonce([redacted])");
+
+        let encoded = a.encode();
+        assert_eq!(encoded.len(), FLOW_NONCE_ENCODED_LEN);
+        let decoded = FlowNonce::decode(&encoded).unwrap();
+        assert_eq!(decoded, a);
+        assert_eq!(encoded.parse::<FlowNonce>().unwrap(), a);
+
+        for bad in [
+            "",
+            "short",
+            &format!("{encoded}="),
+            &format!("{encoded}x"),
+            // Non-canonical trailing bits (last base64url char of 32 bytes can only have low 2 bits = 0)
+            &format!("{}B", &encoded[..42]),
+            &"!".repeat(43),
+        ] {
+            assert_eq!(
+                FlowNonce::decode(bad),
+                Err(FlowNonceError::InvalidFormat),
+                "should reject FlowNonce {bad:?}"
+            );
+        }
+    }
 }

@@ -4,15 +4,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use gateway_core::{UnixSecs, clamp_expiry_secs};
+use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
-use crate::refined::{
-    CredentialId, OutboundUrl, canonical_sha256, clamp_expiry_secs, safe_mono_add,
-};
+use crate::refined::{CredentialId, OutboundUrl, canonical_sha256, safe_mono_add};
 use crate::sealed::{SealedError, SealedFile};
 use crate::secret::{
-    Access, ExposeWitness, Refresh, Secret, SecretError, VaultKey, hex_encode, random_bytes,
+    Access, ExposeWitness, Refresh, Secret, SecretError, VaultKey, hex_encode, random_key_bytes,
 };
 use crate::spec::{EndpointMode, OAuthCommon};
 
@@ -208,7 +208,7 @@ impl Chain {
         };
         (Self::Granted(iss, g), d)
     }
-    /// Installs initial Stage 1/2 ONLY on `Unpinned | Pinned(_)` — refuses `Granted` (kills H3).
+    /// Installs initial Stage 1/2 ONLY on `Unpinned | Pinned(_)` — refuses `Granted`.
     pub(crate) fn install_initial_stage12(self, iss: Arc<Issuer>) -> Result<Self, Self> {
         match self {
             Self::Unpinned | Self::Pinned(_) => Ok(Self::Registered(iss)),
@@ -251,6 +251,56 @@ impl<'de> Deserialize<'de> for ZeroStr {
     }
 }
 
+/// Zeroizing 32-byte key wrapper (`!Clone`, redacted `Debug`, direct-into-`Zeroizing`
+/// deserialization with zero unzeroized stack copies) preserving the legacy OBV1
+/// `session_key` byte array verbatim on round-trip (`INFO-03`).
+pub(crate) struct ZeroKey32(Zeroizing<[u8; 32]>);
+
+impl ZeroKey32 {
+    pub(crate) fn new(bytes: Zeroizing<[u8; 32]>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl fmt::Debug for ZeroKey32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+impl Serialize for ZeroKey32 {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ZeroKey32 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl<'de> Visitor<'de> for KeyVisitor {
+            type Value = ZeroKey32;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a 32-byte array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut buf = Zeroizing::new([0u8; 32]);
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
+                }
+                if seq.next_element::<u8>()?.is_some() {
+                    return Err(serde::de::Error::invalid_length(33, &self));
+                }
+                Ok(ZeroKey32(buf))
+            }
+        }
+        deserializer.deserialize_tuple(32, KeyVisitor)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct StoredGrant {
     pub(crate) access_token: ZeroStr,
@@ -290,7 +340,7 @@ impl StoredRecord {
             grant: Some(sg),
         }
     }
-    pub(crate) fn hydrate_chain(&self, exp_b: [u8; 32], now_m: Instant, now_u: u64) -> Chain {
+    pub(crate) fn hydrate_chain(&self, exp_b: [u8; 32], now_m: Instant, now_u: UnixSecs) -> Chain {
         if self.binding_hash != exp_b {
             return Chain::Unpinned;
         }
@@ -313,7 +363,8 @@ impl StoredRecord {
             endpoints: ep,
             registration: self.registration.clone(),
         });
-        let rem = |e: u64| safe_mono_add(now_m, clamp_expiry_secs(e.saturating_sub(now_u)));
+        let now_secs = now_u.as_u64();
+        let rem = |e: u64| safe_mono_add(now_m, clamp_expiry_secs(e.saturating_sub(now_secs)));
         let acc = Secret::new(Zeroizing::new(g.access_token.as_str().to_owned()));
         let refr = g
             .refresh_token
@@ -331,18 +382,17 @@ impl StoredRecord {
     }
 }
 
+/// OBV1 on-disk vault JSON snapshot (`VAULT_VERSION = 2`).
+///
+/// Preserves the wire field names `session_key` (verbatim round-trip in `ZeroKey32`) and
+/// `session_epoch` (exposed neutrally as `admin_epoch: u64`) for bidirectional OBV1 compatibility.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct VaultSnapshot {
     pub(crate) version: u32,
-    pub(crate) session_key: [u8; 32],
+    pub(crate) session_key: ZeroKey32,
     pub(crate) session_epoch: u64,
     #[serde(default)]
     pub(crate) records: BTreeMap<CredentialId, StoredRecord>,
-}
-impl Drop for VaultSnapshot {
-    fn drop(&mut self) {
-        self.session_key.zeroize();
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -361,11 +411,12 @@ struct VaultInner {
     last_written: BTreeMap<CredentialId, (u64, u64)>,
 }
 
-/// `spawn_blocking`-backed wrapper over `SealedFile<VaultSnapshot>` preserving unknown records.
+/// `spawn_blocking`-backed wrapper over `SealedFile<VaultSnapshot>` preserving unknown records
+/// and legacy OBV1 `session_key` bytes verbatim without ever copying key material onto the stack.
 #[derive(Clone)]
 pub(crate) struct VaultStore(Arc<Mutex<VaultInner>>);
 
-pub(crate) type OpenedVault = (VaultStore, [u8; 32], u64, BTreeMap<CredentialId, Chain>);
+pub(crate) type OpenedVault = (VaultStore, u64, BTreeMap<CredentialId, Chain>);
 
 impl VaultStore {
     pub(crate) fn open(
@@ -373,7 +424,7 @@ impl VaultStore {
         key: &VaultKey,
         bindings: &BTreeMap<CredentialId, [u8; 32]>,
         now_m: Instant,
-        now_u: u64,
+        now_u: UnixSecs,
     ) -> Result<OpenedVault, VaultOpenError> {
         let (mut file, loaded) = SealedFile::<VaultSnapshot>::open(dir, key)?;
         let snap = match loaded {
@@ -393,7 +444,7 @@ impl VaultStore {
             None => {
                 let s = VaultSnapshot {
                     version: VAULT_VERSION,
-                    session_key: random_bytes::<32>()?,
+                    session_key: ZeroKey32::new(random_key_bytes::<32>()?),
                     session_epoch: 1,
                     records: BTreeMap::new(),
                 };
@@ -401,7 +452,7 @@ impl VaultStore {
                 s
             }
         };
-        let (skey, sepoch) = (snap.session_key, snap.session_epoch);
+        let admin_epoch = snap.session_epoch;
         let mut chains = BTreeMap::new();
         for (id, &b) in bindings {
             let c = snap
@@ -415,8 +466,9 @@ impl VaultStore {
             snap,
             last_written: BTreeMap::new(),
         };
-        Ok((Self(Arc::new(Mutex::new(inner))), skey, sepoch, chains))
+        Ok((Self(Arc::new(Mutex::new(inner))), admin_epoch, chains))
     }
+
     pub(crate) async fn save_record(
         &self,
         id: CredentialId,
@@ -461,14 +513,15 @@ impl VaultStore {
         .await
         .map_err(|e| SealedError::Join(e.to_string()))?
     }
-    pub(crate) async fn bump_and_save_session_epoch(&self) -> Result<u64, SealedError> {
+
+    pub(crate) async fn bump_and_save_admin_epoch(&self) -> Result<u64, SealedError> {
         let inner = Arc::clone(&self.0);
         tokio::task::spawn_blocking(move || {
             let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
             let prev_epoch = g.snap.session_epoch;
             let next_epoch = prev_epoch
                 .checked_add(1)
-                .ok_or_else(|| SealedError::Json("session_epoch overflow".into()))?;
+                .ok_or_else(|| SealedError::Json("admin_epoch overflow".into()))?;
             g.snap.session_epoch = next_epoch;
             let res = {
                 let VaultInner { file, snap, .. } = &mut *g;
@@ -487,8 +540,6 @@ impl VaultStore {
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
-
     use tempfile::tempdir;
 
     use super::*;
@@ -497,19 +548,20 @@ mod tests {
     fn ep(s: &str) -> PinnedEndpoints {
         PinnedEndpoints {
             issuer: Some(format!("https://idp{s}.example.com")),
-            authorization_endpoint: OutboundUrl::from_str(&format!(
+            authorization_endpoint: OutboundUrl::parse(&format!(
                 "https://idp{s}.example.com/authorize"
             ))
             .unwrap(),
-            token_endpoint: OutboundUrl::from_str(&format!("https://idp{s}.example.com/token"))
+            token_endpoint: OutboundUrl::parse(&format!("https://idp{s}.example.com/token"))
                 .unwrap(),
             revocation_endpoint: Some(
-                OutboundUrl::from_str(&format!("https://idp{s}.example.com/revoke")).unwrap(),
+                OutboundUrl::parse(&format!("https://idp{s}.example.com/revoke")).unwrap(),
             ),
             registration_endpoint: None,
             iss_param_supported: true,
         }
     }
+
     fn grant(a: &str, r: Option<&str>) -> Grant {
         Grant {
             access: Arc::new(Secret::new(Zeroizing::new(a.into()))),
@@ -550,16 +602,30 @@ mod tests {
         assert!(c.grant().is_none() && c.endpoints().unwrap() == &i2.endpoints);
     }
 
+    #[test]
+    fn zero_key_32_redacts_debug_and_round_trips_obv1_json_array() {
+        let raw = [0x33u8; 32];
+        let z = ZeroKey32::new(Zeroizing::new(raw));
+        assert_eq!(format!("{z:?}"), "[redacted]");
+        let json = serde_json::to_string(&z).unwrap();
+        let expected = serde_json::to_string(&raw).unwrap();
+        assert_eq!(json, expected);
+        let back: ZeroKey32 = serde_json::from_str(&json).unwrap();
+        assert_eq!(*back.0, raw);
+        assert!(serde_json::from_str::<ZeroKey32>("[1,2,3]").is_err());
+    }
+
     #[tokio::test]
     async fn vault_fails_closed_on_wrong_version_and_preserves_unknown_records() {
         let tmp = tempdir().unwrap();
         let key = parse_vault_key(&[0x77u8; 32]).unwrap();
-        let kept = CredentialId::from_str("kept").unwrap();
-        let other = CredentialId::from_str("unknown_old").unwrap();
+        let kept = CredentialId::parse("kept").unwrap();
+        let other = CredentialId::parse("unknown_old").unwrap();
         let dir1 = tmp.path().join("v2");
         let both = BTreeMap::from([(kept.clone(), [1u8; 32]), (other.clone(), [2u8; 32])]);
-        let (store, _, _, _) =
-            VaultStore::open(dir1.clone(), &key, &both, Instant::now(), 100).unwrap();
+        let now_u = UnixSecs::new(100);
+        let (store, _, _) =
+            VaultStore::open(dir1.clone(), &key, &both, Instant::now(), now_u).unwrap();
         let iss = Arc::new(Issuer {
             endpoints: ep("1"),
             registration: None,
@@ -578,8 +644,8 @@ mod tests {
         drop(store);
 
         let only = BTreeMap::from([(kept.clone(), [1u8; 32])]);
-        let (s2, _, _, _) =
-            VaultStore::open(dir1.clone(), &key, &only, Instant::now(), 100).unwrap();
+        let (s2, _, _) =
+            VaultStore::open(dir1.clone(), &key, &only, Instant::now(), now_u).unwrap();
         assert!(
             s2.save_record(
                 kept.clone(),
@@ -592,21 +658,21 @@ mod tests {
         );
         drop(s2);
 
-        let (_, _, _, chains) = VaultStore::open(dir1, &key, &both, Instant::now(), 100).unwrap();
+        let (_, _, chains) = VaultStore::open(dir1, &key, &both, Instant::now(), now_u).unwrap();
         assert!(chains.get(&other).unwrap().grant().is_some());
 
         let dir_bad = tmp.path().join("v99");
         let (mut raw, _) = SealedFile::<VaultSnapshot>::open(dir_bad.clone(), &key).unwrap();
         raw.save(&VaultSnapshot {
             version: 99,
-            session_key: [0u8; 32],
+            session_key: ZeroKey32::new(Zeroizing::new([0u8; 32])),
             session_epoch: 1,
             records: BTreeMap::new(),
         })
         .unwrap();
         drop(raw);
         assert!(matches!(
-            VaultStore::open(dir_bad, &key, &only, Instant::now(), 100).err(),
+            VaultStore::open(dir_bad, &key, &only, Instant::now(), now_u).err(),
             Some(VaultOpenError::UnsupportedVersion {
                 found: 99,
                 expected: VAULT_VERSION
@@ -621,12 +687,13 @@ mod tests {
 
         let tmp = tempdir().unwrap();
         let key = parse_vault_key(&[0x88u8; 32]).unwrap();
-        let a = CredentialId::from_str("cred_a").unwrap();
-        let b = CredentialId::from_str("cred_b").unwrap();
+        let a = CredentialId::parse("cred_a").unwrap();
+        let b = CredentialId::parse("cred_b").unwrap();
         let dir = tmp.path().join("vault");
         let bindings = BTreeMap::from([(a.clone(), [1u8; 32]), (b.clone(), [2u8; 32])]);
-        let (store, _, _, _) =
-            VaultStore::open(dir.clone(), &key, &bindings, Instant::now(), 100).unwrap();
+        let now_u = UnixSecs::new(100);
+        let (store, _, _) =
+            VaultStore::open(dir.clone(), &key, &bindings, Instant::now(), now_u).unwrap();
         let iss1 = Arc::new(Issuer {
             endpoints: ep("1"),
             registration: None,
@@ -685,7 +752,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(store.bump_and_save_session_epoch().await.is_err());
+        assert!(store.bump_and_save_admin_epoch().await.is_err());
         {
             let g = store.0.lock().unwrap();
             assert!(!g.last_written.contains_key(&a));
@@ -708,13 +775,13 @@ mod tests {
         );
         drop(store);
 
-        let (store2, _, sepoch, chains) =
-            VaultStore::open(dir.clone(), &key, &bindings, Instant::now(), 100).unwrap();
+        let (store2, admin_epoch, chains) =
+            VaultStore::open(dir.clone(), &key, &bindings, Instant::now(), now_u).unwrap();
         assert_eq!(
-            sepoch, 1,
-            "failed bump_and_save_session_epoch must roll back"
+            admin_epoch, 1,
+            "failed bump_and_save_admin_epoch must roll back"
         );
-        assert_eq!(store2.bump_and_save_session_epoch().await.unwrap(), 2);
+        assert_eq!(store2.bump_and_save_admin_epoch().await.unwrap(), 2);
         assert!(
             chains.get(&a).unwrap().grant().is_none(),
             "failed save_record must not leak into subsequent saves"
@@ -741,9 +808,9 @@ mod tests {
                 .unwrap()
         );
         drop(store2);
-        let (_, _, sepoch2, _) =
-            VaultStore::open(dir, &key, &bindings, Instant::now(), 100).unwrap();
-        assert_eq!(sepoch2, 2);
+        let (_, admin_epoch2, _) =
+            VaultStore::open(dir, &key, &bindings, Instant::now(), now_u).unwrap();
+        assert_eq!(admin_epoch2, 2);
     }
 
     #[test]
@@ -755,7 +822,7 @@ mod tests {
         let mut rec = Chain::Granted(iss, grant("a", None)).to_stored([9u8; 32]);
         let g = rec.grant.as_mut().unwrap();
         (g.expires_at, g.lifetime_secs) = (Some(u64::MAX), Some(u64::MAX));
-        let c = rec.hydrate_chain([9u8; 32], Instant::now(), 1_750_000_000);
+        let c = rec.hydrate_chain([9u8; 32], Instant::now(), UnixSecs::new(1_750_000_000));
         assert!(c.grant().unwrap().expires_mono.is_some());
     }
 }

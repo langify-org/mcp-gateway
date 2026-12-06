@@ -1,5 +1,6 @@
-//! Zero-JS Maud HTML templates for the operator Web UI (`server.ui_listen`).
+//! Zero-JS Maud HTML templates for the private operator Web UI (`server.ui_listen`).
 
+use gateway_auth::MAX_APPROVED_CODES;
 use maud::{Markup, html};
 use token_vault::{CredentialId, CredentialStateKind, CredentialStatus, EndpointsSummary};
 
@@ -42,30 +43,82 @@ pub(super) fn render_login(state: &UiState, error: Option<&str>) -> Markup {
 pub(super) fn render_dashboard(
     state: &UiState,
     creds: &[CredentialStatus],
+    pending_approvals: usize,
     notice: Option<Notice>,
+    approval_error: Option<&str>,
 ) -> Markup {
     let cfg = state.cfg();
+    let clients: Vec<&str> = state.auth().client_ids().map(|c| c.as_str()).collect();
+    let endpoints: Vec<&str> = state.auth().endpoint_names().map(|e| e.as_str()).collect();
+
     page(
         &cfg.title,
         html! {
             header {
                 h1 { (&cfg.title) }
-                @if !cfg.is_unauthenticated {
+                @if !cfg.allow_unauthenticated {
                     form method="post" action=(state.path("/logout")) {
                         button type="submit" { "Logout" }
                     }
                 }
             }
-            @if cfg.is_unauthenticated {
+            @if cfg.allow_unauthenticated {
                 div class="banner warn" {
                     strong { "Warning: " }
-                    "Unauthenticated UI mode is enabled (loopback only). Anyone with local access can manage OAuth credentials."
+                    "Unauthenticated UI mode is enabled (loopback only). Anyone with local access \
+                     can manage BOTH upstream Vault credentials AND downstream TV-Login approvals."
                 }
             }
             @if let Some((class, msg)) = notice.map(Notice::banner) {
                 div class=(class) { (msg) }
             }
-            @for cred in creds { (render_credential_card(state, cred)) }
+            section class="card" {
+                div class="row" {
+                    h2 { "Approve Downstream MCP Client (TV-Login)" }
+                    span class="badge" { "Pending: " (pending_approvals) " / " (MAX_APPROVED_CODES) }
+                }
+                p class="muted" {
+                    "Enter the 10-character confirmation code shown in the client browser and \
+                     choose the configured client and target endpoint."
+                }
+                @if let Some(err) = approval_error {
+                    p class="banner err" { (err) }
+                }
+                form method="post" action=(state.path("/approvals")) {
+                    label for="code" { "Confirmation Code" }
+                    input id="code" name="code" type="text" required autocomplete="off" placeholder="XXXXX-XXXXX";
+                    label for="client_id" { "Client" }
+                    select id="client_id" name="client_id" required {
+                        @for cid in &clients {
+                            option value=(cid) { (cid) }
+                        }
+                    }
+                    label for="endpoint" { "Target Endpoint" }
+                    select id="endpoint" name="endpoint" required {
+                        @for ep in &endpoints {
+                            option value=(ep) { (ep) }
+                        }
+                    }
+                    div class="actions" {
+                        button class="primary" type="submit" { "Approve Code" }
+                    }
+                }
+                @if pending_approvals > 0 {
+                    div class="actions" {
+                        form method="post" action=(state.path("/approvals/clear")) {
+                            button class="danger" type="submit" { "Clear Pending Approvals" }
+                        }
+                    }
+                }
+            }
+            h2 { "Upstream Credentials" }
+            @if creds.is_empty() {
+                section class="card" {
+                    p class="muted" { "No upstream credentials configured (all upstreams are unauthenticated)." }
+                }
+            } @else {
+                @for cred in creds { (render_credential_card(state, cred)) }
+            }
         },
     )
 }
@@ -95,11 +148,11 @@ fn render_credential_card(state: &UiState, cred: &CredentialStatus) -> Markup {
             }
             div class="meta" {
                 div {
-                    span class="k" { "Routes" }
-                    @if cred.routes.is_empty() { "—" } @else {
-                        @for (i, r) in cred.routes.iter().enumerate() {
+                    span class="k" { "Upstreams" }
+                    @if cred.upstreams.is_empty() { "—" } @else {
+                        @for (i, u) in cred.upstreams.iter().enumerate() {
                             @if i > 0 { ", " }
-                            code { (r) }
+                            code { (u.as_str()) }
                         }
                     }
                 }

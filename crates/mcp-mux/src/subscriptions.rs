@@ -1,11 +1,25 @@
-//! `subscriptions/listen` SSE multiplexing, acknowledgment, keepalive, and drop cleanup (`M9`).
+//! `subscriptions/listen` SSE multiplexing, resilience, expiry, backpressure, and cleanup (§4.3).
+//!
+//! Enforces:
+//! - Per-caller (`max_subscriptions_per_caller`, default 4) and per-endpoint
+//!   (`max_concurrent_subscriptions`, default 16) caps (HTTP `429` when exceeded).
+//! - Unqualified URI/taskId rejection with `-32602` (HTTP `400`).
+//! - Uses [`crate::UpstreamTransport::open_stream`] — quiet upstreams NEVER idle-timeout.
+//! - Emits `notifications/subscriptions/acknowledged` as the strict first frame (never re-acks).
+//! - Reconnects unexpectedly dropped upstream streams with bounded exponential backoff and
+//!   synthesizes `list_changed` / `resources/updated` recovery notifications upon recovery;
+//!   emits terminal JSON-RPC `-32603` error ONLY when recovery exhausts max retries.
+//! - Bounds stream lifetime by [`CallContext::grant_exp`] AND graceful shutdown signal,
+//!   emitting official `SubscriptionsListenResult { resultType: "complete", _meta: { subscriptionId } }`.
+//! - Enforces `downstream_sse_write_timeout` (default 30s) so stalled slow readers drop promptly
+//!   and release upstream tasks, `stream_permits`, and subscription quotas immediately.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{self, HeaderName, HeaderValue};
+use gateway_core::UpstreamId;
+use http::header;
 use http::{Response, StatusCode};
 use http_body::Frame;
 use http_body_util::BodyExt;
@@ -14,13 +28,23 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tracing::warn;
 
-use crate::codec::{UpstreamId, decode_name, decode_uri, encode_name, encode_uri};
+use crate::codec::{decode_name, decode_uri, encode_name, encode_uri};
 use crate::headers::{X_ACCEL_BUFFERING, is_sse_content_type};
-use crate::protocol::{META_SUBSCRIPTION_ID, MuxBody, err_invalid_params};
+use crate::protocol::{
+    ERR_INTERNAL_ERROR, ERR_UPSTREAM_OVERLOADED, META_SUBSCRIPTION_ID, MuxBody, err_invalid_params,
+    jsonrpc_error_response, jsonrpc_error_value,
+};
 use crate::rewrite::rewrite_notification;
-use crate::sse::{AbortOnDrop, SSE_KEEPALIVE, SseEvent, SseParser, channel_body, format_sse_json};
-use crate::transport::UpstreamTransport;
-use crate::upstream::{UpstreamManager, UpstreamMode, UpstreamRpcSpec};
+use crate::runtime::{MuxRuntimeState, SharedPermitSlot};
+use crate::sse::{
+    AbortOnDrop, DropCallback, SSE_KEEPALIVE, SseEvent, SseParser, channel_body, format_sse_json,
+};
+use crate::transport::{CallContext, UpstreamTransport};
+use crate::upstream::{UpstreamClient, UpstreamRpcSpec};
+
+/// Bounded downstream SSE buffer capacity (small enough that stalled slow readers trigger
+/// `downstream_sse_write_timeout` promptly without unbounded RAM growth).
+const DOWNSTREAM_SSE_CHANNEL_CAPACITY: usize = 16;
 
 struct ParsedNotifications {
     tools_list_changed: Option<bool>,
@@ -73,15 +97,21 @@ fn parse_notifications_param(params: Option<&Value>) -> Result<ParsedNotificatio
     })
 }
 
-/// Timing and framing bounds for `subscriptions/listen` (`M9`).
+/// Timing, resilience, and quota parameters for `subscriptions/listen`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SubscriptionListenConfig {
     pub(crate) keepalive_interval: Duration,
     pub(crate) ack_timeout: Duration,
+    pub(crate) downstream_sse_write_timeout: Duration,
+    pub(crate) max_reconnect_attempts: usize,
+    pub(crate) reconnect_base_backoff: Duration,
+    pub(crate) reconnect_max_backoff: Duration,
+    pub(crate) max_subscriptions_per_caller: usize,
+    pub(crate) max_concurrent_subscriptions: usize,
     pub(crate) max_event_bytes: usize,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct HonoredSubset {
     tools: bool,
     prompts: bool,
@@ -136,19 +166,38 @@ impl HonoredSubset {
 
 struct ConnectedSubscription {
     upstream: UpstreamId,
+    spec: UpstreamRpcSpec,
     body: MuxBody,
     parser: SseParser,
     buffered_events: Vec<SseEvent>,
     honored: HonoredSubset,
 }
 
-/// Handles MCP `2026-07-28` `subscriptions/listen` (`M9`).
+enum UpstreamSubSignal {
+    Notification(Value),
+    PermanentFailure {
+        upstream: UpstreamId,
+        detail: String,
+    },
+}
+
+enum PumpExit {
+    /// Upstream sent a clean JSON-RPC `result` completion frame.
+    CleanComplete,
+    /// Downstream receiver closed — stop immediately.
+    DownstreamClosed,
+    /// Unexpected EOF, I/O error, parse/size error, or upstream JSON-RPC error.
+    UnexpectedDrop(String),
+}
+
+/// Handles MCP `2026-07-28` `subscriptions/listen` (§4.3).
 pub(crate) async fn handle_subscriptions_listen<T: UpstreamTransport + 'static>(
+    ctx: &CallContext,
     upstreams: &[UpstreamId],
-    manager: &Arc<UpstreamManager<T>>,
+    client: &UpstreamClient<T>,
+    runtime: &MuxRuntimeState,
     req_id: Value,
     params: Option<&Value>,
-    extra_headers: Vec<(HeaderName, HeaderValue)>,
     config: SubscriptionListenConfig,
 ) -> Response<MuxBody> {
     let parsed = match parse_notifications_param(params) {
@@ -156,31 +205,39 @@ pub(crate) async fn handle_subscriptions_listen<T: UpstreamTransport + 'static>(
         Err(msg) => return err_invalid_params(req_id, msg),
     };
 
-    let client_meta = params
-        .and_then(Value::as_object)
-        .and_then(|p| p.get("_meta"))
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-
-    // Partition qualified resourceSubscriptions and taskIds per upstream.
+    // Validate & partition qualified resourceSubscriptions per upstream.
+    // Fail-closed with -32602 when a client passes an unqualified URI (§4.1)!
+    let known: BTreeSet<&UpstreamId> = upstreams.iter().collect();
     let mut res_by_upstream: BTreeMap<UpstreamId, Vec<String>> = BTreeMap::new();
     if let Some(ref uris) = parsed.resource_subscriptions {
         for quri in uris {
-            if let Some((u, inner)) = decode_uri(quri)
-                && manager.has_upstream(&u)
-            {
+            let Some((u, inner)) = decode_uri(quri) else {
+                return err_invalid_params(
+                    req_id,
+                    format!(
+                        "invalid resource URI {quri:?} in resourceSubscriptions: expected qualified URI with prefix 'x-mcpgw:<upstream>/'"
+                    ),
+                );
+            };
+            if known.contains(&u) {
                 res_by_upstream.entry(u).or_default().push(inner.to_owned());
             }
         }
     }
 
+    // Validate & partition qualified taskIds per upstream.
     let mut tasks_by_upstream: BTreeMap<UpstreamId, Vec<String>> = BTreeMap::new();
     if let Some(ref tids) = parsed.task_ids {
         for qtid in tids {
-            if let Some((u, inner)) = decode_name(qtid)
-                && manager.has_upstream(&u)
-            {
+            let Some((u, inner)) = decode_name(qtid) else {
+                return err_invalid_params(
+                    req_id,
+                    format!(
+                        "invalid taskId {qtid:?} in taskIds: expected qualified taskId '<upstream>__<id>'"
+                    ),
+                );
+            };
+            if known.contains(&u) {
                 tasks_by_upstream
                     .entry(u)
                     .or_default()
@@ -189,11 +246,53 @@ pub(crate) async fn handle_subscriptions_listen<T: UpstreamTransport + 'static>(
         }
     }
 
-    // Build per-upstream subscription specs.
+    // Pre-admission quota check: per-caller & per-endpoint caps (HTTP 429 on exhaustion).
+    let permit = match runtime.subscriptions().try_acquire(
+        &ctx.grant_id,
+        config.max_subscriptions_per_caller,
+        config.max_concurrent_subscriptions,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            return jsonrpc_error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                req_id,
+                ERR_UPSTREAM_OVERLOADED,
+                e.to_string(),
+                None,
+            );
+        }
+    };
+    let permit_slot = SharedPermitSlot::new(permit);
+
+    let remaining_lifetime = ctx.remaining_lifetime();
+    let mut shutdown = runtime.shutdown_signal();
+
+    // If the grant is already expired or server is already shutting down, emit empty ack +
+    // official SubscriptionsListenResult completion without opening upstream streams.
+    if remaining_lifetime.is_zero() || shutdown.is_triggered() {
+        let ack_msg = build_ack_message(&req_id, &parsed, &[]);
+        let complete_msg = build_complete_message(&req_id);
+        permit_slot.release();
+
+        let (out_tx, out_rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+        let _ = out_tx.try_send(Ok(Frame::data(format_sse_json(&ack_msg))));
+        let _ = out_tx.try_send(Ok(Frame::data(format_sse_json(&complete_msg))));
+        drop(out_tx);
+        return sse_subscription_response(out_rx, Vec::new(), None);
+    }
+
+    let client_meta = params
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("_meta"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    // Build per-upstream subscription specs (NEVER forward Mcp-Param-* headers per §4.2!).
     let mut targets: Vec<(UpstreamId, UpstreamRpcSpec)> = Vec::new();
     for u in upstreams {
-        // Skip upstreams already known to be 2025-xx (they do not implement subscriptions/listen).
-        if matches!(manager.mode_of(u).await, Some(UpstreamMode::V2025(_))) {
+        if client.is_compat2025(u).await {
             continue;
         }
 
@@ -237,23 +336,21 @@ pub(crate) async fn handle_subscriptions_listen<T: UpstreamTransport + 'static>(
         targets.push((
             u.clone(),
             UpstreamRpcSpec {
-                id: req_id.clone(),
                 method: "subscriptions/listen".to_owned(),
                 params: up_params,
                 mcp_name: None,
-                extra_headers: extra_headers.clone(),
+                extra_headers: Vec::new(),
             },
         ));
     }
 
-    // Open all target upstream subscriptions in parallel with bounded ack timeout.
-    // Using JoinSet guarantees all pending upstream connections are aborted immediately
-    // if the downstream client disconnects during the connect phase (M9, M10).
+    // Open all target upstream subscriptions in parallel via open_stream with bounded ack timeout.
+    // Dropping this future aborts the JoinSet AND drops permit_slot immediately!
     let mut connect_tasks = JoinSet::new();
     for (u, spec) in targets {
-        let mgr = Arc::clone(manager);
+        let cli = client.clone();
         connect_tasks.spawn(async move {
-            connect_one_subscription(mgr, u, spec, config.ack_timeout, config.max_event_bytes).await
+            connect_one_subscription(cli, u, spec, config.ack_timeout, config.max_event_bytes).await
         });
     }
 
@@ -265,14 +362,157 @@ pub(crate) async fn handle_subscriptions_listen<T: UpstreamTransport + 'static>(
     }
     connected.sort_by(|a, b| a.upstream.cmp(&b.upstream));
 
-    // Compute merged honored subset for notifications/subscriptions/acknowledged.
+    let ack_msg = build_ack_message(&req_id, &parsed, &connected);
+
+    let (out_tx, out_rx) =
+        mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(DOWNSTREAM_SSE_CHANNEL_CAPACITY);
+    let (ev_tx, mut ev_rx) = mpsc::channel::<UpstreamSubSignal>(64);
+
+    // Spawn one reader/reconnector task per connected upstream stream.
+    // Ownership of `upstream_guards` is moved INTO `driver_handle` so that EITHER:
+    // - stalled slow-reader timeout / expiry / shutdown inside `driver_handle`, OR
+    // - client drop of `ChannelBody` (which aborts `driver_handle`)
+    // aborts ALL upstream streams and releases `stream_permits` immediately!
+    let mut upstream_guards: Vec<AbortOnDrop> = Vec::with_capacity(connected.len());
+    for conn in connected {
+        let tx = ev_tx.clone();
+        let sub_id = req_id.clone();
+        let cli = client.clone();
+        let handle = tokio::spawn(async move {
+            pump_upstream_with_reconnect(cli, conn, sub_id, config, tx).await;
+        });
+        upstream_guards.push(AbortOnDrop(handle.abort_handle()));
+    }
+    // Drop local sender so `ev_rx.recv()` returns `None` once all upstream tasks complete.
+    drop(ev_tx);
+
+    let driver_permit = permit_slot.clone();
+    let driver_handle = tokio::spawn(async move {
+        // Ensure upstream tasks and permit are always released when driver exits for any reason.
+        struct DriverCleanup {
+            _upstream_guards: Vec<AbortOnDrop>,
+            permit: SharedPermitSlot,
+        }
+        impl Drop for DriverCleanup {
+            fn drop(&mut self) {
+                self.permit.release();
+            }
+        }
+        let _cleanup = DriverCleanup {
+            _upstream_guards: upstream_guards,
+            permit: driver_permit,
+        };
+
+        let write_timeout = config.downstream_sse_write_timeout;
+
+        // 1. Emit notifications/subscriptions/acknowledged as the STRICT FIRST SSE event.
+        if !send_with_timeout(&out_tx, format_sse_json(&ack_msg), write_timeout).await {
+            return;
+        }
+
+        // 2. Forward multiplexed notifications, emit keepalives, and honor grant_exp & shutdown.
+        let keepalive_interval = config.keepalive_interval;
+        let keepalive = tokio::time::sleep(keepalive_interval);
+        tokio::pin!(keepalive);
+
+        let expiry = tokio::time::sleep(remaining_lifetime);
+        tokio::pin!(expiry);
+
+        loop {
+            tokio::select! {
+                biased;
+                () = shutdown.wait() => {
+                    let complete_msg = build_complete_message(&req_id);
+                    let _ = send_with_timeout(&out_tx, format_sse_json(&complete_msg), write_timeout).await;
+                    return;
+                }
+                () = &mut expiry => {
+                    let complete_msg = build_complete_message(&req_id);
+                    let _ = send_with_timeout(&out_tx, format_sse_json(&complete_msg), write_timeout).await;
+                    return;
+                }
+                maybe_sig = ev_rx.recv() => {
+                    match maybe_sig {
+                        Some(UpstreamSubSignal::Notification(msg)) => {
+                            if !send_with_timeout(&out_tx, format_sse_json(&msg), write_timeout).await {
+                                warn!("downstream SSE reader stalled; terminating subscription stream");
+                                return;
+                            }
+                            keepalive.as_mut().reset(tokio::time::Instant::now() + keepalive_interval);
+                        }
+                        Some(UpstreamSubSignal::PermanentFailure { upstream, detail }) => {
+                            let err_msg = jsonrpc_error_value(
+                                req_id,
+                                ERR_INTERNAL_ERROR,
+                                format!("subscribed upstream {upstream} failed permanently after reconnect retries: {detail}"),
+                                None,
+                            );
+                            let _ = send_with_timeout(&out_tx, format_sse_json(&err_msg), write_timeout).await;
+                            return;
+                        }
+                        None => {
+                            let complete_msg = build_complete_message(&req_id);
+                            let _ = send_with_timeout(&out_tx, format_sse_json(&complete_msg), write_timeout).await;
+                            return;
+                        }
+                    }
+                }
+                () = &mut keepalive => {
+                    if !send_with_timeout(&out_tx, Bytes::from_static(SSE_KEEPALIVE), write_timeout).await {
+                        warn!("downstream SSE reader stalled during keepalive; terminating subscription stream");
+                        return;
+                    }
+                    keepalive.as_mut().reset(tokio::time::Instant::now() + keepalive_interval);
+                }
+            }
+        }
+    });
+
+    let drop_permit = permit_slot;
+    sse_subscription_response(
+        out_rx,
+        vec![AbortOnDrop(driver_handle.abort_handle())],
+        Some(DropCallback::new(move || drop_permit.release())),
+    )
+}
+
+fn sse_subscription_response(
+    out_rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
+    guards: Vec<AbortOnDrop>,
+    on_drop: Option<DropCallback>,
+) -> Response<MuxBody> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(X_ACCEL_BUFFERING, "no")
+        .body(channel_body(out_rx, guards, on_drop))
+        .expect("static SSE response headers are valid")
+}
+
+async fn send_with_timeout(
+    out_tx: &mpsc::Sender<Result<Frame<Bytes>, std::io::Error>>,
+    data: Bytes,
+    timeout: Duration,
+) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, out_tx.send(Ok(Frame::data(data)))).await,
+        Ok(Ok(()))
+    )
+}
+
+fn build_ack_message(
+    req_id: &Value,
+    parsed: &ParsedNotifications,
+    connected: &[ConnectedSubscription],
+) -> Value {
     let mut honored_tools = false;
     let mut honored_prompts = false;
     let mut honored_resources = false;
     let mut honored_uris: BTreeSet<String> = BTreeSet::new();
     let mut honored_tasks: BTreeSet<String> = BTreeSet::new();
 
-    for conn in &connected {
+    for conn in connected {
         honored_tools |= conn.honored.tools;
         honored_prompts |= conn.honored.prompts;
         honored_resources |= conn.honored.resources;
@@ -313,7 +553,7 @@ pub(crate) async fn handle_subscriptions_listen<T: UpstreamTransport + 'static>(
         );
     }
 
-    let ack_msg = json!({
+    json!({
         "jsonrpc": "2.0",
         "method": "notifications/subscriptions/acknowledged",
         "params": {
@@ -322,99 +562,32 @@ pub(crate) async fn handle_subscriptions_listen<T: UpstreamTransport + 'static>(
                 META_SUBSCRIPTION_ID: req_id,
             }
         }
-    });
+    })
+}
 
-    let (out_tx, out_rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(64);
-    let (ev_tx, mut ev_rx) = mpsc::channel::<Value>(64);
-
-    let mut abort_guards: Vec<AbortOnDrop> = Vec::with_capacity(connected.len() + 1);
-
-    // Spawn one reader task per connected upstream stream. Every handle is attached
-    // to `abort_guards` so dropping the downstream HTTP stream cancels ALL upstream
-    // subscriptions immediately (M9, M10).
-    for conn in connected {
-        let tx = ev_tx.clone();
-        let sub_id = req_id.clone();
-        let handle = tokio::spawn(async move {
-            pump_upstream_subscription(conn, sub_id, tx).await;
-        });
-        abort_guards.push(AbortOnDrop(handle.abort_handle()));
-    }
-    // Drop the local sender so `ev_rx.recv()` returns `None` once ALL upstream tasks finish.
-    drop(ev_tx);
-
-    // Spawn the downstream SSE multiplexer & keepalive driver task.
-    let driver_handle = tokio::spawn(async move {
-        // 1. Emit notifications/subscriptions/acknowledged as the VERY FIRST SSE event.
-        if out_tx
-            .send(Ok(Frame::data(format_sse_json(&ack_msg))))
-            .await
-            .is_err()
-        {
-            return;
-        }
-
-        // 2. Forward multiplexed notifications & send `: keepalive\n\n` every keepalive_interval.
-        let keepalive_interval = config.keepalive_interval;
-        let keepalive = tokio::time::sleep(keepalive_interval);
-        tokio::pin!(keepalive);
-
-        loop {
-            tokio::select! {
-                maybe_msg = ev_rx.recv() => {
-                    match maybe_msg {
-                        Some(msg) => {
-                            if out_tx.send(Ok(Frame::data(format_sse_json(&msg)))).await.is_err() {
-                                return;
-                            }
-                            keepalive.as_mut().reset(tokio::time::Instant::now() + keepalive_interval);
-                        }
-                        None => {
-                            // All upstream subscription streams ended cleanly -> emit graceful completion response (M9).
-                            let complete_msg = json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "result": {
-                                    "resultType": "complete",
-                                    "_meta": {
-                                        META_SUBSCRIPTION_ID: req_id,
-                                    }
-                                }
-                            });
-                            let _ = out_tx.send(Ok(Frame::data(format_sse_json(&complete_msg)))).await;
-                            return;
-                        }
-                    }
-                }
-                () = &mut keepalive => {
-                    if out_tx.send(Ok(Frame::data(Bytes::from_static(SSE_KEEPALIVE)))).await.is_err() {
-                        return;
-                    }
-                    keepalive.as_mut().reset(tokio::time::Instant::now() + keepalive_interval);
-                }
+/// Builds an official MCP `2026-07-28` `SubscriptionsListenResult` completion envelope.
+fn build_complete_message(req_id: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "resultType": "complete",
+            "_meta": {
+                META_SUBSCRIPTION_ID: req_id,
             }
         }
-    });
-    abort_guards.push(AbortOnDrop(driver_handle.abort_handle()));
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header(X_ACCEL_BUFFERING, "no")
-        .body(channel_body(out_rx, abort_guards, None))
-        .expect("static SSE response headers are valid")
+    })
 }
 
 async fn connect_one_subscription<T: UpstreamTransport>(
-    manager: Arc<UpstreamManager<T>>,
+    client: UpstreamClient<T>,
     upstream: UpstreamId,
     spec: UpstreamRpcSpec,
     ack_timeout: Duration,
     max_event_bytes: usize,
 ) -> Option<ConnectedSubscription> {
     let connect_fut = async {
-        let resp = match manager.open_subscription(&upstream, &spec).await {
+        let resp = match client.open_subscription(&upstream, &spec).await {
             Ok(r) => r,
             Err(e) => {
                 warn!(upstream = %upstream, error = %e, "upstream subscription connect failed");
@@ -435,8 +608,6 @@ async fn connect_one_subscription<T: UpstreamTransport>(
         let mut parser = SseParser::new(max_event_bytes);
         let mut initial_events: Vec<SseEvent> = Vec::new();
 
-        // Read until we receive at least one SSE event (expected: notifications/subscriptions/acknowledged)
-        // or the stream closes.
         while initial_events.is_empty() {
             match body.frame().await {
                 Some(Ok(frame)) => {
@@ -494,8 +665,6 @@ async fn connect_one_subscription<T: UpstreamTransport>(
             }
         }
         if !consumed_as_ack {
-            // Upstream omitted ack and sent a notification directly; honor requested flags
-            // and keep the event for delivery.
             if let Some(req_notifs) = spec.params.get("notifications").and_then(Value::as_object) {
                 honored = HonoredSubset::from_json(&upstream, req_notifs);
             }
@@ -506,6 +675,7 @@ async fn connect_one_subscription<T: UpstreamTransport>(
 
     Some(ConnectedSubscription {
         upstream,
+        spec,
         body,
         parser,
         buffered_events: remaining_events,
@@ -513,62 +683,236 @@ async fn connect_one_subscription<T: UpstreamTransport>(
     })
 }
 
-async fn pump_upstream_subscription(
+async fn pump_upstream_with_reconnect<T: UpstreamTransport>(
+    client: UpstreamClient<T>,
     mut conn: ConnectedSubscription,
     sub_id: Value,
-    tx: mpsc::Sender<Value>,
+    config: SubscriptionListenConfig,
+    tx: mpsc::Sender<UpstreamSubSignal>,
 ) {
-    // First process any trailing events that arrived in the same chunk as the ack.
-    for ev in conn.buffered_events.drain(..) {
-        if !handle_upstream_sub_event(&conn.upstream, &sub_id, ev, &tx).await {
-            return;
-        }
-    }
+    // Remember the originally acknowledged contract for this upstream so recovery
+    // notifications maintain consistency without sending a non-standard second ack.
+    let original_honored = conn.honored.clone();
 
-    while let Some(frame_res) = conn.body.frame().await {
-        let Ok(frame) = frame_res else {
-            return;
-        };
-        let Ok(data) = frame.into_data() else {
-            continue;
-        };
-        let Ok(events) = conn.parser.push(&data) else {
-            return;
-        };
-        for ev in events {
-            if !handle_upstream_sub_event(&conn.upstream, &sub_id, ev, &tx).await {
-                return;
+    loop {
+        match pump_once(&mut conn, &sub_id, &tx).await {
+            PumpExit::CleanComplete | PumpExit::DownstreamClosed => return,
+            PumpExit::UnexpectedDrop(reason) => {
+                warn!(
+                    upstream = %conn.upstream,
+                    reason = %reason,
+                    "upstream subscription stream dropped unexpectedly; attempting bounded reconnect"
+                );
+
+                let mut reconnected = None;
+                for attempt in 0..config.max_reconnect_attempts {
+                    let shift = u32::try_from(attempt.min(16)).unwrap_or(16);
+                    let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+                    let delay = config
+                        .reconnect_base_backoff
+                        .saturating_mul(factor)
+                        .min(config.reconnect_max_backoff);
+
+                    tokio::select! {
+                        () = tokio::time::sleep(delay) => {}
+                        () = tx.closed() => return,
+                    }
+
+                    if let Some(fresh) = connect_one_subscription(
+                        client.clone(),
+                        conn.upstream.clone(),
+                        conn.spec.clone(),
+                        config.ack_timeout,
+                        config.max_event_bytes,
+                    )
+                    .await
+                    {
+                        reconnected = Some(fresh);
+                        break;
+                    }
+                }
+
+                let Some(fresh) = reconnected else {
+                    let _ = tx
+                        .send(UpstreamSubSignal::PermanentFailure {
+                            upstream: conn.upstream,
+                            detail: reason,
+                        })
+                        .await;
+                    return;
+                };
+
+                // Synthesize recovery list_changed / resources/updated notifications so
+                // the client refreshes state that may have changed during the outage.
+                if !emit_recovery_notifications(&original_honored, &sub_id, &tx).await {
+                    return;
+                }
+
+                conn = fresh;
             }
         }
     }
 }
 
-/// Processes one upstream SSE event. Returns `false` if this upstream stream
-/// finished (graceful completion response) or the downstream closed.
+async fn emit_recovery_notifications(
+    honored: &HonoredSubset,
+    sub_id: &Value,
+    tx: &mpsc::Sender<UpstreamSubSignal>,
+) -> bool {
+    let list_methods = [
+        (honored.tools, "notifications/tools/list_changed"),
+        (honored.prompts, "notifications/prompts/list_changed"),
+        (honored.resources, "notifications/resources/list_changed"),
+    ];
+    for (enabled, method) in list_methods {
+        if enabled {
+            let notif = json!({
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": {
+                    "_meta": {
+                        META_SUBSCRIPTION_ID: sub_id,
+                    }
+                }
+            });
+            if tx
+                .send(UpstreamSubSignal::Notification(notif))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+    }
+
+    for q_uri in &honored.resource_uris {
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/resources/updated",
+            "params": {
+                "uri": q_uri,
+                "_meta": {
+                    META_SUBSCRIPTION_ID: sub_id,
+                }
+            }
+        });
+        if tx
+            .send(UpstreamSubSignal::Notification(notif))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+async fn pump_once(
+    conn: &mut ConnectedSubscription,
+    sub_id: &Value,
+    tx: &mpsc::Sender<UpstreamSubSignal>,
+) -> PumpExit {
+    for ev in conn.buffered_events.drain(..) {
+        if let Some(exit) = handle_upstream_sub_event(&conn.upstream, sub_id, ev, tx).await {
+            return exit;
+        }
+    }
+
+    loop {
+        match conn.body.frame().await {
+            Some(Ok(frame)) => {
+                let Ok(data) = frame.into_data() else {
+                    continue;
+                };
+                let events = match conn.parser.push(&data) {
+                    Ok(evs) => evs,
+                    Err(e) => return PumpExit::UnexpectedDrop(format!("SSE parse error: {e}")),
+                };
+                for ev in events {
+                    if let Some(exit) =
+                        handle_upstream_sub_event(&conn.upstream, sub_id, ev, tx).await
+                    {
+                        return exit;
+                    }
+                }
+            }
+            Some(Err(e)) => return PumpExit::UnexpectedDrop(format!("I/O error: {e}")),
+            None => {
+                return PumpExit::UnexpectedDrop(
+                    "stream closed without completion result".to_owned(),
+                );
+            }
+        }
+    }
+}
+
+/// Processes one upstream SSE event on a subscription stream.
+/// Returns `Some(PumpExit)` if pumping should stop, or `None` to keep reading.
 async fn handle_upstream_sub_event(
     upstream: &UpstreamId,
     sub_id: &Value,
     ev: SseEvent,
-    tx: &mpsc::Sender<Value>,
-) -> bool {
+    tx: &mpsc::Sender<UpstreamSubSignal>,
+) -> Option<PumpExit> {
     let Ok(mut val) = serde_json::from_str::<Value>(&ev.data) else {
-        return true;
+        warn!(upstream = %upstream, "dropping malformed JSON event on subscription stream");
+        return None;
     };
 
-    // Upstream graceful completion response -> end this upstream reader cleanly.
-    if val.get("id").is_some()
-        && (val.get("result").is_some() || val.get("error").is_some_and(Value::is_object))
-    {
-        return false;
+    let has_method = val.get("method").and_then(Value::as_str).is_some();
+    let has_id = val.get("id").is_some();
+
+    // Drop server-initiated requests (frames having BOTH method and id).
+    if has_method && has_id {
+        warn!(
+            upstream = %upstream,
+            method = ?val.get("method"),
+            "dropping server-initiated request on subscription stream"
+        );
+        return None;
+    }
+
+    // Upstream JSON-RPC response: result -> clean completion, error -> unexpected drop.
+    if has_id && !has_method {
+        if val.get("result").is_some() {
+            return Some(PumpExit::CleanComplete);
+        }
+        if val.get("error").is_some_and(Value::is_object) {
+            return Some(PumpExit::UnexpectedDrop(
+                "upstream emitted JSON-RPC error on subscription stream".to_owned(),
+            ));
+        }
+        return None;
     }
 
     if let Some(method) = val.get("method").and_then(Value::as_str) {
+        // Never forward mid-stream notifications/subscriptions/acknowledged!
         if method == "notifications/subscriptions/acknowledged" {
-            return true;
+            warn!(upstream = %upstream, "dropping mid-stream notifications/subscriptions/acknowledged");
+            return None;
+        }
+        if !is_allowed_subscription_notification(method) {
+            warn!(upstream = %upstream, method, "dropping disallowed notification on subscription stream");
+            return None;
         }
         rewrite_notification(upstream, &mut val, Some(sub_id));
-        return tx.send(val).await.is_ok();
+        if tx.send(UpstreamSubSignal::Notification(val)).await.is_err() {
+            return Some(PumpExit::DownstreamClosed);
+        }
     }
 
-    true
+    None
+}
+
+fn is_allowed_subscription_notification(method: &str) -> bool {
+    matches!(
+        method,
+        "notifications/tools/list_changed"
+            | "notifications/prompts/list_changed"
+            | "notifications/resources/list_changed"
+            | "notifications/resources/updated"
+            | "notifications/tasks"
+            | "notifications/tasks/status"
+    )
 }

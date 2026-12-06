@@ -5,6 +5,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
+use gateway_core::clamp_token_lifetime_secs;
 use http::StatusCode;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -14,7 +15,7 @@ use zeroize::Zeroizing;
 use crate::chain::{Displaced, PinnedEndpoints, RegisteredClient};
 use crate::lifecycle::{OAuthTokens, RefreshHttpOutcome};
 use crate::outbound::{OutboundClient, OutboundError, RevokeAttempt};
-use crate::refined::{OutboundUrl, clamp_token_lifetime_secs};
+use crate::refined::OutboundUrl;
 use crate::secret::{
     Access, ExposeWitness, OAuthClient, Pkce, Refresh, Secret, SecretError, random_urlsafe,
 };
@@ -123,7 +124,7 @@ fn check_url(field: &str, raw: &str, lb: bool) -> Result<OutboundUrl, OAuthError
     Ok(u)
 }
 
-/// Interactive discovery (ONLY invoked by `Operator::begin`, NEVER by routine refresh).
+/// Interactive discovery (ONLY invoked by `VaultAdmin::begin_connect`, NEVER by routine refresh).
 pub(crate) async fn discover(
     out: &OutboundClient,
     common: &OAuthCommon,
@@ -608,7 +609,7 @@ fn parse_err(bytes: &Bytes, st: StatusCode) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::refined::MAX_EXPIRY_SECS;
+    use gateway_core::MAX_EXPIRY_SECS;
 
     #[test]
     fn sanitize_pkce_strict_iss_and_clamped_expiry() {

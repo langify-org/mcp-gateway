@@ -1,25 +1,23 @@
 # mcp-gateway (bin)
 
-`token-vault`・`oauth-server`・`mcp-mux` の 3 クレートを配線する CLI・HTTP サーバー・ゼロ JS UI の実行バイナリクレート。
+Layer 2 のコンポジションルート（CLI・HTTP/1.1 リスナー・ゼロ JS Maud UI・統合設定検証・ケイパビリティ配線）を担う実行バイナリクレート（[設計仕様](../../docs/design.ja.md)・[CONTRIBUTING.md](../../CONTRIBUTING.md)）。
 
 ## 責務
 
-- CLI サブコマンド
-  - `check --config <path> --offline`：シークレット未読込でスキーマ・参照整合性を検査（ビルド時安全）
-  - `check --config <path>`：シークレットファイル・長さ（32B 以上）・重複を含めて起動前検査
-  - `serve --config <path>`：リスナー起動および `SIGTERM` / `SIGINT` グレースフル終了
-- クロスドメイン整合性検査（`check --offline` で強制）
-  - `[mcp.endpoints.*.upstreams]` の参照先ルートが `[routes.*]` に存在すること
-  - `[mcp.endpoints.*.clients]` の参照先クライアントが `[mcp.clients.*]` に存在すること
-  - `ui.public_base_url` と `mcp.public_base_url` が同一ホスト名でないこと（Cookie スコープ分離）
-- HTTP リスナー（hyper HTTP/1.1：ヘッダ受信 30 秒上限・本文 1 MiB 上限）
-  - `mcp_listen`：`oauth-server::AuthServer`（`/.well-known/*`・`/authorize` ゼロ JS 承認 UI・`/token`・Bearer 検証）→ `mcp-mux::McpMux` → `token-vault::VaultClient`
-  - `ui_listen`：`token-vault::Operator` のゼロ JS 管理 UI（`/`, `/login`, `/logout`, `/auth/*`, `/api/status`）
-  - `proxy_listen`（任意）：`oauth-server::StaticBearerGate` → `token-vault::VaultClient` による生 HTTP 透過プロキシ
+- **CLI サブコマンド**
+  - `check --config <path> --offline`：シークレット未読込でスキーマ・参照整合性・ホスト分離・`M-5` 購読プール容量・平文認証 `extra_headers` 禁止・`/nix/store/` 秘密パス禁止・トポロジ警告を検証する単一ソース（Nix ビルド時ゲートと共有）。
+  - `check --config <path>`：Layer 1 クレートへシークレット検証を委譲し、Unix パーミッション警告（`mode & 0o077 != 0`）を出力する。
+  - `serve --config <path>`：公開面（`mcp_listen`）と管理面（`ui_listen`）を起動し、独立した接続セマフォとグレースフルシャットダウン（`MuxRuntimeState::trigger_shutdown`＋hyper drain＋`ShutdownHandle::drain`）を実行する。
+- **Snapshot / Runtime 分離とケイパビリティ配線（M-4・C1・C2）**
+  - 不変設定（`GatewayConfigSnapshot`）と長命可変状態（`GatewayRuntimeState`）を分離する。
+  - `/mcp` は `AuthServer::verify_authorization_header` → `EndpointTable::enter(&EndpointGrant)` 経由でのみ `McpMux<VaultTransport>` へ到達する（`EndpointTable` 外へ `Arc<McpMux>` を保持しない）。
+  - 管理 UI は `Guarded<VaultAdmin, OperatorProof>` 経由でのみ `VaultAdmin` を操作し、`POST /logout` で `bump_admin_epoch()`＋`AuthServer::set_admin_epoch()` を実行する。
+- **ゼロ JS HTTP サーフェス**
+  - `mcp_listen`：`/.well-known/*`、無状態 TV-Login（`GET /authorize`・`GET/POST /authorize/poll`、フロー別クッキー、`Sec-Purpose: prefetch` 耐性、`Referrer-Policy: no-referrer`）、`POST /token`、`/mcp*`。
+  - `ui_listen`：`GET/POST /login`、`POST /logout`、ダッシュボード（TV-Login 確認コード承認フォーム＋上流クレデンシャル一覧）、`POST /approvals`・`POST /approvals/clear`、`/auth/{start,callback,paste,revoke}/{id}`、`/api/status`。
 
 ## 境界・制約
 
 - `#![forbid(unsafe_code)]`
-- 暗号クレート（`sha2`, `subtle`, `chacha20poly1305`, `zeroize`, `getrandom`, `ring`）および TLS/HTTP クライアント（`reqwest`, `hyper-rustls`, `rustls`）への直接依存を持たない
-- `token-vault` と `oauth-server` の秘密型へ直接アクセスできない
-- 認証・Vault・MCP ロジックを自前で持たず、各ライブラリクレートへ委譲する
+- 鍵付き暗号クレートおよび TLS/HTTP クライアントクレートへの直接依存ゼロ（`tests/arch_constraints.rs` で `cargo metadata` 検証）。
+- `token-vault`・`gateway-auth` の秘密型へ直接アクセスできない。

@@ -1,3 +1,4 @@
+use std::error::Error as StdError;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -30,7 +31,6 @@ use crate::spec::InjectAs;
 
 pub(crate) const MAX_OAUTH_BODY_BYTES: usize = 256 * 1024;
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(30);
-const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
 const REVOKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
@@ -41,6 +41,10 @@ pub(crate) enum OutboundError {
     Request(#[from] hyper_util::client::legacy::Error),
     #[error("HTTP response body failed: {0}")]
     Body(#[from] hyper::Error),
+    #[error("HTTP connect timed out")]
+    ConnectTimeout,
+    #[error("HTTP response header timed out")]
+    HeaderTimeout,
     #[error("HTTP request timed out")]
     Timeout,
     #[error("response body exceeded {0} bytes")]
@@ -114,6 +118,25 @@ where
             }
         })
     }
+}
+
+fn is_connect_timeout(err: &hyper_util::client::legacy::Error) -> bool {
+    if !err.is_connect() {
+        return false;
+    }
+    let mut cur: Option<&(dyn StdError + 'static)> = err.source();
+    while let Some(src) = cur {
+        if let Some(ConnectTimeoutError::Timeout) = src.downcast_ref::<ConnectTimeoutError>() {
+            return true;
+        }
+        if let Some(io_err) = src.downcast_ref::<std::io::Error>()
+            && io_err.kind() == std::io::ErrorKind::TimedOut
+        {
+            return true;
+        }
+        cur = src.source();
+    }
+    false
 }
 
 type HyperConnector = ConnectTimeoutConnector<HttpsConnector<HttpConnector>>;
@@ -283,24 +306,34 @@ impl OutboundClient {
         }
     }
 
-    /// Sends outbound request with bounded response-header timeout; body stream stays unbounded (SSE).
+    /// Sends an armed outbound request with bounded response-header timeout, injecting
+    /// per-upstream secret headers and optional credential auth with `set_sensitive(true)`.
     pub(crate) async fn send_upstream_request(
         &self,
         armed: Armed<'_, VaultBody>,
-        auth: UpstreamAuthRef<'_>,
+        auth: Option<UpstreamAuthRef<'_>>,
+        header_timeout: Duration,
     ) -> Result<Response<Incoming>, OutboundError> {
-        let (name, val) = upstream_auth_header(auth)?;
         let mut req = Request::builder()
             .method(armed.method)
-            .uri(to_uri(&armed.target)?)
+            .uri(armed.uri)
             .body(armed.body)
             .map_err(|e| OutboundError::Build(e.to_string()))?;
         *req.headers_mut() = armed.headers;
-        req.headers_mut().insert(name, val);
-        tokio::time::timeout(PROXY_HEADER_TIMEOUT, self.0.request(req))
-            .await
-            .map_err(|_| OutboundError::Timeout)?
-            .map_err(OutboundError::Request)
+        for (name, secret) in &armed.upstream.extra_header_secrets {
+            let val = sensitive_header(secret.expose(ExposeWitness::for_wire()))?;
+            req.headers_mut().insert(name.clone(), val);
+        }
+        if let Some(auth) = auth {
+            let (name, val) = upstream_auth_header(auth)?;
+            req.headers_mut().insert(name, val);
+        }
+        match tokio::time::timeout(header_timeout, self.0.request(req)).await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(err)) if is_connect_timeout(&err) => Err(OutboundError::ConnectTimeout),
+            Ok(Err(err)) => Err(OutboundError::Request(err)),
+            Err(_) => Err(OutboundError::HeaderTimeout),
+        }
     }
 }
 

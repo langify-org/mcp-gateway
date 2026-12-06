@@ -10,6 +10,7 @@ publish.workspace = true
 base64 = "0.23"
 bytes = "1"
 chacha20poly1305 = "0.11"
+gateway-core = { path = "../gateway-core" }
 getrandom = { version = "0.4", features = ["std"] }
 http = "1"
 http-body = "1"
@@ -17,7 +18,6 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12", "webpki-tokio", "ring"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
-percent-encoding = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
