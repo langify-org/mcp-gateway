@@ -8,9 +8,7 @@ use url::Url;
 
 use crate::refined::{CleanPath, ClientName, RefinedError, RoutePrefix};
 use crate::secret::{ExposeWitness, KeyedVerifier, Secret, read_secret_text_min};
-use crate::spec::{
-    ConfigError, Loaded, LoadedSecret, OpenError, Parsed, Phase, ensure, non_empty_path, sec_err,
-};
+use crate::spec::{ConfigError, Loaded, OpenError, Parsed, Phase, ensure, non_empty_path, sec_err};
 
 /// Per-client route allow-list for [`StaticBearerGate`] (Theorem O12).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,10 +46,10 @@ impl<'de> Deserialize<'de> for ClientRoutes {
 #[derive(Debug, Deserialize)]
 #[serde(
     deny_unknown_fields,
-    bound(deserialize = "P::Secret: Deserialize<'de>")
+    bound(deserialize = "P::StaticToken: Deserialize<'de>")
 )]
 pub struct StaticClientSpec<P: Phase> {
-    pub token_file: P::Secret,
+    pub token_file: P::StaticToken,
     pub routes: ClientRoutes,
 }
 
@@ -86,7 +84,7 @@ impl RouteAuthority {
 #[derive(Debug, Deserialize)]
 #[serde(
     deny_unknown_fields,
-    bound(deserialize = "P::Secret: Deserialize<'de>")
+    bound(deserialize = "P::StaticToken: Deserialize<'de>")
 )]
 pub struct StaticGateSpec<P: Phase> {
     pub clients: BTreeMap<ClientName, StaticClientSpec<P>>,
@@ -197,7 +195,7 @@ fn load_static_secrets(
         clients.insert(
             name.clone(),
             StaticClientSpec {
-                token_file: LoadedSecret::StaticClientToken(Secret::new(tok)),
+                token_file: Secret::new(tok),
                 routes: c.routes.clone(),
             },
         );
@@ -209,12 +207,13 @@ fn build_verifier(loaded: &StaticGateSpec<Loaded>) -> Result<KeyedVerifier, Conf
     let pairs: Vec<_> = loaded
         .clients
         .iter()
-        .map(|(n, c)| match &c.token_file {
-            LoadedSecret::StaticClientToken(s) => (
+        .map(|(n, c)| {
+            (
                 n.as_str().to_owned(),
-                s.expose(ExposeWitness::for_verifier()).as_bytes(),
-            ),
-            _ => unreachable!("StaticGateSpec<Loaded> only stores StaticClientToken"),
+                c.token_file
+                    .expose(ExposeWitness::for_verifier())
+                    .as_bytes(),
+            )
         })
         .collect();
     KeyedVerifier::new(pairs).map_err(sec_err("clients"))
@@ -251,12 +250,10 @@ impl StaticBearerGate {
         Ok(Self { verifier, acls })
     }
 
-    /// Verifies a raw bearer token (without the `"Bearer "` prefix) against the target route.
-    pub fn verify(
+    fn lookup_client(
         &self,
         bearer_token: &str,
-        route: &RoutePrefix,
-    ) -> Result<ClientName, StaticAuthError> {
+    ) -> Result<(&ClientName, &ClientRoutes), StaticAuthError> {
         if bearer_token.is_empty() {
             return Err(StaticAuthError::Unauthorized);
         }
@@ -264,10 +261,37 @@ impl StaticBearerGate {
             .verifier
             .verify(bearer_token.as_bytes())
             .ok_or(StaticAuthError::Unauthorized)?;
-        let (client_name, allowed) = self
-            .acls
+        self.acls
             .get_key_value(matched)
-            .ok_or(StaticAuthError::Unauthorized)?;
+            .ok_or(StaticAuthError::Unauthorized)
+    }
+
+    /// Authenticates a raw bearer token (without the `"Bearer "` prefix) without checking a
+    /// route ACL. Useful for rejecting unauthenticated callers before route lookup without
+    /// fabricating a sentinel route prefix.
+    pub fn authenticate(&self, bearer: &str) -> Result<ClientName, StaticAuthError> {
+        let (client_name, _) = self.lookup_client(bearer)?;
+        Ok(client_name.clone())
+    }
+
+    /// Parses an HTTP `Authorization: Bearer <token>` header and authenticates the caller
+    /// without checking a route ACL.
+    pub fn authenticate_authorization_header(
+        &self,
+        auth_header: Option<&str>,
+    ) -> Result<ClientName, StaticAuthError> {
+        let raw = auth_header.ok_or(StaticAuthError::Unauthorized)?;
+        let token = parse_bearer_header(raw).ok_or(StaticAuthError::Unauthorized)?;
+        self.authenticate(token)
+    }
+
+    /// Verifies a raw bearer token (without the `"Bearer "` prefix) against the target route.
+    pub fn verify(
+        &self,
+        bearer_token: &str,
+        route: &RoutePrefix,
+    ) -> Result<ClientName, StaticAuthError> {
+        let (client_name, allowed) = self.lookup_client(bearer_token)?;
         if allowed.allows(route) {
             Ok(client_name.clone())
         } else {
@@ -387,6 +411,39 @@ routes = ["*"]
         );
         assert_eq!(
             gate.verify("wrong-token", &rp("/svc-a")),
+            Err(StaticAuthError::Unauthorized)
+        );
+
+        // Pre-routing authentication without route ACL check (authenticate / authenticate_authorization_header)
+        assert_eq!(gate.authenticate(tok_a).unwrap().as_str(), "alpha");
+        assert_eq!(gate.authenticate(tok_b).unwrap().as_str(), "beta");
+        assert_eq!(gate.authenticate(""), Err(StaticAuthError::Unauthorized));
+        assert_eq!(
+            gate.authenticate("wrong-token"),
+            Err(StaticAuthError::Unauthorized)
+        );
+        assert_eq!(
+            gate.authenticate_authorization_header(Some(&format!("Bearer {tok_a}")))
+                .unwrap()
+                .as_str(),
+            "alpha"
+        );
+        assert_eq!(
+            gate.authenticate_authorization_header(Some(&format!("bearer   {tok_b}")))
+                .unwrap()
+                .as_str(),
+            "beta"
+        );
+        assert_eq!(
+            gate.authenticate_authorization_header(None),
+            Err(StaticAuthError::Unauthorized)
+        );
+        assert_eq!(
+            gate.authenticate_authorization_header(Some("Basic Zm9vOmJhcg==")),
+            Err(StaticAuthError::Unauthorized)
+        );
+        assert_eq!(
+            gate.authenticate_authorization_header(Some("Bearer bad token")),
             Err(StaticAuthError::Unauthorized)
         );
 

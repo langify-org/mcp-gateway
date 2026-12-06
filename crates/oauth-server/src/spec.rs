@@ -63,29 +63,31 @@ pub(crate) fn sec_err(field: impl Into<String>) -> impl FnOnce(SecretError) -> C
 
 /// Phase marker indexing `Spec<P>` and `StaticGateSpec<P>`:
 /// - [`Parsed`] (public) holds [`SecretPath`] references and supports offline validation.
-/// - `Loaded` (`pub(crate)`) holds in-memory zeroized secrets and cannot be named externally.
+/// - `Loaded` (`pub(crate)`) holds per-role in-memory zeroized secrets and cannot be named
+///   externally, proving at compile time that secret roles can never be mixed.
 pub trait Phase {
-    type Secret: fmt::Debug;
+    type SigningKey: fmt::Debug;
+    type ApproveToken: fmt::Debug;
+    type ClientSecret: fmt::Debug;
+    type StaticToken: fmt::Debug;
 }
 
 #[derive(Clone, Debug)]
 pub struct Parsed;
 impl Phase for Parsed {
-    type Secret = SecretPath;
+    type SigningKey = SecretPath;
+    type ApproveToken = SecretPath;
+    type ClientSecret = SecretPath;
+    type StaticToken = SecretPath;
 }
 
 #[derive(Debug)]
 pub(crate) struct Loaded;
 impl Phase for Loaded {
-    type Secret = LoadedSecret;
-}
-
-#[derive(Debug)]
-pub(crate) enum LoadedSecret {
-    SigningKey(SigningKey),
-    ApproveToken(Secret<Approve>),
-    OAuthClientSecret(Secret<OAuthClient>),
-    StaticClientToken(Secret<StaticBearer>),
+    type SigningKey = SigningKey;
+    type ApproveToken = Secret<Approve>;
+    type ClientSecret = Secret<OAuthClient>;
+    type StaticToken = Secret<StaticBearer>;
 }
 
 /// File path to a secret (resolved against `$CREDENTIALS_DIRECTORY` when relative).
@@ -112,12 +114,14 @@ impl SecretPath {
 #[derive(Debug, Deserialize)]
 #[serde(
     deny_unknown_fields,
-    bound(deserialize = "P::Secret: Deserialize<'de>")
+    bound(
+        deserialize = "P::SigningKey: Deserialize<'de>, P::ApproveToken: Deserialize<'de>, P::ClientSecret: Deserialize<'de>"
+    )
 )]
 pub struct Spec<P: Phase> {
     pub public_base_url: PublicBaseUrl,
-    pub signing_key_file: P::Secret,
-    pub approve_token_file: P::Secret,
+    pub signing_key_file: P::SigningKey,
+    pub approve_token_file: P::ApproveToken,
     #[serde(default = "default_access_token_ttl_secs")]
     pub access_token_ttl_secs: u64,
     #[serde(default = "default_refresh_token_ttl_secs")]
@@ -130,11 +134,11 @@ pub struct Spec<P: Phase> {
 #[derive(Debug, Deserialize)]
 #[serde(
     deny_unknown_fields,
-    bound(deserialize = "P::Secret: Deserialize<'de>")
+    bound(deserialize = "P::ClientSecret: Deserialize<'de>")
 )]
 pub struct OAuthClientSpec<P: Phase> {
     pub client_id: ClientId,
-    pub client_secret_file: P::Secret,
+    pub client_secret_file: P::ClientSecret,
     pub redirect_uri_prefixes: Vec<RedirectUriPrefix>,
 }
 
@@ -239,7 +243,7 @@ fn load_auth_secrets(
             name.clone(),
             OAuthClientSpec {
                 client_id: c.client_id.clone(),
-                client_secret_file: LoadedSecret::OAuthClientSecret(Secret::new(secret)),
+                client_secret_file: Secret::new(secret),
                 redirect_uri_prefixes: c.redirect_uri_prefixes.clone(),
             },
         );
@@ -247,8 +251,8 @@ fn load_auth_secrets(
 
     Ok(Spec {
         public_base_url: parsed.public_base_url.clone(),
-        signing_key_file: LoadedSecret::SigningKey(signing_key),
-        approve_token_file: LoadedSecret::ApproveToken(Secret::new(approve_token)),
+        signing_key_file: signing_key,
+        approve_token_file: Secret::new(approve_token),
         access_token_ttl_secs: parsed.access_token_ttl_secs,
         refresh_token_ttl_secs: parsed.refresh_token_ttl_secs,
         clients,

@@ -12,25 +12,11 @@ pub(crate) const AT_TAG: &str = "mg_at_v1";
 pub(crate) const RT_TAG: &str = "mg_rt_v1";
 const MAX_WIRE_TOKEN_BYTES: usize = 4096;
 
-const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 // Compile-time witness for Theorem O4: AT and RT domain tags are strictly distinct and non-empty.
 const _: () = {
     assert!(!AT_TAG.is_empty());
     assert!(!RT_TAG.is_empty());
-    assert!(!bytes_eq(AT_TAG.as_bytes(), RT_TAG.as_bytes()));
+    assert!(!crate::const_str_eq(AT_TAG, RT_TAG));
 };
 
 /// Domain-separation phantom marker trait for stateless HMAC tokens (Theorem O4).

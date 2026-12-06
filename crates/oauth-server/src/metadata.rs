@@ -9,25 +9,10 @@ pub(crate) const TOKEN_ENDPOINT_AUTH_METHODS_SUPPORTED: &[&str] =
 pub(crate) const CODE_CHALLENGE_METHODS_SUPPORTED: &[&str] = &["S256"];
 pub(crate) const BEARER_METHODS_SUPPORTED: &[&str] = &["header"];
 
-const fn str_eq(a: &str, b: &str) -> bool {
-    let (ab, bb) = (a.as_bytes(), b.as_bytes());
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < ab.len() {
-        if ab[i] != bb[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 const fn contains_str(haystack: &[&str], needle: &str) -> bool {
     let mut i = 0;
     while i < haystack.len() {
-        if str_eq(haystack[i], needle) {
+        if crate::const_str_eq(haystack[i], needle) {
             return true;
         }
         i += 1;

@@ -21,10 +21,10 @@ use crate::headers::{
     is_sse_content_type,
 };
 use crate::protocol::{
-    ERR_HEADER_MISMATCH, ERR_METHOD_NOT_FOUND, ERR_MISSING_REQUIRED_CLIENT_CAPABILITY,
-    ERR_UNSUPPORTED_PROTOCOL_VERSION, META_CLIENT_CAPABILITIES, META_CLIENT_INFO,
-    META_PROTOCOL_VERSION, MuxBody, PROTOCOL_2025_11_25, PROTOCOL_2026_07_28,
-    extract_string_error_detail, full_body,
+    ERR_HEADER_MISMATCH, ERR_INTERNAL_ERROR, ERR_METHOD_NOT_FOUND,
+    ERR_MISSING_REQUIRED_CLIENT_CAPABILITY, ERR_UNSUPPORTED_PROTOCOL_VERSION,
+    META_CLIENT_CAPABILITIES, META_CLIENT_INFO, META_PROTOCOL_VERSION, MuxBody,
+    PROTOCOL_2025_11_25, PROTOCOL_2026_07_28, extract_string_error_detail, full_body,
 };
 use crate::sse::{BodyReadError, read_body_bounded, read_first_jsonrpc_from_sse};
 use crate::transport::{TransportError, UpstreamTransport};
@@ -298,8 +298,11 @@ impl<T: UpstreamTransport> UpstreamManager<T> {
         let (status, headers, msg) = self.decode_jsonrpc_response(resp).await?;
 
         if !status.is_success() {
-            if let Some(detail) = msg.as_ref().and_then(extract_string_error_detail) {
-                return Err(UpstreamCallError::HttpError { status, detail });
+            if let Some(err) = msg
+                .as_ref()
+                .and_then(|val| decode_payload_error(status, val, "initialize failed"))
+            {
+                return Err(err);
             }
             return Err(UpstreamCallError::HttpStatus { status });
         }
@@ -310,17 +313,8 @@ impl<T: UpstreamTransport> UpstreamManager<T> {
             .map(str::to_owned);
 
         let val = msg.ok_or(UpstreamCallError::InvalidJsonRpc)?;
-        if let Some(err) = val.get("error").and_then(Value::as_object) {
-            let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
-            let message = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("initialize failed")
-                .to_owned();
-            return Err(UpstreamCallError::JsonRpcError { code, message });
-        }
-        if let Some(detail) = extract_string_error_detail(&val) {
-            return Err(UpstreamCallError::HttpError { status, detail });
+        if let Some(err) = decode_payload_error(status, &val, "initialize failed") {
+            return Err(err);
         }
 
         let result = val.get("result").ok_or(UpstreamCallError::InvalidJsonRpc)?;
@@ -403,12 +397,7 @@ impl<T: UpstreamTransport> UpstreamManager<T> {
         let resp = self.transport.send(upstream, req).await?;
         let (status, _headers, msg) = self.decode_jsonrpc_response(resp).await?;
 
-        let err_code = msg
-            .as_ref()
-            .and_then(|v| v.get("error"))
-            .and_then(Value::as_object)
-            .and_then(|e| e.get("code"))
-            .and_then(Value::as_i64);
+        let err_code = msg.as_ref().and_then(jsonrpc_error_code);
 
         if status.is_success()
             && let Some(ref val) = msg
@@ -434,20 +423,11 @@ impl<T: UpstreamTransport> UpstreamManager<T> {
             return Ok(DiscoverOutcome::V2025(sess));
         }
 
-        if let Some(code) = err_code {
-            let message = msg
-                .as_ref()
-                .and_then(|v| v.get("error"))
-                .and_then(Value::as_object)
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("upstream error")
-                .to_owned();
-            return Err(UpstreamCallError::JsonRpcError { code, message });
-        }
-
-        if let Some(detail) = msg.as_ref().and_then(extract_string_error_detail) {
-            return Err(UpstreamCallError::HttpError { status, detail });
+        if let Some(err) = msg
+            .as_ref()
+            .and_then(|val| decode_payload_error(status, val, "upstream error"))
+        {
+            return Err(err);
         }
 
         Err(UpstreamCallError::HttpStatus { status })
@@ -500,31 +480,40 @@ impl<T: UpstreamTransport> UpstreamManager<T> {
         }
     }
 
+    /// Sends a `2025-xx` request with bounded 1x `404` drain -> `initialize_v2025` -> retry (`M11`).
+    async fn send_v2025_with_reinit(
+        &self,
+        upstream: &UpstreamId,
+        spec: &UpstreamRpcSpec,
+        sess: V2025Session,
+    ) -> Result<Response<MuxBody>, UpstreamCallError> {
+        let req = self.build_request_v2025(spec, &sess);
+        let resp = self.transport.send(upstream, req).await?;
+        if resp.status() != StatusCode::NOT_FOUND {
+            return Ok(resp);
+        }
+        // Drain body, re-initialize ONCE, and retry (M11).
+        let _ = read_body_bounded(resp.into_body(), 64 * 1024).await;
+        let client_caps = spec
+            .params
+            .get("_meta")
+            .and_then(|m| m.get(META_CLIENT_CAPABILITIES))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let refreshed = self
+            .initialize_v2025(upstream, client_caps, Some(sess.session_id))
+            .await?;
+        let retry_req = self.build_request_v2025(spec, &refreshed);
+        Ok(self.transport.send(upstream, retry_req).await?)
+    }
+
     async fn call_jsonrpc_v2025(
         &self,
         upstream: &UpstreamId,
         spec: &UpstreamRpcSpec,
         sess: V2025Session,
     ) -> Result<Value, UpstreamCallError> {
-        let req = self.build_request_v2025(spec, &sess);
-        let resp = self.transport.send(upstream, req).await?;
-        if resp.status() == StatusCode::NOT_FOUND {
-            // Drain body, re-initialize ONCE, and retry (M11).
-            let _ = read_body_bounded(resp.into_body(), 64 * 1024).await;
-            let client_caps = spec
-                .params
-                .get("_meta")
-                .and_then(|m| m.get(META_CLIENT_CAPABILITIES))
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let refreshed = self
-                .initialize_v2025(upstream, client_caps, Some(sess.session_id))
-                .await?;
-            let retry_req = self.build_request_v2025(spec, &refreshed);
-            let retry_resp = self.transport.send(upstream, retry_req).await?;
-            let (status, _headers, msg) = self.decode_jsonrpc_response(retry_resp).await?;
-            return extract_result_or_error(status, msg);
-        }
+        let resp = self.send_v2025_with_reinit(upstream, spec, sess).await?;
         let (status, _headers, msg) = self.decode_jsonrpc_response(resp).await?;
         extract_result_or_error(status, msg)
     }
@@ -587,24 +576,7 @@ impl<T: UpstreamTransport> UpstreamManager<T> {
         spec: &UpstreamRpcSpec,
         sess: V2025Session,
     ) -> Result<StreamableOutcome, UpstreamCallError> {
-        let req = self.build_request_v2025(spec, &sess);
-        let resp = self.transport.send(upstream, req).await?;
-        if resp.status() == StatusCode::NOT_FOUND {
-            // Bounded 1x re-initialize on expired 2025-xx session (M11).
-            let _ = read_body_bounded(resp.into_body(), 64 * 1024).await;
-            let client_caps = spec
-                .params
-                .get("_meta")
-                .and_then(|m| m.get(META_CLIENT_CAPABILITIES))
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let refreshed = self
-                .initialize_v2025(upstream, client_caps, Some(sess.session_id))
-                .await?;
-            let retry_req = self.build_request_v2025(spec, &refreshed);
-            let retry_resp = self.transport.send(upstream, retry_req).await?;
-            return self.classify_streamable_response(retry_resp).await;
-        }
+        let resp = self.send_v2025_with_reinit(upstream, spec, sess).await?;
         self.classify_streamable_response(resp).await
     }
 
@@ -698,12 +670,34 @@ fn ensure_2026_meta(params: &mut Map<String, Value>, client_name: &str, client_v
     }
 }
 
+fn jsonrpc_error_code(val: &Value) -> Option<i64> {
+    val.get("error")?.as_object()?.get("code")?.as_i64()
+}
+
+/// Extracts a JSON-RPC `error` object or non-JSON-RPC string `"error"` diagnostic
+/// from a decoded upstream payload.
+fn decode_payload_error(
+    status: StatusCode,
+    val: &Value,
+    default_message: &str,
+) -> Option<UpstreamCallError> {
+    if let Some(err) = val.get("error").and_then(Value::as_object) {
+        let code = err
+            .get("code")
+            .and_then(Value::as_i64)
+            .unwrap_or(ERR_INTERNAL_ERROR);
+        let message = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or(default_message)
+            .to_owned();
+        return Some(UpstreamCallError::JsonRpcError { code, message });
+    }
+    extract_string_error_detail(val).map(|detail| UpstreamCallError::HttpError { status, detail })
+}
+
 fn should_probe_legacy_generation(status: StatusCode, parsed: Option<&Value>) -> bool {
-    let err_code = parsed
-        .and_then(|v| v.get("error"))
-        .and_then(Value::as_object)
-        .and_then(|e| e.get("code"))
-        .and_then(Value::as_i64);
+    let err_code = parsed.and_then(jsonrpc_error_code);
 
     // Explicit 2026-07-28 client errors prove the upstream already speaks 2026-07-28.
     if matches!(
@@ -722,17 +716,8 @@ fn extract_result_or_error(
     msg: Option<Value>,
 ) -> Result<Value, UpstreamCallError> {
     if let Some(val) = msg {
-        if let Some(err) = val.get("error").and_then(Value::as_object) {
-            let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
-            let message = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("upstream JSON-RPC error")
-                .to_owned();
-            return Err(UpstreamCallError::JsonRpcError { code, message });
-        }
-        if let Some(detail) = extract_string_error_detail(&val) {
-            return Err(UpstreamCallError::HttpError { status, detail });
+        if let Some(err) = decode_payload_error(status, &val, "upstream JSON-RPC error") {
+            return Err(err);
         }
         if status.is_success()
             && let Some(result) = val.get("result")

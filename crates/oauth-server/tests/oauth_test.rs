@@ -602,6 +602,21 @@ fn static_bearer_gate_absolute_path_and_carve_out_integration() {
         gate.verify_authorization_header(None, &gh),
         Err(StaticAuthError::Unauthorized)
     );
+    assert_eq!(gate.authenticate(tok).unwrap().as_str(), "agent");
+    assert_eq!(
+        gate.authenticate_authorization_header(Some(&format!("Bearer {tok}")))
+            .unwrap()
+            .as_str(),
+        "agent"
+    );
+    assert_eq!(
+        gate.authenticate_authorization_header(None),
+        Err(StaticAuthError::Unauthorized)
+    );
+    assert_eq!(
+        gate.authenticate_authorization_header(Some("Bearer wrong")),
+        Err(StaticAuthError::Unauthorized)
+    );
 
     // CanonicalResource property: case-insensitive scheme/host, idempotent
     let r1 = CanonicalResource::parse("HTTPS://API.EXAMPLE.COM:443/mcp/").unwrap();

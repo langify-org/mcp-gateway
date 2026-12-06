@@ -78,7 +78,7 @@ fn write_creds(dir: &Path) {
 }
 
 // -----------------------------------------------------------------------------
-// Minimal raw HTTP/1.1 wire client (no reqwest in mcp-gateway!)
+// Minimal raw HTTP/1.1 wire client (no outbound TLS/HTTP client crates in mcp-gateway!)
 // -----------------------------------------------------------------------------
 
 struct RawResp {
@@ -955,7 +955,7 @@ async fn e2e_oauth21_mcp_2026_and_2025_ui_and_proxy() {
     ));
     let proxy_task = tokio::spawn(serve::serve(
         proxy_listener,
-        proxy::router(vault_client, static_gate),
+        proxy::router(vault_client, static_gate, parts.proxy_route_prefixes),
         stop_tx.subscribe(),
         serve::HEADER_READ_TIMEOUT,
     ));

@@ -27,21 +27,11 @@
             ];
           };
           cargoLock.lockFile = ./Cargo.lock;
-          nativeBuildInputs = [
-            pkgs.pkg-config
-            pkgs.cmake
-          ];
-          buildInputs = pkgs.lib.optional (pkgs ? aws-lc) pkgs.aws-lc;
           cargoBuildFlags = [
             "-p"
             "mcp-gateway"
           ];
           cargoTestFlags = [ "--workspace" ];
-          # reqwest 0.13 uses rustls-platform-verifier, which requires a CA bundle even when
-          # tests only talk to loopback HTTP; the Nix build sandbox has no /etc/ssl/certs.
-          preCheck = ''
-            export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
-          '';
 
           meta = with pkgs.lib; {
             description = "Single-binary Rust MCP gateway with OAuth 2.1 AS, MCP 2026-07-28 mux, and upstream token vault";
@@ -225,8 +215,6 @@
               pkgs.rustc
               pkgs.clippy
               pkgs.rustfmt
-              pkgs.pkg-config
-              pkgs.cmake
             ]
             ++ pkgs.lib.optionals (pkgs ? nixfmt) [ pkgs.nixfmt ];
           };

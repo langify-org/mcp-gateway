@@ -179,6 +179,40 @@ impl Predicate<Url> for RedirectUrlPred {
         check_url(&v, true).map(|()| v)
     }
 }
+/// Validates raw URL syntax BEFORE `url::Url::parse` runs WHATWG normalization,
+/// catching `..`, `%2e`, `..;`, `\\`, `//`, `#`, `@`, control chars, and whitespace
+/// that `Url::parse` would otherwise silently collapse.
+fn precheck_raw_url_path(raw: &str, allow_query: bool) -> Result<CleanPath, RefinedError> {
+    if raw
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b == b'\\' || b == b'#' || b.is_ascii_whitespace())
+    {
+        return Err(RefinedError::InvalidUrl("forbidden character in URL"));
+    }
+    let Some(scheme_end) = raw.find("://") else {
+        return Err(RefinedError::InvalidUrl("missing '://'"));
+    };
+    let rest = &raw[scheme_end + 3..];
+    let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty() || authority.contains('@') {
+        return Err(RefinedError::InvalidUrl("empty host or userinfo forbidden"));
+    }
+    let after_auth = &rest[auth_end..];
+    let (raw_path, has_query) = match after_auth.find('?') {
+        Some(q) => (&after_auth[..q], true),
+        None => (after_auth, false),
+    };
+    if has_query && !allow_query {
+        return Err(RefinedError::InvalidUrl("query forbidden"));
+    }
+    if raw_path.is_empty() {
+        Ok(CleanPath::root())
+    } else {
+        Ok(CleanPath::parse(raw_path)?)
+    }
+}
+
 impl Predicate<Url> for PublicBaseUrlPred {
     fn validate(mut v: Url) -> Result<Url, RefinedError> {
         check_url(&v, false)?;
@@ -189,6 +223,22 @@ impl Predicate<Url> for PublicBaseUrlPred {
         let trimmed = v.path().trim_end_matches('/').to_owned();
         v.set_path(if trimmed.is_empty() { "/" } else { &trimmed });
         Ok(v)
+    }
+
+    fn parse_raw(raw: &str) -> Result<Url, RefinedError> {
+        let clean = precheck_raw_url_path(raw, false)?;
+        let mut u = Url::parse(raw)?;
+        check_url(&u, false)?;
+        if u.query().is_some() {
+            return Err(RefinedError::InvalidUrl("query forbidden"));
+        }
+        let canon_path = if clean.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", clean.segments().join("/"))
+        };
+        u.set_path(&canon_path);
+        Ok(u)
     }
 }
 
@@ -731,6 +781,23 @@ mod tests {
         );
         assert!(PublicBaseUrl::from_str("https://auth.example.com/?q=1").is_err());
         assert!(PublicBaseUrl::from_str("http://localhost:8092").is_err());
+        assert!(PublicBaseUrl::from_str("http://127.0.0.1:8092/admin").is_ok());
+        assert!(PublicBaseUrl::from_str("http://[::1]:8092/admin/").is_ok());
+        for bad in [
+            "https://auth.example.com/a/../b",
+            "https://auth.example.com/a/%2e%2e/b",
+            "https://auth.example.com/a/..;/b",
+            "https://auth.example.com/a//b",
+            "https://auth.example.com/a\\b",
+            "https://auth.example.com/a#frag",
+            "https://user@auth.example.com/a",
+            "https://auth.example.com/a b",
+        ] {
+            assert!(
+                PublicBaseUrl::from_str(bad).is_err(),
+                "PublicBaseUrl should reject raw {bad}"
+            );
+        }
     }
 
     #[test]

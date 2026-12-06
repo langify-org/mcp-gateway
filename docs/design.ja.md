@@ -10,8 +10,8 @@
 |---|---|---|
 | [`crates/token-vault`](../crates/token-vault/README.md) | 上流 OAuth 2.1・静的鍵・`VaultClient`・`Operator`・AEAD Vault（`OBV1` `state.sealed`、`VAULT_VERSION = 2`） | 全内部モジュールは `pub(crate)`、下流認証・MCP 非依存、`oauth-broker` の Vault と互換 |
 | [`crates/oauth-server`](../crates/oauth-server/README.md) | OAuth 2.1 AS（`AuthServer`）・Bearer 検証・静的 Bearer ゲート（`StaticBearerGate`） | 秘密型はすべて `pub(crate)`、ディスク永続化なし、MCP・上流通信非依存 |
-| [`crates/mcp-mux`](../crates/mcp-mux/README.md) | MCP `2026-07-28` 1:N 多重化・`2025-xx` 互換（`McpMux`・`UpstreamTransport`・`codec`） | 秘密ゼロ・暗号クレート非依存・`reqwest` 非依存 |
-| [`crates/mcp-gateway`](../crates/mcp-gateway/README.md) | CLI（`check --offline` / `check` / `serve`）・hyper HTTP/1.1・Axum・Maud ゼロ JS UI・配線 | 暗号クレートおよび `reqwest` への直接依存なし、ヘッダ受信 30 秒・本文 1 MiB 上限 |
+| [`crates/mcp-mux`](../crates/mcp-mux/README.md) | MCP `2026-07-28` 1:N 多重化・`2025-xx` 互換（`McpMux`・`UpstreamTransport`・`codec`） | 秘密ゼロ・暗号クレート非依存・TLS/HTTP クライアント非依存（`hyper-rustls` / `rustls` 非依存） |
+| [`crates/mcp-gateway`](../crates/mcp-gateway/README.md) | CLI（`check --offline` / `check` / `serve`）・hyper HTTP/1.1・Axum・Maud ゼロ JS UI・配線 | 暗号クレートおよび TLS/HTTP クライアント（`hyper-rustls` / `rustls`）への直接依存なし、ヘッダ受信 30 秒・本文 1 MiB 上限 |
 
 ## 2. 状態の所在
 

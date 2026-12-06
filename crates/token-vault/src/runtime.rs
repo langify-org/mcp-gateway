@@ -20,10 +20,13 @@ use crate::lifecycle::{
     CredentialStateKind, Effect, Event, HandshakeResult, LeaseEffect, MAX_PENDING_GLOBAL,
     PendingEntry, PendingError, PendingTable, RefreshHttpOutcome, RefreshJob, ReplayEffect, Slot,
 };
-use crate::oauth::{self, OAuthError, RemoteRevocation};
+use crate::oauth::{
+    self, AuthorizeUrlParams, CallbackParseError, ExchangeCodeParams, OAuthError,
+    RefreshTokenParams, RemoteRevocation,
+};
 use crate::outbound::{OutboundClient, OutboundError, UpstreamAuthRef};
 use crate::pipeline::{
-    Armed, Post, Req, RouteEntry, RouteTable, VaultBody, finalize_upstream_response,
+    Armed, Post, Req, RouteEntry, RouteTable, VaultBody, finalize_upstream_response, full_body,
 };
 use crate::refined::{CleanPath, CredentialId, PublicBaseUrl, RoutePrefix};
 use crate::secret::{
@@ -31,8 +34,7 @@ use crate::secret::{
     hex_decode_32, hmac_sha256, random_bytes, random_urlsafe,
 };
 use crate::spec::{
-    ConfigError, CredentialSpec, EndpointMode, InjectAs, Loaded, LoadedSecret, OAuthCommon, Parsed,
-    Spec,
+    ConfigError, CredentialSpec, EndpointMode, InjectAs, Loaded, OAuthCommon, Parsed, Spec,
 };
 use crate::time::{format_unix_rfc3339, unix_now};
 
@@ -101,8 +103,12 @@ pub enum OperatorError {
     MissingRegistrationEndpoint,
     #[error("OAuth error: {0}")]
     OAuth(String),
+    #[error("{0}")]
+    InvalidCallback(String),
+    #[error("authorization denied: {0}")]
+    AuthorizationDenied(String),
     #[error("pending authorization error: {0}")]
-    Pending(&'static str),
+    Pending(#[source] PendingError),
     #[error("authorization flow superseded")]
     StaleFlow,
     #[error("vault error: {0}")]
@@ -115,14 +121,19 @@ impl From<OAuthError> for OperatorError {
         Self::OAuth(e.to_string())
     }
 }
+impl From<CallbackParseError> for OperatorError {
+    fn from(e: CallbackParseError) -> Self {
+        match e {
+            CallbackParseError::Invalid(m) => Self::InvalidCallback(m),
+            CallbackParseError::Denied(m) => Self::AuthorizationDenied(m),
+        }
+    }
+}
 impl From<PendingError> for OperatorError {
     fn from(e: PendingError) -> Self {
         match e {
-            PendingError::UnknownState => Self::Pending("unknown state"),
-            PendingError::FlowCookieMismatch => Self::Pending("flow cookie mismatch"),
-            PendingError::Expired => Self::Pending("authorization state expired"),
             PendingError::StaleEpoch => Self::StaleFlow,
-            PendingError::TooManyPending => Self::Pending("too many pending flows"),
+            other => Self::Pending(other),
         }
     }
 }
@@ -307,12 +318,14 @@ impl RefreshSink {
                     let res = slot.common.resource.as_ref();
                     oauth::refresh_token(
                         &out,
-                        &job.issuer.endpoints,
-                        &cid,
-                        slot.secret(),
-                        job.refresh,
-                        res,
-                        t,
+                        RefreshTokenParams {
+                            endpoints: &job.issuer.endpoints,
+                            client_id: &cid,
+                            client_secret: slot.secret(),
+                            refresh: job.refresh,
+                            resource: res,
+                            timeout: t,
+                        },
                     )
                     .await
                 }
@@ -511,9 +524,9 @@ impl VaultClient {
 
     async fn dispatch_upstream(
         &self,
-        req: Armed<'_, reqwest::Body>,
+        req: Armed<'_, VaultBody>,
         auth: UpstreamAuthRef<'_>,
-    ) -> Result<reqwest::Response, Post> {
+    ) -> Result<Response<hyper::body::Incoming>, Post> {
         let ob = &self.0.outbound;
         ob.send_upstream_request(req, auth)
             .await
@@ -539,13 +552,12 @@ impl VaultClient {
         permit: OwnedSemaphorePermit,
     ) -> Result<Response<VaultBody>, Post> {
         if let Some(sc) = self.0.static_creds.get(&armed.route.credential) {
-            let req = armed.map_body(|b| reqwest::Body::wrap_stream(b.into_data_stream()));
             let auth = UpstreamAuthRef::Static {
                 secret: &sc.secret,
                 inject: &sc.inject,
             };
             return Ok(finalize_upstream_response(
-                self.dispatch_upstream(req, auth).await?,
+                self.dispatch_upstream(armed, auth).await?,
                 permit,
             ));
         }
@@ -561,9 +573,8 @@ impl VaultClient {
             .is_none_or(|n| n > REPLAY_MAX_BYTES)
         {
             let (acc, token_gen) = self.lease_oauth(slot).await?;
-            let req = armed.map_body(|b| reqwest::Body::wrap_stream(b.into_data_stream()));
             let resp = self
-                .dispatch_upstream(req, UpstreamAuthRef::Bearer(&acc))
+                .dispatch_upstream(armed, UpstreamAuthRef::Bearer(&acc))
                 .await?;
             if resp.status() == StatusCode::UNAUTHORIZED {
                 return Err(match self.dispatch_401(slot, token_gen) {
@@ -583,7 +594,7 @@ impl VaultClient {
         let (acc, token_gen) = self.lease_oauth(slot).await?;
         let r1 = self
             .dispatch_upstream(
-                tmpl.with_body(reqwest::Body::from(bytes.clone())),
+                tmpl.with_body(full_body(bytes.clone())),
                 UpstreamAuthRef::Bearer(&acc),
             )
             .await?;
@@ -593,7 +604,7 @@ impl VaultClient {
         let acc2 = self.resolve_401(slot, token_gen).await?;
         let r2 = self
             .dispatch_upstream(
-                tmpl.with_body(reqwest::Body::from(bytes)),
+                tmpl.with_body(full_body(bytes)),
                 UpstreamAuthRef::Bearer(&acc2),
             )
             .await?;
@@ -898,16 +909,16 @@ impl Operator {
         let state = random_urlsafe(32).map_err(|e| OperatorError::Entropy(e.to_string()))?;
         let (pkce_verifier, ch) = oauth::generate_pkce()?;
         let c = &slot.common;
-        let authorize_url = oauth::build_authorize_url(
-            &issuer.endpoints,
-            &cid,
-            &slot.redir,
-            &state,
-            &ch,
-            &c.scopes,
-            c.resource.as_ref(),
-            &c.extra_auth_params,
-        );
+        let authorize_url = oauth::build_authorize_url(&AuthorizeUrlParams {
+            endpoints: &issuer.endpoints,
+            client_id: &cid,
+            redirect_uri: &slot.redir,
+            state: &state,
+            code_challenge: &ch,
+            scopes: &c.scopes,
+            resource: c.resource.as_ref(),
+            extra_params: &c.extra_auth_params,
+        });
         let now = Instant::now();
         {
             let mut map = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -960,13 +971,15 @@ impl Operator {
         let res = slot.common.resource.as_ref();
         let tokens = oauth::exchange_code(
             &self.0.outbound,
-            &entry.issuer.endpoints,
-            &cid,
-            slot.secret(),
-            code,
-            &entry.redirect_uri,
-            entry.pkce_verifier,
-            res,
+            ExchangeCodeParams {
+                endpoints: &entry.issuer.endpoints,
+                client_id: &cid,
+                client_secret: slot.secret(),
+                code,
+                redirect_uri: &entry.redirect_uri,
+                pkce: entry.pkce_verifier,
+                resource: res,
+            },
         )
         .await?;
         let ev = Event::HandshakeCommit {
@@ -1099,9 +1112,7 @@ pub fn open(
         .filter(|(_, c)| !matches!(c, CredentialSpec::Static(_)))
         .map(|(id, c)| (id.clone(), c.binding_hash(base, id)))
         .collect();
-    let LoadedSecret::VaultKey(vkey) = loaded.storage.key_file else {
-        return Err(OpenError::Secret("missing vault key".into()));
-    };
+    let vkey = loaded.storage.key_file;
     let (vault, skey, sepoch, mut chains) = VaultStore::open(
         loaded.storage.dir,
         &vkey,
@@ -1111,13 +1122,12 @@ pub fn open(
     )?;
     let skey = Zeroizing::new(skey);
     let (op_v, effective_skey) = match loaded.ui.operator_token_file {
-        Some(LoadedSecret::Operator(s)) => {
+        Some(s) => {
             let bytes = s.expose(ExposeWitness::for_wire()).as_bytes();
             let v = OperatorVerifier::new(bytes)?;
             (Some(v), hmac_sha256(&*skey, bytes))
         }
         None => (None, *skey),
-        _ => return Err(OpenError::Secret("invalid operator secret".into())),
     };
     let auth_gate = AuthGate::new(op_v, effective_skey, sepoch);
     let (mut static_creds, mut static_routes, mut slots) =
@@ -1127,10 +1137,13 @@ pub fn open(
         let (kind, common, client) = match cred {
             CredentialSpec::Static(st) => {
                 let inject = st.inject_as();
-                let LoadedSecret::StaticToken(secret) = st.token_file else {
-                    return Err(OpenError::Secret("invalid static secret".into()));
-                };
-                static_creds.insert(id.clone(), StaticCred { secret, inject });
+                static_creds.insert(
+                    id.clone(),
+                    StaticCred {
+                        secret: st.token_file,
+                        inject,
+                    },
+                );
                 static_routes.insert(id, rlist);
                 continue;
             }
@@ -1138,18 +1151,11 @@ pub fn open(
                 common,
                 client_id,
                 client_secret_file,
-            } => {
-                let secret = match client_secret_file {
-                    Some(LoadedSecret::OAuthClientSecret(s)) => Some(s),
-                    None => None,
-                    _ => return Err(OpenError::Secret("invalid oauth secret".into())),
-                };
-                (
-                    "oauth_static",
-                    common,
-                    ClientKind::Static(client_id, secret),
-                )
-            }
+            } => (
+                "oauth_static",
+                common,
+                ClientKind::Static(client_id, client_secret_file),
+            ),
             CredentialSpec::OAuthDcr {
                 common,
                 client_name,

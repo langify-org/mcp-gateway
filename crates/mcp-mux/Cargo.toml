@@ -1,10 +1,10 @@
 [package]
 name = "mcp-mux"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.88"
-license = "MIT"
-publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
 
 [dependencies]
 base64 = "0.23"

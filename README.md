@@ -33,8 +33,8 @@ All crates enforce `#![forbid(unsafe_code)]` with zero lateral dependencies betw
 |---|---|---|
 | [`token-vault`](crates/token-vault/README.md) | Upstream OAuth 2.1, static tokens, refresh, RFC 7009 revocation, AEAD vault (`OBV1`), authenticated outbound | All secret types are `pub(crate)`; vault-compatible with `oauth-broker` |
 | [`oauth-server`](crates/oauth-server/README.md) | OAuth 2.1 AS, signed AT/RT issuance & verification, static Bearer gate | All secret types are `pub(crate)`; no disk persistence |
-| [`mcp-mux`](crates/mcp-mux/README.md) | MCP `2026-07-28` 1:N multiplexing and `2025-xx` compatibility | Zero secrets, no crypto crates, no `reqwest` |
-| [`mcp-gateway`](crates/mcp-gateway/README.md) | CLI, HTTP listeners, zero-JS UI, wiring of the three library crates | No crypto crates or `reqwest`; no direct access to secret types |
+| [`mcp-mux`](crates/mcp-mux/README.md) | MCP `2026-07-28` 1:N multiplexing and `2025-xx` compatibility | Zero secrets, no crypto crates, no outbound TLS/HTTP client crates |
+| [`mcp-gateway`](crates/mcp-gateway/README.md) | CLI, HTTP listeners, zero-JS UI, wiring of the three library crates | No crypto crates or outbound TLS/HTTP client crates; no direct access to secret types |
 
 ## MCP Aggregation
 
@@ -55,10 +55,10 @@ Protocol handling by generation:
 
 ### v0.1 (MVP)
 
-- `token-vault`: upstream OAuth 2.1 vault, authenticated outbound client, zero-JS admin UI
+- `token-vault`: upstream OAuth 2.1 vault and authenticated outbound client
 - `mcp-mux`: full MCP `2026-07-28` aggregation and `2025-xx` compatibility adapters
 - `oauth-server`: downstream OAuth 2.1 AS (RFC 9728 / 8414 / 8707 / 9207, PKCE `S256`, pre-registered clients, stateless signed tokens) and static Bearer gate for optional `proxy_listen`
-- Config-defined multiple downstream endpoints (`config.toml`)
+- `mcp-gateway`: CLI, HTTP/1.1 listeners, zero-JS admin UI, and config-defined multiple downstream endpoints (`config.toml`)
 - NixOS module (RFC 42, `LoadCredential=`, systemd hardening)
 
 ### v0.2+

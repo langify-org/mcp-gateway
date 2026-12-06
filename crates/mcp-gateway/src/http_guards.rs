@@ -3,13 +3,15 @@
 
 use std::time::Duration;
 
+use axum::Json;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use serde_json::json;
 
 use crate::serve::MAX_BODY_BYTES;
 
@@ -19,6 +21,94 @@ pub const CSP_HTTPS: &str = "default-src 'none'; style-src 'unsafe-inline'; form
 pub const CSP_HTTP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http:; frame-ancestors 'none'; base-uri 'none'";
 /// Maximum time allowed to finish receiving a buffered JSON/form request body.
 pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum buffered body size for browser form submissions (`ui_listen` and `/authorize`).
+pub const MAX_BROWSER_FORM_BYTES: usize = 256 * 1024;
+
+/// Configuration for [`browser_guard`], enforcing `Host` validation, Fetch Metadata /
+/// `Origin` CSRF validation on state-changing requests, and bounded form body buffering.
+#[derive(Clone, Debug)]
+pub struct BrowserGuardConfig {
+    pub expected_host: String,
+    pub expected_origin: String,
+    pub is_https: bool,
+    pub max_body_bytes: usize,
+    pub exempt_healthz: bool,
+    pub healthz_base_path: Option<String>,
+}
+
+impl BrowserGuardConfig {
+    /// Creates a guard configuration for a browser-facing origin with the standard 256 KiB
+    /// form body limit.
+    pub fn new(expected_host: String, expected_origin: String, is_https: bool) -> Self {
+        Self {
+            expected_host,
+            expected_origin,
+            is_https,
+            max_body_bytes: MAX_BROWSER_FORM_BYTES,
+            exempt_healthz: false,
+            healthz_base_path: None,
+        }
+    }
+
+    /// Exempts `GET`/`HEAD` requests to `/healthz` (and `{base_path}/healthz` when non-empty)
+    /// from the `Host` header check so local health probes work without spoofing public hosts.
+    pub fn with_healthz_host_exemption(mut self, base_path: &str) -> Self {
+        self.exempt_healthz = true;
+        self.healthz_base_path =
+            (!base_path.is_empty()).then(|| join_base_path(base_path, "/healthz"));
+        self
+    }
+}
+
+/// Joins an optional non-trailing-slash `base_path` (e.g. `""` or `"/admin"`) with a
+/// leading-slash `suffix` (e.g. `"/login"`).
+pub fn join_base_path(base_path: &str, suffix: &str) -> String {
+    if base_path.is_empty() {
+        suffix.to_owned()
+    } else {
+        format!("{base_path}{suffix}")
+    }
+}
+
+/// Shared `/healthz` JSON handler mounted on all HTTP listeners.
+pub async fn healthz() -> impl IntoResponse {
+    Json(json!({ "status": "ok" }))
+}
+
+/// Middleware enforcing fail-closed `Host` matching, state-changing CSRF checks
+/// (`Sec-Fetch-Site` / `Origin`), and bounded request body buffering.
+pub async fn browser_guard(
+    State(cfg): State<BrowserGuardConfig>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    let is_healthz = cfg.exempt_healthz
+        && matches!(*req.method(), Method::GET | Method::HEAD)
+        && (path == "/healthz"
+            || cfg
+                .healthz_base_path
+                .as_deref()
+                .is_some_and(|hp| path == hp));
+    if !is_healthz && !valid_host(req.headers(), &cfg.expected_host, cfg.is_https) {
+        return plain_err(StatusCode::BAD_REQUEST, "invalid or missing Host header");
+    }
+    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
+        && !valid_post_csrf(req.headers(), &cfg.expected_origin)
+    {
+        return plain_err(
+            StatusCode::FORBIDDEN,
+            "CSRF check failed: invalid or missing Origin / Sec-Fetch-Site",
+        );
+    }
+    let (parts, body) = req.into_parts();
+    let bytes = match read_bounded_body(body, cfg.max_body_bytes).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    next.run(Request::from_parts(parts, Body::from(bytes)))
+        .await
+}
 
 /// Applies strict zero-JS security headers to every browser-facing response.
 pub async fn security_headers(State(is_https): State<bool>, req: Request, next: Next) -> Response {
@@ -202,18 +292,6 @@ pub fn see_other(location: &str) -> Response {
     }
 }
 
-pub fn url_authority(url: &url::Url) -> String {
-    let host = url.host_str().unwrap_or("");
-    match url.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_owned(),
-    }
-}
-
-pub fn url_origin(url: &url::Url) -> String {
-    format!("{}://{}", url.scheme(), url_authority(url))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +390,81 @@ mod tests {
             exp,
             &allowed
         ));
+    }
+
+    #[test]
+    fn join_base_path_handles_root_and_subpath() {
+        assert_eq!(join_base_path("", "/login"), "/login");
+        assert_eq!(join_base_path("", "/"), "/");
+        assert_eq!(join_base_path("/admin", "/login"), "/admin/login");
+        assert_eq!(join_base_path("/admin", "/"), "/admin/");
+    }
+
+    #[tokio::test]
+    async fn browser_guard_enforces_host_csrf_and_healthz_exemption() {
+        use axum::Router;
+        use axum::middleware;
+        use axum::routing::{get, post};
+        use http_body_util::BodyExt;
+        use hyper::service::Service;
+        use hyper_util::service::TowerToHyperService;
+
+        let cfg = BrowserGuardConfig::new(
+            "admin.example.com".to_owned(),
+            "https://admin.example.com".to_owned(),
+            true,
+        )
+        .with_healthz_host_exemption("/admin");
+
+        let app = TowerToHyperService::new(
+            Router::new()
+                .route("/healthz", get(healthz))
+                .route("/admin/healthz", get(healthz))
+                .route("/admin/action", post(|| async { StatusCode::OK }))
+                .layer(middleware::from_fn_with_state(cfg, browser_guard)),
+        );
+
+        // Healthz exempts missing/localhost Host on GET
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/admin/healthz")
+            .header(header::HOST, "127.0.0.1:8092")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], br#"{"status":"ok"}"#);
+
+        // Non-healthz rejects mismatched Host
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/admin/action")
+            .header(header::HOST, "evil.example")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Valid Host without CSRF headers rejected on POST
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/admin/action")
+            .header(header::HOST, "admin.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Valid Host + same-origin Sec-Fetch-Site passes POST
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/admin/action")
+            .header(header::HOST, "admin.example.com")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

@@ -13,10 +13,12 @@
 //! - **G1 (`MemorySafetyAndDepFirewall`)**:
 //!   `#![forbid(unsafe_code)]` is enforced crate-wide; `crates/mcp-gateway/Cargo.toml`
 //!   has zero direct dependencies on cryptographic crates (`sha2`, `subtle`,
-//!   `chacha20poly1305`, `zeroize`, `getrandom`) or `reqwest`, and cannot construct or
-//!   inspect secret types from `token-vault` or `oauth-server`.
+//!   `chacha20poly1305`, `zeroize`, `getrandom`, `hmac`, `ring`, `aws-lc-rs`, `aws-lc-sys`)
+//!   or outbound TLS/HTTP client crates (`reqwest`, `hyper-rustls`, `rustls`, `tokio-rustls`,
+//!   `webpki-roots`, `rustls-platform-verifier`), and cannot construct or inspect secret types
+//!   from `token-vault` or `oauth-server`.
 //!   *Witness*: `#![forbid(unsafe_code)]` in `lib.rs`/`main.rs`, `Cargo.toml` inspection
-//!   unit test (`dep_firewall_no_direct_crypto_or_reqwest`), and `cargo tree -p mcp-gateway --depth 1`.
+//!   unit test (`dep_firewall_no_direct_crypto_or_http_client`), and `cargo tree -p mcp-gateway --depth 1`.
 //!
 //! - **G2 (`HostIsolationCheckedOffline`)**:
 //!   `check --offline` rejects any configuration where `ui.public_base_url` and
@@ -75,10 +77,10 @@ pub mod ui;
 #[cfg(test)]
 mod firewall_tests {
     /// Mechanical witness for G1 (`MemorySafetyAndDepFirewall`): verifies at test time that
-    /// `crates/mcp-gateway/Cargo.toml` declares zero direct dependencies on crypto crates
-    /// or `reqwest`.
+    /// `crates/mcp-gateway/Cargo.toml` declares zero direct dependencies on cryptographic
+    /// crates or outbound TLS/HTTP client crates.
     #[test]
-    fn dep_firewall_no_direct_crypto_or_reqwest() {
+    fn dep_firewall_no_direct_crypto_or_http_client() {
         let manifest = include_str!("../Cargo.toml");
         let parsed: toml::Value = toml::from_str(manifest).expect("valid Cargo.toml");
         let forbidden = [
@@ -88,9 +90,17 @@ mod firewall_tests {
             "zeroize",
             "getrandom",
             "hmac",
+            "ring",
+            "aws-lc-rs",
+            "aws-lc-sys",
             "reqwest",
+            "hyper-rustls",
+            "rustls",
+            "tokio-rustls",
+            "webpki-roots",
+            "rustls-platform-verifier",
         ];
-        for section in ["dependencies", "build-dependencies"] {
+        for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
             if let Some(table) = parsed.get(section).and_then(|v| v.as_table()) {
                 for crate_name in forbidden {
                     assert!(

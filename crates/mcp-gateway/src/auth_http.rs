@@ -7,10 +7,10 @@
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{OriginalUri, Request, State};
+use axum::extract::{OriginalUri, State};
+use axum::http::StatusCode;
 use axum::http::header::{self, HeaderMap, HeaderValue};
-use axum::http::{Method, StatusCode};
-use axum::middleware::{self, Next};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -23,47 +23,38 @@ use serde_json::json;
 
 use crate::html::{html_resp, page};
 use crate::http_guards::{
-    plain_err, read_bounded_body, security_headers, see_other, single_header_str, valid_host,
-    valid_post_csrf,
+    BrowserGuardConfig, browser_guard, healthz, join_base_path, read_bounded_body,
+    security_headers, see_other, single_header_str,
 };
 use crate::serve::MAX_BODY_BYTES;
-
-const MAX_AUTHORIZE_FORM_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
 struct AuthHttpState {
     auth: Arc<AuthServer>,
     title: String,
-    expected_host: String,
-    expected_origin: String,
-    is_https: bool,
     base_path: String,
 }
 
 impl AuthHttpState {
     fn new(auth: Arc<AuthServer>, title: String) -> Self {
-        let base = auth.public_base_url();
+        let base_path = auth.public_base_url().base_path().to_owned();
         Self {
-            expected_host: base.authority(),
-            expected_origin: base.origin(),
-            is_https: base.is_https(),
-            base_path: base.base_path().to_owned(),
             title,
             auth,
+            base_path,
         }
     }
 
     fn path(&self, suffix: &str) -> String {
-        if self.base_path.is_empty() {
-            suffix.to_owned()
-        } else {
-            format!("{}{suffix}", self.base_path)
-        }
+        join_base_path(&self.base_path, suffix)
     }
 }
 
 /// Builds the OAuth 2.1 AS + metadata router to merge into `mcp_listen`.
 pub fn router(auth: Arc<AuthServer>, title: String) -> Router {
+    let base = auth.public_base_url();
+    let is_https = base.is_https();
+    let guard_cfg = BrowserGuardConfig::new(base.authority(), base.origin(), is_https);
     let state = AuthHttpState::new(auth, title);
     let as_meta_path = state.auth.authorization_server_metadata_path();
     let authorize_path = state.path("/authorize");
@@ -73,14 +64,8 @@ pub fn router(auth: Arc<AuthServer>, title: String) -> Router {
     let authorize_router = Router::new()
         .route(&authorize_path, get(authorize_get).post(authorize_post))
         .with_state(state.clone())
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            authorize_host_and_csrf_guard,
-        ))
-        .layer(middleware::from_fn_with_state(
-            state.is_https,
-            security_headers,
-        ));
+        .layer(middleware::from_fn_with_state(guard_cfg, browser_guard))
+        .layer(middleware::from_fn_with_state(is_https, security_headers));
 
     // Machine-facing OAuth 2.1 metadata & `/token` routes.
     let mut api_router = Router::new()
@@ -101,10 +86,6 @@ pub fn router(auth: Arc<AuthServer>, title: String) -> Router {
     }
 
     api_router.with_state(state).merge(authorize_router)
-}
-
-async fn healthz() -> impl IntoResponse {
-    Json(json!({ "status": "ok" }))
 }
 
 async fn authorization_server_metadata(State(state): State<AuthHttpState>) -> Response {
@@ -131,31 +112,6 @@ async fn protected_resource_metadata(
         }
         None => (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response(),
     }
-}
-
-async fn authorize_host_and_csrf_guard(
-    State(state): State<AuthHttpState>,
-    req: Request,
-    next: Next,
-) -> Response {
-    if !valid_host(req.headers(), &state.expected_host, state.is_https) {
-        return plain_err(StatusCode::BAD_REQUEST, "invalid or missing Host header");
-    }
-    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
-        && !valid_post_csrf(req.headers(), &state.expected_origin)
-    {
-        return plain_err(
-            StatusCode::FORBIDDEN,
-            "CSRF check failed: invalid or missing Origin / Sec-Fetch-Site",
-        );
-    }
-    let (parts, body) = req.into_parts();
-    let bytes = match read_bounded_body(body, MAX_AUTHORIZE_FORM_BYTES).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    next.run(Request::from_parts(parts, Body::from(bytes)))
-        .await
 }
 
 async fn authorize_get(

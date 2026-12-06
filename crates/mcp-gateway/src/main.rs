@@ -219,7 +219,7 @@ async fn run_serve(config_path: PathBuf) -> Result<(), CliError> {
     let mut proxy_task = match (proxy_listener, static_gate) {
         (Some(listener), Some(gate)) => Some(spawn_server(
             listener,
-            proxy::router(vault_client, gate),
+            proxy::router(vault_client, gate, parts.proxy_route_prefixes),
             tx.subscribe(),
         )),
         _ => None,

@@ -151,7 +151,7 @@ pub fn rewrite_single_response_result(
             && obj.get("resultType").and_then(Value::as_str) == Some("complete")
             && (!obj.contains_key("ttlMs") || !obj.contains_key("cacheScope"))
         {
-            let hint = CacheHint::from_result_value(&Value::Object(obj.clone()));
+            let hint = CacheHint::from_result_map(obj);
             hint.apply_to_result(obj);
         }
     }

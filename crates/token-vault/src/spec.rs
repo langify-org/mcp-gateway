@@ -61,26 +61,28 @@ fn sec_err(field: impl Into<String>) -> impl FnOnce(SecretError) -> ConfigError 
     }
 }
 
-/// Phase marker indexing `Spec<P>` (`Parsed` holds paths; `Loaded` holds in-memory secrets).
+/// Phase marker indexing `Spec<P>` (`Parsed` holds paths; `Loaded` holds typed in-memory secrets).
 pub trait Phase {
-    type Secret: fmt::Debug;
+    type VaultKey: fmt::Debug;
+    type OperatorToken: fmt::Debug;
+    type StaticToken: fmt::Debug;
+    type OAuthClientSecret: fmt::Debug;
 }
 #[derive(Clone, Debug)]
 pub struct Parsed;
 impl Phase for Parsed {
-    type Secret = SecretPath;
+    type VaultKey = SecretPath;
+    type OperatorToken = SecretPath;
+    type StaticToken = SecretPath;
+    type OAuthClientSecret = SecretPath;
 }
 #[derive(Debug)]
 pub(crate) struct Loaded;
 impl Phase for Loaded {
-    type Secret = LoadedSecret;
-}
-#[derive(Debug)]
-pub(crate) enum LoadedSecret {
-    VaultKey(VaultKey),
-    Operator(Secret<Operator>),
-    StaticToken(Secret<Static>),
-    OAuthClientSecret(Secret<OAuthClient>),
+    type VaultKey = VaultKey;
+    type OperatorToken = Secret<Operator>;
+    type StaticToken = Secret<Static>;
+    type OAuthClientSecret = Secret<OAuthClient>;
 }
 
 /// File path to a secret (resolved against `$CREDENTIALS_DIRECTORY` when relative).
@@ -106,7 +108,9 @@ impl SecretPath {
 #[derive(Debug, Deserialize)]
 #[serde(
     deny_unknown_fields,
-    bound(deserialize = "P::Secret: Deserialize<'de>")
+    bound(
+        deserialize = "P::VaultKey: Deserialize<'de>, P::OperatorToken: Deserialize<'de>, P::StaticToken: Deserialize<'de>, P::OAuthClientSecret: Deserialize<'de>"
+    )
 )]
 pub struct Spec<P: Phase> {
     #[serde(default)]
@@ -116,6 +120,11 @@ pub struct Spec<P: Phase> {
     pub credentials: BTreeMap<CredentialId, CredentialSpec<P>>,
     pub routes: BTreeMap<RoutePrefix, RouteSpec>,
 }
+
+pub const DEFAULT_REFRESH_MARGIN_SECS: u64 = 300;
+pub const DEFAULT_PENDING_AUTH_TTL_SECS: u64 = 600;
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 256;
 
 /// Vault runtime tuning parameters (strictly transport/lifecycle — zero HTTP listeners).
 #[derive(Clone, Debug, Deserialize)]
@@ -130,10 +139,10 @@ pub struct RuntimeSpec {
 impl Default for RuntimeSpec {
     fn default() -> Self {
         Self {
-            refresh_margin_secs: 300,
-            pending_auth_ttl_secs: 600,
-            connect_timeout_secs: 10,
-            max_concurrent_requests: 256,
+            refresh_margin_secs: DEFAULT_REFRESH_MARGIN_SECS,
+            pending_auth_ttl_secs: DEFAULT_PENDING_AUTH_TTL_SECS,
+            connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
+            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
         }
     }
 }
@@ -141,11 +150,11 @@ impl Default for RuntimeSpec {
 #[derive(Debug, Deserialize)]
 #[serde(
     deny_unknown_fields,
-    bound(deserialize = "P::Secret: Deserialize<'de>")
+    bound(deserialize = "P::VaultKey: Deserialize<'de>")
 )]
 pub struct StorageSpec<P: Phase> {
     pub dir: PathBuf,
-    pub key_file: P::Secret,
+    pub key_file: P::VaultKey,
 }
 
 fn default_ui_title() -> String {
@@ -167,14 +176,14 @@ fn de_header_name<'de, D: Deserializer<'de>>(d: D) -> Result<HeaderName, D::Erro
 #[derive(Debug, Deserialize)]
 #[serde(
     deny_unknown_fields,
-    bound(deserialize = "P::Secret: Deserialize<'de>")
+    bound(deserialize = "P::OperatorToken: Deserialize<'de>")
 )]
 pub struct UiSpec<P: Phase> {
     pub public_base_url: PublicBaseUrl,
     #[serde(default = "default_ui_title")]
     pub title: String,
     #[serde(default)]
-    pub operator_token_file: Option<P::Secret>,
+    pub operator_token_file: Option<P::OperatorToken>,
     #[serde(default)]
     pub allow_unauthenticated: bool,
 }
@@ -188,10 +197,10 @@ pub struct InjectAs {
 #[derive(Debug, Deserialize)]
 #[serde(
     deny_unknown_fields,
-    bound(deserialize = "P::Secret: Deserialize<'de>")
+    bound(deserialize = "P::StaticToken: Deserialize<'de>")
 )]
 pub struct StaticCredential<P: Phase> {
-    pub token_file: P::Secret,
+    pub token_file: P::StaticToken,
     #[serde(default = "default_auth_header", deserialize_with = "de_header_name")]
     pub header: HeaderName,
     #[serde(default)]
@@ -301,7 +310,12 @@ impl OAuthCommon {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "type", bound(deserialize = "P::Secret: Deserialize<'de>"))]
+#[serde(
+    tag = "type",
+    bound(
+        deserialize = "P::StaticToken: Deserialize<'de>, P::OAuthClientSecret: Deserialize<'de>"
+    )
+)]
 pub enum CredentialSpec<P: Phase> {
     #[serde(rename = "static")]
     Static(StaticCredential<P>),
@@ -311,7 +325,7 @@ pub enum CredentialSpec<P: Phase> {
         common: OAuthCommon,
         client_id: String,
         #[serde(default)]
-        client_secret_file: Option<P::Secret>,
+        client_secret_file: Option<P::OAuthClientSecret>,
     },
     #[serde(rename = "oauth_dcr")]
     OAuthDcr {
@@ -650,10 +664,7 @@ fn load_secrets(parsed: &Spec<Parsed>, dir: Option<&Path>) -> Result<Spec<Loaded
         .ui
         .operator_token_file
         .as_ref()
-        .map(|p| {
-            load_min_token(p, dir, "ui.operator_token_file")
-                .map(|t| LoadedSecret::Operator(Secret::new(t)))
-        })
+        .map(|p| load_min_token(p, dir, "ui.operator_token_file").map(Secret::new))
         .transpose()?;
 
     let mut credentials = BTreeMap::new();
@@ -665,7 +676,7 @@ fn load_secrets(parsed: &Spec<Parsed>, dir: Option<&Path>) -> Result<Spec<Loaded
                 HeaderValue::from_str(&format!("{}{}", s.effective_prefix(), tok.as_str()))
                     .map_err(|_| ConfigError::Invalid(format!("{f}: invalid HTTP header value")))?;
                 CredentialSpec::Static(StaticCredential {
-                    token_file: LoadedSecret::StaticToken(Secret::new(tok)),
+                    token_file: Secret::new(tok),
                     header: s.header.clone(),
                     prefix: s.prefix.clone(),
                 })
@@ -680,7 +691,7 @@ fn load_secrets(parsed: &Spec<Parsed>, dir: Option<&Path>) -> Result<Spec<Loaded
                     .map(|p| {
                         read_secret_text(p, dir)
                             .map_err(sec_err(format!("credentials.{id}.client_secret_file")))
-                            .map(|t| LoadedSecret::OAuthClientSecret(Secret::new(t)))
+                            .map(Secret::new)
                     })
                     .transpose()?;
                 CredentialSpec::OAuthStatic {
@@ -704,7 +715,7 @@ fn load_secrets(parsed: &Spec<Parsed>, dir: Option<&Path>) -> Result<Spec<Loaded
         runtime: parsed.runtime.clone(),
         storage: StorageSpec {
             dir: parsed.storage.dir.clone(),
-            key_file: LoadedSecret::VaultKey(vault_key),
+            key_file: vault_key,
         },
         ui: UiSpec {
             public_base_url: parsed.ui.public_base_url.clone(),

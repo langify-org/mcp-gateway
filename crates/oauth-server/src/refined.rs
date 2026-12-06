@@ -145,26 +145,37 @@ macro_rules! pred {
     };
 }
 pred!(
-    IdentPred,
+    ClientNamePred,
+    EndpointNamePred,
     ClientIdPred,
     PublicBaseUrlPred,
     RoutePrefixPred,
     EndpointPathPred
 );
 
-pub type ClientName = Refined<String, IdentPred>;
-pub type EndpointName = Refined<String, IdentPred>;
+pub type ClientName = Refined<String, ClientNamePred>;
+pub type EndpointName = Refined<String, EndpointNamePred>;
 pub type ClientId = Refined<String, ClientIdPred>;
 pub type PublicBaseUrl = Refined<Url, PublicBaseUrlPred>;
 pub type RoutePrefix = Refined<CleanPath, RoutePrefixPred>;
 pub type EndpointPath = Refined<CleanPath, EndpointPathPred>;
 
-impl Predicate<String> for IdentPred {
+fn validate_ident(v: String) -> Result<String, RefinedError> {
+    let ok = (1..=64).contains(&v.len())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    ok.then_some(v).ok_or(RefinedError::InvalidIdent)
+}
+
+impl Predicate<String> for ClientNamePred {
     fn validate(v: String) -> Result<String, RefinedError> {
-        let ok = (1..=64).contains(&v.len())
-            && v.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
-        ok.then_some(v).ok_or(RefinedError::InvalidIdent)
+        validate_ident(v)
+    }
+}
+
+impl Predicate<String> for EndpointNamePred {
+    fn validate(v: String) -> Result<String, RefinedError> {
+        validate_ident(v)
     }
 }
 
@@ -961,6 +972,26 @@ mod tests {
                 EndpointPath::from_str(reserved).is_err(),
                 "should reject reserved/bad endpoint path {reserved}"
             );
+        }
+    }
+
+    #[test]
+    fn client_name_and_endpoint_name_are_distinct_nominal_types() {
+        assert_ne!(
+            std::any::TypeId::of::<ClientName>(),
+            std::any::TypeId::of::<EndpointName>()
+        );
+        assert_eq!(
+            ClientName::from_str("alpha_1-a").unwrap().as_str(),
+            "alpha_1-a"
+        );
+        assert_eq!(
+            EndpointName::from_str("work_1-b").unwrap().as_str(),
+            "work_1-b"
+        );
+        for bad in ["", "bad/name", "has space", &"a".repeat(65)] {
+            assert_eq!(ClientName::from_str(bad), Err(RefinedError::InvalidIdent));
+            assert_eq!(EndpointName::from_str(bad), Err(RefinedError::InvalidIdent));
         }
     }
 }

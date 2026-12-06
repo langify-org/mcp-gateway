@@ -4,7 +4,7 @@
 //! unauthenticated route-prefix enumeration) and forwards authorized requests zero-copy
 //! through `token_vault::VaultClient::send_path`.
 
-use std::str::FromStr;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -17,24 +17,27 @@ use axum::{Json, Router};
 use http_body_util::BodyExt;
 use oauth_server::{RoutePrefix as OAuthRoutePrefix, StaticAuthError, StaticBearerGate};
 use serde_json::json;
-use token_vault::{CleanPath, VaultBody, VaultClient};
+use token_vault::{CleanPath, RoutePrefix, VaultBody, VaultClient};
 
-use crate::http_guards::at_most_one;
+use crate::http_guards::{at_most_one, healthz};
 
 #[derive(Clone)]
 struct ProxyState {
     vault: VaultClient,
     gate: Arc<StaticBearerGate>,
-    unmatched_probe: OAuthRoutePrefix,
+    route_prefixes: Arc<BTreeMap<RoutePrefix, OAuthRoutePrefix>>,
 }
 
 /// Builds the optional raw HTTP proxy router bound to `server.proxy_listen`.
-pub fn router(vault: VaultClient, gate: Arc<StaticBearerGate>) -> Router {
+pub fn router(
+    vault: VaultClient,
+    gate: Arc<StaticBearerGate>,
+    route_prefixes: BTreeMap<RoutePrefix, OAuthRoutePrefix>,
+) -> Router {
     let state = ProxyState {
         vault,
         gate,
-        unmatched_probe: OAuthRoutePrefix::from_str("/__unmatched")
-            .expect("valid unmatched sentinel prefix"),
+        route_prefixes: Arc::new(route_prefixes),
     };
     let proxy_service = Router::new()
         .fallback(handle_proxy)
@@ -44,10 +47,6 @@ pub fn router(vault: VaultClient, gate: Arc<StaticBearerGate>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .fallback_service(proxy_service)
-}
-
-async fn healthz() -> impl IntoResponse {
-    Json(json!({ "status": "ok" }))
 }
 
 fn unauthorized_resp() -> Response {
@@ -80,12 +79,15 @@ async fn handle_proxy(State(state): State<ProxyState>, req: Request) -> Response
 
     let (vault_prefix, sub_path) = match parsed_match {
         Ok(Some((vp, sub))) => {
-            let vp_str = vp.to_string();
-            let oauth_prefix = OAuthRoutePrefix::from_str(&vp_str)
-                .expect("token_vault::RoutePrefix is also a valid oauth_server::RoutePrefix");
+            let Some(oauth_prefix) = state.route_prefixes.get(&vp) else {
+                return match state.gate.authenticate_authorization_header(auth_header) {
+                    Ok(_) => json_err(StatusCode::INTERNAL_SERVER_ERROR, "route_config_mismatch"),
+                    Err(_) => unauthorized_resp(),
+                };
+            };
             match state
                 .gate
-                .verify_authorization_header(auth_header, &oauth_prefix)
+                .verify_authorization_header(auth_header, oauth_prefix)
             {
                 Ok(_client) => (vp, sub),
                 Err(StaticAuthError::Unauthorized) => return unauthorized_resp(),
@@ -95,25 +97,15 @@ async fn handle_proxy(State(state): State<ProxyState>, req: Request) -> Response
             }
         }
         Ok(None) => {
-            return match state
-                .gate
-                .verify_authorization_header(auth_header, &state.unmatched_probe)
-            {
-                Err(StaticAuthError::Unauthorized) => unauthorized_resp(),
-                Ok(_) | Err(StaticAuthError::Forbidden { .. }) => {
-                    json_err(StatusCode::NOT_FOUND, "unknown_route")
-                }
+            return match state.gate.authenticate_authorization_header(auth_header) {
+                Ok(_) => json_err(StatusCode::NOT_FOUND, "unknown_route"),
+                Err(_) => unauthorized_resp(),
             };
         }
         Err(_) => {
-            return match state
-                .gate
-                .verify_authorization_header(auth_header, &state.unmatched_probe)
-            {
-                Err(StaticAuthError::Unauthorized) => unauthorized_resp(),
-                Ok(_) | Err(StaticAuthError::Forbidden { .. }) => {
-                    json_err(StatusCode::BAD_REQUEST, "invalid_path")
-                }
+            return match state.gate.authenticate_authorization_header(auth_header) {
+                Ok(_) => json_err(StatusCode::BAD_REQUEST, "invalid_path"),
+                Err(_) => unauthorized_resp(),
             };
         }
     };

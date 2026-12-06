@@ -207,21 +207,56 @@ pub(crate) fn channel_body(
 }
 
 /// Collects a [`MuxBody`] up to `max_bytes`.
+///
+/// Fast path: when the body yields a single non-empty [`Bytes`] frame before EOF
+/// (the common case for already-buffered requests), returns it directly without
+/// allocating or copying into a [`BytesMut`].
 pub(crate) async fn read_body_bounded(
     mut body: MuxBody,
     max_bytes: usize,
 ) -> Result<Bytes, BodyReadError> {
-    let mut out = BytesMut::new();
+    let mut first: Option<Bytes> = None;
+    let mut buf: Option<BytesMut> = None;
+
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res?;
         if let Ok(data) = frame.into_data() {
-            if out.len().saturating_add(data.len()) > max_bytes {
-                return Err(BodyReadError::TooLarge(max_bytes));
+            if data.is_empty() {
+                continue;
             }
-            out.extend_from_slice(&data);
+            if let Some(ref mut out) = buf {
+                let Some(total) = out.len().checked_add(data.len()) else {
+                    return Err(BodyReadError::TooLarge(max_bytes));
+                };
+                if total > max_bytes {
+                    return Err(BodyReadError::TooLarge(max_bytes));
+                }
+                out.extend_from_slice(&data);
+            } else if let Some(prev) = first.take() {
+                let Some(total) = prev.len().checked_add(data.len()) else {
+                    return Err(BodyReadError::TooLarge(max_bytes));
+                };
+                if total > max_bytes {
+                    return Err(BodyReadError::TooLarge(max_bytes));
+                }
+                let mut out = BytesMut::with_capacity(total);
+                out.extend_from_slice(&prev);
+                out.extend_from_slice(&data);
+                buf = Some(out);
+            } else {
+                if data.len() > max_bytes {
+                    return Err(BodyReadError::TooLarge(max_bytes));
+                }
+                first = Some(data);
+            }
         }
     }
-    Ok(out.freeze())
+
+    if let Some(out) = buf {
+        Ok(out.freeze())
+    } else {
+        Ok(first.unwrap_or_default())
+    }
 }
 
 /// Reads an SSE response body and returns the first JSON-RPC response message
@@ -284,5 +319,100 @@ mod tests {
         let mut parser = SseParser::new(16);
         let err = parser.push(b"data: 0123456789abcdef0123456789\n\n");
         assert!(matches!(err, Err(BodyReadError::TooLarge(16))));
+    }
+
+    struct FramesBody(std::collections::VecDeque<Result<Frame<Bytes>, std::io::Error>>);
+
+    impl Body for FramesBody {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(self.0.pop_front())
+        }
+    }
+
+    fn frames_body(chunks: impl IntoIterator<Item = Bytes>) -> MuxBody {
+        let frames = chunks.into_iter().map(|b| Ok(Frame::data(b))).collect();
+        FramesBody(frames).boxed_unsync()
+    }
+
+    #[tokio::test]
+    async fn read_body_bounded_single_frame_fast_path_multi_frame_and_limits() {
+        // 1. Empty body -> empty Bytes, even with max_bytes = 0.
+        let empty = read_body_bounded(crate::protocol::empty_body(), 0)
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+
+        // 2. Single-frame fast path returns the exact underlying Bytes buffer without copying.
+        let payload = Bytes::from(b"single-frame-payload".to_vec());
+        let expected_ptr = payload.as_ptr();
+        let got = read_body_bounded(crate::protocol::full_body(payload.clone()), payload.len())
+            .await
+            .unwrap();
+        assert_eq!(got, payload);
+        assert_eq!(
+            got.as_ptr(),
+            expected_ptr,
+            "single-frame body must return original Bytes without allocating/copying"
+        );
+
+        // 3. Single non-empty frame surrounded by empty frames still uses zero-copy fast path.
+        let surrounded = read_body_bounded(
+            frames_body([Bytes::new(), payload.clone(), Bytes::new()]),
+            payload.len(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(surrounded, payload);
+        assert_eq!(surrounded.as_ptr(), expected_ptr);
+
+        // 4. Single frame exceeding limit fails immediately with TooLarge.
+        let err = read_body_bounded(
+            crate::protocol::full_body(payload.clone()),
+            payload.len() - 1,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, BodyReadError::TooLarge(n) if n == payload.len() - 1));
+
+        // 5. Multi-frame body concatenates all frames up to exact limit.
+        let multi = read_body_bounded(
+            frames_body([
+                Bytes::from_static(b"hel"),
+                Bytes::from_static(b"lo "),
+                Bytes::from_static(b"world"),
+            ]),
+            11,
+        )
+        .await
+        .unwrap();
+        assert_eq!(multi, Bytes::from_static(b"hello world"));
+
+        // 6. Multi-frame exceeding limit on 2nd frame fails with TooLarge.
+        let err2 = read_body_bounded(
+            frames_body([Bytes::from_static(b"hello"), Bytes::from_static(b"!")]),
+            5,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err2, BodyReadError::TooLarge(5)));
+
+        // 7. Multi-frame exceeding limit on 3rd frame fails with TooLarge.
+        let err3 = read_body_bounded(
+            frames_body([
+                Bytes::from_static(b"ab"),
+                Bytes::from_static(b"cd"),
+                Bytes::from_static(b"ef"),
+            ]),
+            5,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err3, BodyReadError::TooLarge(5)));
     }
 }

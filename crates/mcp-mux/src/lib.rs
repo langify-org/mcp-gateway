@@ -2,8 +2,9 @@
 
 //! `mcp-mux` — Pure-protocol 1:N Streamable HTTP MCP multiplexer (`2026-07-28` + `2025-xx`).
 //!
-//! Zero secrets, zero cryptographic crates, zero `reqwest`, zero workspace dependencies,
-//! and zero disk persistence. Authentication and secret injection live outside this crate
+//! Zero secrets, zero cryptographic crates, zero outbound TLS/HTTP client crates
+//! (`hyper-rustls`/`rustls`/`reqwest`), zero workspace dependencies, and zero disk
+//! persistence. Authentication and secret injection live outside this crate
 //! (`oauth-server` + `token-vault`, wired together by `mcp-gateway`).
 //!
 //! # Theorem Ledger (`M1`–`M12`)
@@ -12,8 +13,9 @@
 //! with its mechanical witness:
 //!
 //! - **`M1 (MemorySafetyAndZeroSecrets)`**: `#![forbid(unsafe_code)]`; zero cryptographic
-//!   crates, zero `reqwest`, zero `axum`/`hyper`/`maud` normal dependencies, zero workspace
-//!   dependencies, and zero secret handling.
+//!   crates, zero outbound TLS/HTTP client crates (`hyper-rustls`/`rustls`/`reqwest`),
+//!   zero `axum`/`hyper`/`maud` normal dependencies, zero workspace dependencies, and zero
+//!   secret handling.
 //!   *Witness*: crate root `#![forbid(unsafe_code)]`, `crates/mcp-mux/Cargo.toml`, and
 //!   `cargo tree -p mcp-mux`.
 //!
@@ -138,10 +140,10 @@ pub use crate::mux::{
 pub use crate::protocol::{
     ClientProtocol, ERR_HEADER_MISMATCH, ERR_INTERNAL_ERROR, ERR_INVALID_PARAMS,
     ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_MISSING_REQUIRED_CLIENT_CAPABILITY,
-    ERR_PARSE_ERROR, ERR_UNSUPPORTED_PROTOCOL_VERSION, EXT_TASKS_KEY, META_CLIENT_CAPABILITIES,
-    META_CLIENT_INFO, META_LOG_LEVEL, META_PROTOCOL_VERSION, META_SERVER_INFO,
-    META_SUBSCRIPTION_ID, MuxBody, PROTOCOL_2025_03_26, PROTOCOL_2025_06_18, PROTOCOL_2025_11_25,
-    PROTOCOL_2026_07_28, SUPPORTED_VERSIONS, empty_body, full_body,
+    ERR_PARSE_ERROR, ERR_REQUEST_CANCELLED, ERR_UNSUPPORTED_PROTOCOL_VERSION, EXT_TASKS_KEY,
+    META_CLIENT_CAPABILITIES, META_CLIENT_INFO, META_LOG_LEVEL, META_PROTOCOL_VERSION,
+    META_SERVER_INFO, META_SUBSCRIPTION_ID, MuxBody, PROTOCOL_2025_03_26, PROTOCOL_2025_06_18,
+    PROTOCOL_2025_11_25, PROTOCOL_2026_07_28, SUPPORTED_VERSIONS, empty_body, full_body,
 };
 pub use crate::sse::{BodyReadError, SSE_KEEPALIVE, SseEvent, SseParser, format_sse_json};
 pub use crate::transport::{BoxFuture, TransportError, UpstreamTransport};

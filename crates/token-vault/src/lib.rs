@@ -17,8 +17,10 @@
 //!   — *witness*: `#![forbid(unsafe_code)]` at crate root.
 //! - **T2 (`VaultIsolation`)**: All internal modules (`secret`, `sealed`, `chain`, `lifecycle`,
 //!   `pipeline`, `oauth`, `outbound`, `runtime`) and the `Loaded` phase marker are crate-private;
-//!   zero secret types can be named or extracted outside `token-vault`
-//!   — *witness*: `rustc` visibility + `compile_fail` doctests #1–#3 below.
+//!   per-role `Phase` associated types (`VaultKey`, `OperatorToken`, `StaticToken`,
+//!   `OAuthClientSecret`) bind `Loaded` specs to concrete secret types at compile time with zero
+//!   runtime variant checks and zero externally nameable secret types
+//!   — *witness*: `rustc` visibility + `Phase` associated types + `compile_fail` doctests #1–#3 below.
 //! - **T3 (`OperatorCapability`)**: Every state-inspecting or state-mutating [`Operator`] method
 //!   (`status`, `begin`, `complete`, `complete_from_url`, `revoke`, `logout`) requires an
 //!   unforgeable, `!Clone` `&SessionProof` minted exclusively by `Operator` auth methods
@@ -35,8 +37,10 @@
 //!   [`RemoteRevocation`] (`NothingToRevoke < Confirmed < NoEndpoint < Unconfirmed`, folded by `max`;
 //!   an in-flight refresh forces `≥ Unconfirmed`)
 //!   — *witness*: `#[must_use]` + `Ord` + `oauth::tests` + integration tests `m2_*`, `revoke_reports_*`.
-//! - **T7 (`NoHorizontalDeps`)**: Zero workspace crate dependencies, zero HTTP server/HTML
-//!   normal dependencies, and zero downstream-client symbols anywhere in the crate
+//! - **T7 (`NoHorizontalDeps`)**: Zero workspace crate dependencies, zero HTTP server/HTML/
+//!   `reqwest` normal dependencies (outbound transport uses client-only `hyper` + `hyper-util` +
+//!   `hyper-rustls` with explicit `ring` provider and `webpki-roots`, HTTP/1.1 + HTTP/2), and
+//!   zero downstream-client symbols anywhere in the crate
 //!   — *witness*: `crates/token-vault/Cargo.toml` + `cargo tree -p token-vault -e normal --depth 1`.
 //! - **T8 (`LeaseTableSoundness`, 16 cells)**: `∀ (f, r) ∈ Freshness × Repair`:
 //!   `f ∈ {Missing, Expired} ⇒ lease(f, r) ∉ {Serve, ServeAndSpawn}` and
@@ -51,7 +55,8 @@
 //!   — *witness*: `const _: ()` exhaustive proof in `src/lifecycle.rs`.
 //! - **T11 (`VaultClientNeverEmits401`, 10 error variants + runtime mapping)**:
 //!   `∀ e ∈ Pre(3) ∪ Post(7), e.status() ≠ 401`; upstream `401` and redirects `301|302|303|307|308`
-//!   map to `502` (`redirect::Policy::none()`); `304 Not Modified` passes through verbatim
+//!   map to `502` (no-redirect, no-proxy `hyper-util` client by construction); `304 Not Modified`
+//!   passes through verbatim
 //!   — *witness*: `const _: ()` exhaustive proof in `src/pipeline.rs` + unit & integration tests.
 //! - **T12 (`SingleflightRefresh`)**: `|active_flights| + |pending_refresh_commits| ≤ 1` and
 //!   no two concurrent flights share an epoch or refresh token
@@ -139,7 +144,7 @@ mod spec;
 mod time;
 
 pub use crate::chain::EndpointsSummary;
-pub use crate::lifecycle::CredentialStateKind;
+pub use crate::lifecycle::{CredentialStateKind, PendingError};
 pub use crate::oauth::RemoteRevocation;
 pub use crate::pipeline::{VaultBody, empty_body, full_body};
 pub use crate::refined::{
@@ -154,7 +159,9 @@ pub use crate::runtime::{
 };
 pub use crate::secret::SESSION_TTL_SECS;
 pub use crate::spec::{
-    ConfigError, CredentialSpec, EndpointMode, InjectAs, OAuthCommon, Parsed, Phase, RouteSpec,
-    RuntimeSpec, SecretPath, Spec, StaticCredential, StorageSpec, UiSpec,
+    ConfigError, CredentialSpec, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_MAX_CONCURRENT_REQUESTS,
+    DEFAULT_PENDING_AUTH_TTL_SECS, DEFAULT_REFRESH_MARGIN_SECS, EndpointMode, InjectAs,
+    OAuthCommon, Parsed, Phase, RouteSpec, RuntimeSpec, SecretPath, Spec, StaticCredential,
+    StorageSpec, UiSpec,
 };
 pub use crate::time::format_unix_rfc3339;

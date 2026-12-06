@@ -20,6 +20,6 @@
 ## 境界・制約
 
 - `#![forbid(unsafe_code)]`
-- 暗号クレート（`sha2`, `subtle`, `chacha20poly1305`, `zeroize`, `getrandom`）および `reqwest` への直接依存を持たない
+- 暗号クレート（`sha2`, `subtle`, `chacha20poly1305`, `zeroize`, `getrandom`, `ring`）および TLS/HTTP クライアント（`reqwest`, `hyper-rustls`, `rustls`）への直接依存を持たない
 - `token-vault` と `oauth-server` の秘密型へ直接アクセスできない
 - 認証・Vault・MCP ロジックを自前で持たず、各ライブラリクレートへ委譲する

@@ -14,7 +14,6 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tracing::warn;
 
-use crate::cancel::InFlightGuard;
 use crate::codec::{UpstreamId, decode_name, decode_uri, encode_name, encode_uri};
 use crate::headers::{X_ACCEL_BUFFERING, is_sse_content_type};
 use crate::protocol::{META_SUBSCRIPTION_ID, MuxBody, err_invalid_params};
@@ -74,30 +73,83 @@ fn parse_notifications_param(params: Option<&Value>) -> Result<ParsedNotificatio
     })
 }
 
+/// Timing and framing bounds for `subscriptions/listen` (`M9`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SubscriptionListenConfig {
+    pub(crate) keepalive_interval: Duration,
+    pub(crate) ack_timeout: Duration,
+    pub(crate) max_event_bytes: usize,
+}
+
+#[derive(Default)]
+struct HonoredSubset {
+    tools: bool,
+    prompts: bool,
+    resources: bool,
+    resource_uris: Vec<String>,
+    task_ids: Vec<String>,
+}
+
+impl HonoredSubset {
+    fn from_json(upstream: &UpstreamId, map: &Map<String, Value>) -> Self {
+        let tools = map
+            .get("toolsListChanged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let prompts = map
+            .get("promptsListChanged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let resources = map
+            .get("resourcesListChanged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let resource_uris = map
+            .get("resourceSubscriptions")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|uri| encode_uri(upstream, uri))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let task_ids = map
+            .get("taskIds")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|tid| encode_name(upstream, tid))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            tools,
+            prompts,
+            resources,
+            resource_uris,
+            task_ids,
+        }
+    }
+}
+
 struct ConnectedSubscription {
     upstream: UpstreamId,
     body: MuxBody,
     parser: SseParser,
     buffered_events: Vec<SseEvent>,
-    honored_tools: bool,
-    honored_prompts: bool,
-    honored_resources: bool,
-    honored_resource_uris: Vec<String>,
-    honored_task_ids: Vec<String>,
+    honored: HonoredSubset,
 }
 
 /// Handles MCP `2026-07-28` `subscriptions/listen` (`M9`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_subscriptions_listen<T: UpstreamTransport + 'static>(
     upstreams: &[UpstreamId],
     manager: &Arc<UpstreamManager<T>>,
     req_id: Value,
     params: Option<&Value>,
     extra_headers: Vec<(HeaderName, HeaderValue)>,
-    keepalive_interval: Duration,
-    ack_timeout: Duration,
-    max_event_bytes: usize,
-    in_flight_guard: Option<InFlightGuard>,
+    config: SubscriptionListenConfig,
 ) -> Response<MuxBody> {
     let parsed = match parse_notifications_param(params) {
         Ok(p) => p,
@@ -201,7 +253,7 @@ pub(crate) async fn handle_subscriptions_listen<T: UpstreamTransport + 'static>(
     for (u, spec) in targets {
         let mgr = Arc::clone(manager);
         connect_tasks.spawn(async move {
-            connect_one_subscription(mgr, u, spec, ack_timeout, max_event_bytes).await
+            connect_one_subscription(mgr, u, spec, config.ack_timeout, config.max_event_bytes).await
         });
     }
 
@@ -221,13 +273,13 @@ pub(crate) async fn handle_subscriptions_listen<T: UpstreamTransport + 'static>(
     let mut honored_tasks: BTreeSet<String> = BTreeSet::new();
 
     for conn in &connected {
-        honored_tools |= conn.honored_tools;
-        honored_prompts |= conn.honored_prompts;
-        honored_resources |= conn.honored_resources;
-        for u_uri in &conn.honored_resource_uris {
+        honored_tools |= conn.honored.tools;
+        honored_prompts |= conn.honored.prompts;
+        honored_resources |= conn.honored.resources;
+        for u_uri in &conn.honored.resource_uris {
             honored_uris.insert(u_uri.clone());
         }
-        for u_tid in &conn.honored_task_ids {
+        for u_tid in &conn.honored.task_ids {
             honored_tasks.insert(u_tid.clone());
         }
     }
@@ -303,6 +355,7 @@ pub(crate) async fn handle_subscriptions_listen<T: UpstreamTransport + 'static>(
         }
 
         // 2. Forward multiplexed notifications & send `: keepalive\n\n` every keepalive_interval.
+        let keepalive_interval = config.keepalive_interval;
         let keepalive = tokio::time::sleep(keepalive_interval);
         tokio::pin!(keepalive);
 
@@ -349,7 +402,7 @@ pub(crate) async fn handle_subscriptions_listen<T: UpstreamTransport + 'static>(
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
         .header(X_ACCEL_BUFFERING, "no")
-        .body(channel_body(out_rx, abort_guards, in_flight_guard))
+        .body(channel_body(out_rx, abort_guards, None))
         .expect("static SSE response headers are valid")
 }
 
@@ -422,12 +475,7 @@ async fn connect_one_subscription<T: UpstreamTransport>(
         }
     };
 
-    let mut honored_tools = false;
-    let mut honored_prompts = false;
-    let mut honored_resources = false;
-    let mut honored_resource_uris = Vec::new();
-    let mut honored_task_ids = Vec::new();
-
+    let mut honored = HonoredSubset::default();
     let mut remaining_events = Vec::new();
     let mut iter = initial_events.into_iter();
     if let Some(first) = iter.next() {
@@ -442,70 +490,14 @@ async fn connect_one_subscription<T: UpstreamTransport>(
                 .and_then(|p| p.get("notifications"))
                 .and_then(Value::as_object)
             {
-                honored_tools = notifs
-                    .get("toolsListChanged")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                honored_prompts = notifs
-                    .get("promptsListChanged")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                honored_resources = notifs
-                    .get("resourcesListChanged")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if let Some(arr) = notifs
-                    .get("resourceSubscriptions")
-                    .and_then(Value::as_array)
-                {
-                    for item in arr {
-                        if let Some(uri) = item.as_str() {
-                            honored_resource_uris.push(encode_uri(&upstream, uri));
-                        }
-                    }
-                }
-                if let Some(arr) = notifs.get("taskIds").and_then(Value::as_array) {
-                    for item in arr {
-                        if let Some(tid) = item.as_str() {
-                            honored_task_ids.push(encode_name(&upstream, tid));
-                        }
-                    }
-                }
+                honored = HonoredSubset::from_json(&upstream, notifs);
             }
         }
         if !consumed_as_ack {
             // Upstream omitted ack and sent a notification directly; honor requested flags
             // and keep the event for delivery.
             if let Some(req_notifs) = spec.params.get("notifications").and_then(Value::as_object) {
-                honored_tools = req_notifs
-                    .get("toolsListChanged")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                honored_prompts = req_notifs
-                    .get("promptsListChanged")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                honored_resources = req_notifs
-                    .get("resourcesListChanged")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if let Some(arr) = req_notifs
-                    .get("resourceSubscriptions")
-                    .and_then(Value::as_array)
-                {
-                    for item in arr {
-                        if let Some(uri) = item.as_str() {
-                            honored_resource_uris.push(encode_uri(&upstream, uri));
-                        }
-                    }
-                }
-                if let Some(arr) = req_notifs.get("taskIds").and_then(Value::as_array) {
-                    for item in arr {
-                        if let Some(tid) = item.as_str() {
-                            honored_task_ids.push(encode_name(&upstream, tid));
-                        }
-                    }
-                }
+                honored = HonoredSubset::from_json(&upstream, req_notifs);
             }
             remaining_events.push(first);
         }
@@ -517,11 +509,7 @@ async fn connect_one_subscription<T: UpstreamTransport>(
         body,
         parser,
         buffered_events: remaining_events,
-        honored_tools,
-        honored_prompts,
-        honored_resources,
-        honored_resource_uris,
-        honored_task_ids,
+        honored,
     })
 }
 

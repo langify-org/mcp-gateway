@@ -851,15 +851,59 @@ async fn dcr_persistence_1click_manual_paste_strict_iss_and_reactive_401_modes()
     assert_eq!(as_st.dcr_hits.load(Ordering::SeqCst), 1);
 
     let (code, state) = as_st.issue_auth_code(&authorize_url);
+    assert!(matches!(
+        op.complete_from_url(&proof, &id, &flow, "not-a-url-or-query")
+            .await,
+        Err(token_vault::OperatorError::InvalidCallback(_))
+    ));
+    assert!(matches!(
+        op.complete_from_url(
+            &proof,
+            &id,
+            &flow,
+            "http://localhost:3118/oauth/callback?error=access_denied&error_description=cancelled"
+        )
+        .await,
+        Err(token_vault::OperatorError::AuthorizationDenied(_))
+    ));
+    let (_, other_flow) = op.mint_flow_cookie().unwrap();
+    assert!(matches!(
+        op.complete(
+            &proof,
+            &id,
+            &other_flow,
+            &code,
+            &state,
+            Some(&as_st.base_url)
+        )
+        .await,
+        Err(token_vault::OperatorError::Pending(
+            token_vault::PendingError::FlowCookieMismatch
+        ))
+    ));
+    assert!(matches!(
+        op.complete(
+            &proof,
+            &id,
+            &flow,
+            &code,
+            "unknown-state",
+            Some(&as_st.base_url)
+        )
+        .await,
+        Err(token_vault::OperatorError::Pending(
+            token_vault::PendingError::UnknownState
+        ))
+    ));
+
     let bad_iss_url = format!(
         "http://localhost:3118/oauth/callback?code={code}&state={state}&iss={}/",
         as_st.base_url
     );
-    assert!(
-        op.complete_from_url(&proof, &id, &flow, &bad_iss_url)
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        op.complete_from_url(&proof, &id, &flow, &bad_iss_url).await,
+        Err(token_vault::OperatorError::OAuth(_))
+    ));
 
     let authorize_url2 = match op.begin(&proof, &id, &flow, None).await.unwrap() {
         BeginOutcome::Redirect { authorize_url, .. } => authorize_url,

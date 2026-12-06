@@ -721,12 +721,17 @@ pub(crate) fn grant_freshness(g: &Grant, now: Instant, margin: u64) -> Freshness
 // Non-Destructive Flow-Bound PendingTable (Owned Exclusively by Operator)
 // =============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PendingError {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PendingError {
+    #[error("unknown state")]
     UnknownState,
+    #[error("flow cookie mismatch")]
     FlowCookieMismatch,
+    #[error("authorization state expired")]
     Expired,
+    #[error("authorization flow superseded")]
     StaleEpoch,
+    #[error("too many pending flows")]
     TooManyPending,
 }
 

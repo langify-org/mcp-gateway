@@ -33,8 +33,8 @@ MCP Clients (HTTPS via Reverse Proxy)              Operator Browser
 |---|---|---|
 | [`token-vault`](crates/token-vault/README.md) | 上流 OAuth 2.1・静的鍵・自動更新・RFC 7009 失効・AEAD Vault（`OBV1`）・認証注入送信 | 秘密型はすべて `pub(crate)`、`oauth-broker` の `state.sealed` と互換 |
 | [`oauth-server`](crates/oauth-server/README.md) | 下流 OAuth 2.1 AS・署名 AT/RT 発行＆検証・静的 Bearer ゲート | 秘密型はすべて `pub(crate)`、ディスク永続化なし |
-| [`mcp-mux`](crates/mcp-mux/README.md) | MCP `2026-07-28` 1:N 多重化・`2025-xx` 互換 | 秘密ゼロ・暗号クレート非依存・`reqwest` 非依存 |
-| [`mcp-gateway`](crates/mcp-gateway/README.md) | CLI・HTTP リスナー・ゼロ JS UI・3 クレートの配線 | 暗号クレート・`reqwest` 非依存、秘密型へアクセス不可 |
+| [`mcp-mux`](crates/mcp-mux/README.md) | MCP `2026-07-28` 1:N 多重化・`2025-xx` 互換 | 秘密ゼロ・暗号クレート非依存・TLS/HTTP クライアント非依存（`hyper-rustls` / `rustls` 非依存） |
+| [`mcp-gateway`](crates/mcp-gateway/README.md) | CLI・HTTP リスナー・ゼロ JS UI・3 クレートの配線 | 暗号クレート・TLS/HTTP クライアント非依存（`hyper-rustls` / `rustls` 非依存）、秘密型へアクセス不可 |
 
 ## MCP 集約
 
@@ -55,10 +55,10 @@ MCP Clients (HTTPS via Reverse Proxy)              Operator Browser
 
 ### v0.1（MVP）
 
-- `token-vault`：上流 OAuth 2.1 Vault・認証注入送信・ゼロ JS 管理 UI
+- `token-vault`：上流 OAuth 2.1 Vault・認証注入送信
 - `mcp-mux`：MCP `2026-07-28` フル集約および `2025-xx` 互換アダプタ
 - `oauth-server`：下流 OAuth 2.1 AS（RFC 9728 / 8414 / 8707 / 9207・PKCE `S256`・固定クライアント・ステートレス署名トークン）および任意 `proxy_listen` 用静的 Bearer ゲート
-- `config.toml` による複数下流エンドポイント定義
+- `mcp-gateway`：CLI・HTTP/1.1 リスナー・ゼロ JS 管理 UI・`config.toml` による複数下流エンドポイント定義
 - NixOS モジュール（RFC 42・`LoadCredential=`・systemd hardening）
 
 ### v0.2 以降

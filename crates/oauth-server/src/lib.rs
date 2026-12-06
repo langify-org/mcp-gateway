@@ -3,9 +3,11 @@
 //! `oauth-server` — Zero-DB OAuth 2.1 Authorization Server, Bearer Verifier, and Static Bearer
 //! Gate (TCB) for `mcp-gateway`.
 //!
-//! All secret-bearing modules (`secret`, `token`, `code`, `pkce`), the `Loaded` phase marker,
-//! and `LoadedSecret` are strictly `pub(crate)`. `oauth-server` has zero workspace dependencies,
-//! zero disk persistence, and zero knowledge of MCP, upstream HTTP, Axum/hyper, or HTML.
+//! All secret-bearing modules (`secret`, `token`, `code`, `pkce`) and the `Loaded` phase marker
+//! (whose per-role [`Phase`] associated types bind `SigningKey`, `Secret<Approve>`,
+//! `Secret<OAuthClient>`, and `Secret<StaticBearer>` statically at compile time) are strictly
+//! `pub(crate)`. `oauth-server` has zero workspace dependencies, zero disk persistence, and zero
+//! knowledge of MCP, upstream HTTP, Axum/hyper, or HTML.
 //!
 //! # Theorem Ledger (`O1..O13`)
 //!
@@ -19,8 +21,13 @@
 //!
 //! - **O2 (`SecretOpacity`)**: `signing_key`, `approve_token`, `client_secret`, and static
 //!   client tokens are `pub(crate)`, `!Clone`, zeroize-on-drop, and redact `Debug`; `secret`,
-//!   `token`, `code`, `pkce`, `Loaded`, and `LoadedSecret` cannot be named externally.
-//!   *Witness*: `compile_fail` doctests below + `Debug` redaction unit tests.
+//!   `token`, `code`, `pkce`, and `Loaded` cannot be named externally. [`Phase`] carries per-role
+//!   associated types (`SigningKey`, `ApproveToken`, `ClientSecret`, `StaticToken`) — all
+//!   `SecretPath` for [`Parsed`] and distinct concrete `pub(crate)` secret types for `Loaded` —
+//!   proving at compile time that secret roles cannot be mixed without runtime enum matching or
+//!   `unreachable!()` branches.
+//!   *Witness*: `Phase` associated-type definitions + `compile_fail` doctests below + `Debug`
+//!   redaction unit tests.
 //!
 //! - **O3 (`ApproveCapability`)**: Authorization code issuance ([`AuthServer::approve`]) is
 //!   uncallable without BOTH a validated `&PendingAuthorize` (mintable only via
@@ -41,8 +48,11 @@
 //!   traversal/`\\`/`//`, prefer no trailing slash; accepts uppercase scheme+host input;
 //!   idempotent `parse(r.as_str()) == Ok(r)`). Every AT/RT binds `aud` strictly to the endpoint's
 //!   canonical URI; cross-endpoint Bearer replay and cross-endpoint refresh escalation are rejected.
-//!   *Witness*: [`CanonicalResource`] refined type + `refined::tests`, `server::tests`, and
-//!   integration tests.
+//!   [`ClientName`] (`Refined<String, ClientNamePred>`) and [`EndpointName`]
+//!   (`Refined<String, EndpointNamePred>`) are distinct nominal types so client names and endpoint
+//!   names cannot be swapped at compile time.
+//!   *Witness*: [`CanonicalResource`] refined type + nominal [`ClientName`]/[`EndpointName`]
+//!   `compile_fail` doctest below + `refined::tests`, `server::tests`, and integration tests.
 //!
 //! - **O6 (`PkceS256Mandatory`)**: `/authorize` rejects missing or non-`S256`
 //!   `code_challenge_method` (including `plain`) and validates 43-char canonical base64url
@@ -84,16 +94,20 @@
 //!   *Witness*: `metadata` module + unit & integration tests.
 //!
 //! - **O11 (`ClientAuthDualSupport`)**: `/token` supports both `client_secret_basic` (RFC 6749
-//!   §2.3.1 form-decoded + raw fallback) and `client_secret_post` with constant-time boot-salted
-//!   HMAC verification (including dummy check on unknown `client_id`), rejects dual-method
-//!   requests, and emits `401` + `WWW-Authenticate: Basic` on Basic auth failure.
+//!   §2.3.1 form-decoded + raw fallback, decoded in-place into pre-sized `Zeroizing` buffers so
+//!   plaintext secrets are zeroized even on decode/UTF-8 errors) and `client_secret_post` with
+//!   constant-time boot-salted HMAC verification (including dummy check on unknown `client_id`),
+//!   rejects dual-method requests, and emits `401` + `WWW-Authenticate: Basic` on Basic auth
+//!   failure.
 //!   *Witness*: `const _: ()` metadata proof + `server::tests` & integration tests.
 //!
 //! - **O12 (`StaticBearerGateSoundness`)**: [`StaticBearerGate`] verifies static bearer tokens
 //!   via constant-time boot-salted `KeyedVerifier` (rejecting duplicate and `< 32`-byte tokens),
-//!   enforces [`ClientRoutes`] ACLs, and runs [`reject_unenforceable_carve_outs`] so any withheld
-//!   route reachable through an allowed route (same credential, origin, ancestor path, no
-//!   distinguishing pinned header) is rejected at offline validation and startup.
+//!   supports pre-routing authentication via [`StaticBearerGate::authenticate`] /
+//!   [`StaticBearerGate::authenticate_authorization_header`], enforces [`ClientRoutes`] ACLs, and
+//!   runs [`reject_unenforceable_carve_outs`] so any withheld route reachable through an allowed
+//!   route (same credential, origin, ancestor path, no distinguishing pinned header) is rejected at
+//!   offline validation and startup.
 //!   *Witness*: `static_gate::tests` & integration tests.
 //!
 //! - **O13 (`ZeroHorizontalDeps`)**: Zero workspace dependencies and zero HTTP server/client/HTML
@@ -158,6 +172,18 @@
 //!     }
 //! }
 //! ```
+//!
+//! 9. [`ClientName`] and [`EndpointName`] are distinct nominal types and cannot be swapped
+//!    (Theorem O5):
+//! ```compile_fail,E0308
+//! fn swap_client_and_endpoint(
+//!     srv: &oauth_server::AuthServer,
+//!     client: &oauth_server::ClientName,
+//!     token: &str,
+//! ) {
+//!     let _ = srv.verify_bearer(client, token);
+//! }
+//! ```
 
 mod code;
 mod metadata;
@@ -170,15 +196,30 @@ mod static_gate;
 mod time;
 mod token;
 
+pub(crate) const fn const_str_eq(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 pub use crate::code::{AUTH_CODE_TTL_SECS, MAX_AUTH_CODES};
 pub use crate::metadata::{
     AuthorizationServerMetadata, ProtectedResourceMetadata, format_www_authenticate,
 };
 pub use crate::refined::{
-    CanonicalResource, CleanPath, ClientId, ClientIdPred, ClientName, EndpointName, EndpointPath,
-    EndpointPathPred, IdentPred, MAX_EXPIRY_SECS, PathError, Predicate, PublicBaseUrl,
-    PublicBaseUrlPred, RedirectUriPrefix, Refined, RefinedError, RoutePrefix, RoutePrefixPred,
-    ValidatedRedirectUri,
+    CanonicalResource, CleanPath, ClientId, ClientIdPred, ClientName, ClientNamePred, EndpointName,
+    EndpointNamePred, EndpointPath, EndpointPathPred, MAX_EXPIRY_SECS, PathError, Predicate,
+    PublicBaseUrl, PublicBaseUrlPred, RedirectUriPrefix, Refined, RefinedError, RoutePrefix,
+    RoutePrefixPred, ValidatedRedirectUri,
 };
 pub use crate::server::{
     ApproveError, ApproveProof, AuthServer, AuthorizeError, AuthorizeParams, AuthorizedClient,

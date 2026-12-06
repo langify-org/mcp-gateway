@@ -59,6 +59,7 @@ pub const ERR_INTERNAL_ERROR: i64 = -32603;
 pub const ERR_HEADER_MISMATCH: i64 = -32020;
 pub const ERR_MISSING_REQUIRED_CLIENT_CAPABILITY: i64 = -32021;
 pub const ERR_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+pub const ERR_REQUEST_CANCELLED: i64 = -32800;
 
 /// Negotiated downstream client protocol generation for a single request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

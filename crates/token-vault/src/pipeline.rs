@@ -339,22 +339,6 @@ impl<'r, B> Armed<'r, B> {
             route: self.route,
         }
     }
-    pub(crate) fn map_body<B2>(self, f: impl FnOnce(B) -> B2) -> Armed<'r, B2> {
-        let Armed {
-            method,
-            target,
-            headers,
-            body,
-            route,
-        } = self;
-        Armed {
-            method,
-            target,
-            headers,
-            body: f(body),
-            route,
-        }
-    }
 }
 
 /// Rejects `401` and `301|302|303|307|308` as `Post` (`502`); passes `304 Not Modified` through.
@@ -402,13 +386,13 @@ impl<B: Body + Unpin> Body for PermitBody<B> {
 }
 
 pub(crate) fn finalize_upstream_response(
-    resp: reqwest::Response,
+    resp: Response<hyper::body::Incoming>,
     permit: OwnedSemaphorePermit,
 ) -> Response<VaultBody> {
     if let Err(post) = check_upstream_status(resp.status()) {
         return post.into_response();
     }
-    let (mut parts, body) = Response::<reqwest::Body>::from(resp).into_parts();
+    let (mut parts, body) = resp.into_parts();
     strip_headers(&mut parts.headers, RESPONSE_STRIP, false);
     let mapped = body.map_err(std::io::Error::other);
     let body = if mapped.is_end_stream() {

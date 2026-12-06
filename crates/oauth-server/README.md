@@ -19,7 +19,7 @@ HTTP リソースの前段に置く、DB 不要の OAuth 2.1 認可サーバー�
 | `AuthServer` | `protected_resource_metadata`, `authorization_server_metadata`, `parse_authorize`, `verify_approver`, `approve`, `exchange_token`, `verify_bearer` | OAuth 2.1 AS およびリソース検証 |
 | `ApproveProof` | （生成は `verify_approver` のみ） | 認可コード発行に必須な `!Clone` ケーパビリティ |
 | `AuthorizedClient` | `client_id()`, `resource()` | Bearer 検証済みクライアント情報 |
-| `StaticBearerGate` | `verify(bearer, route) -> Result<ClientName, _>` | 静的 Bearer トークン＋ルート許可検証 |
+| `StaticBearerGate` | `authenticate(bearer)`, `authenticate_authorization_header(hdr)`, `verify(bearer, route)`, `verify_authorization_header(hdr, route)` | 静的 Bearer トークン認証＋ルート許可検証 |
 
 ## 境界・制約
 

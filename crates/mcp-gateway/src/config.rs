@@ -19,7 +19,9 @@ use oauth_server::{
 use serde::Deserialize;
 use thiserror::Error;
 use token_vault::{
-    CredentialId, CredentialSpec, RoutePrefix, RouteSpec, RuntimeSpec, StorageSpec, UiSpec,
+    CredentialId, CredentialSpec, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_MAX_CONCURRENT_REQUESTS,
+    DEFAULT_PENDING_AUTH_TTL_SECS, DEFAULT_REFRESH_MARGIN_SECS, RoutePrefix, RouteSpec,
+    RuntimeSpec, StorageSpec, UiSpec,
 };
 use url::{Host, Url};
 
@@ -67,19 +69,19 @@ fn default_ui_listen() -> SocketAddr {
 }
 
 fn default_refresh_margin_secs() -> u64 {
-    RuntimeSpec::default().refresh_margin_secs
+    DEFAULT_REFRESH_MARGIN_SECS
 }
 
 fn default_pending_auth_ttl_secs() -> u64 {
-    RuntimeSpec::default().pending_auth_ttl_secs
+    DEFAULT_PENDING_AUTH_TTL_SECS
 }
 
 fn default_connect_timeout_secs() -> u64 {
-    RuntimeSpec::default().connect_timeout_secs
+    DEFAULT_CONNECT_TIMEOUT_SECS
 }
 
 fn default_max_concurrent_requests() -> usize {
-    RuntimeSpec::default().max_concurrent_requests
+    DEFAULT_MAX_CONCURRENT_REQUESTS
 }
 
 fn default_access_token_ttl_secs() -> u64 {
@@ -185,6 +187,7 @@ pub struct DomainParts {
     pub oauth: oauth_server::Spec<oauth_server::Parsed>,
     pub static_gate: Option<StaticGateSpec<oauth_server::Parsed>>,
     pub static_routes: BTreeMap<oauth_server::RoutePrefix, RouteAuthority>,
+    pub proxy_route_prefixes: BTreeMap<RoutePrefix, oauth_server::RoutePrefix>,
     pub endpoint_upstreams: BTreeMap<EndpointName, BTreeMap<UpstreamId, RoutePrefix>>,
     pub mcp_http: McpHttpSettings,
 }
@@ -294,7 +297,7 @@ impl GatewayConfig {
     ) -> Result<(DomainParts, CheckSummary), CliError> {
         // G2 (HostIsolationCheckedOffline): UI and MCP origins MUST NOT share a hostname.
         if hosts_match(
-            self.ui.public_base_url.inner(),
+            self.ui.public_base_url.as_url(),
             self.mcp.public_base_url.as_url(),
         ) {
             return Err(CliError::GatewayConfig(format!(
@@ -347,8 +350,9 @@ impl GatewayConfig {
             endpoint_upstreams.insert(ep_name, ep.upstreams);
         }
 
-        // Build RouteAuthority projection for optional proxy_listen StaticBearerGate.
+        // Build RouteAuthority projection and precomputed prefix map for optional proxy_listen StaticBearerGate.
         let mut static_routes = BTreeMap::new();
+        let mut proxy_route_prefixes = BTreeMap::new();
         for (prefix, route) in &self.routes {
             let prefix_str = prefix.to_string();
             let oauth_prefix = oauth_server::RoutePrefix::from_str(&prefix_str).map_err(|e| {
@@ -362,6 +366,7 @@ impl GatewayConfig {
             .map_err(|e| {
                 CliError::GatewayConfig(format!("invalid upstream URL for route '{prefix}': {e}"))
             })?;
+            proxy_route_prefixes.insert(prefix.clone(), oauth_prefix.clone());
             static_routes.insert(oauth_prefix, authority);
         }
 
@@ -417,6 +422,7 @@ impl GatewayConfig {
             oauth,
             static_gate,
             static_routes,
+            proxy_route_prefixes,
             endpoint_upstreams,
             mcp_http: McpHttpSettings {
                 title: self.mcp.title,

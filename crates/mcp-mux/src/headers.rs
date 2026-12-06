@@ -130,9 +130,7 @@ pub fn extract_mcp_param_headers(headers: &HeaderMap) -> Vec<(HeaderName, Header
         .collect()
 }
 
-/// Returns `true` if `Content-Type` header is `application/json` (allowing `; charset=...`).
-#[must_use]
-pub fn is_json_content_type(headers: &HeaderMap) -> bool {
+fn has_media_type(headers: &HeaderMap, expected: &str) -> bool {
     let Some(val) = headers.get(http::header::CONTENT_TYPE) else {
         return false;
     };
@@ -140,20 +138,19 @@ pub fn is_json_content_type(headers: &HeaderMap) -> bool {
         return false;
     };
     let media_type = s.split(';').next().unwrap_or("").trim();
-    media_type.eq_ignore_ascii_case("application/json")
+    media_type.eq_ignore_ascii_case(expected)
+}
+
+/// Returns `true` if `Content-Type` header is `application/json` (allowing `; charset=...`).
+#[must_use]
+pub fn is_json_content_type(headers: &HeaderMap) -> bool {
+    has_media_type(headers, "application/json")
 }
 
 /// Returns `true` if `Content-Type` header is `text/event-stream`.
 #[must_use]
 pub fn is_sse_content_type(headers: &HeaderMap) -> bool {
-    let Some(val) = headers.get(http::header::CONTENT_TYPE) else {
-        return false;
-    };
-    let Ok(s) = val.to_str() else {
-        return false;
-    };
-    let media_type = s.split(';').next().unwrap_or("").trim();
-    media_type.eq_ignore_ascii_case("text/event-stream")
+    has_media_type(headers, "text/event-stream")
 }
 
 /// Returns `true` if `method` requires the `Mcp-Name` header in MCP `2026-07-28`.

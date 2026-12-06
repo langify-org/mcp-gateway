@@ -82,10 +82,10 @@ impl CacheHint {
         acc.unwrap_or(Self::CONSERVATIVE)
     }
 
-    /// Extracts `(ttlMs, cacheScope)` from a JSON `result` object, falling back
-    /// to [`CacheHint::CONSERVATIVE`] for any missing or invalid field.
+    /// Extracts `(ttlMs, cacheScope)` from a JSON `result` object map without cloning,
+    /// falling back to [`CacheHint::CONSERVATIVE`] for any missing or invalid field.
     #[must_use]
-    pub fn from_result_value(result: &Value) -> Self {
+    pub fn from_result_map(result: &serde_json::Map<String, Value>) -> Self {
         let ttl_ms = result.get("ttlMs").and_then(Value::as_u64).unwrap_or(0);
         let cache_scope = match result.get("cacheScope").and_then(Value::as_str) {
             Some("public") => CacheScope::Public,
@@ -95,6 +95,15 @@ impl CacheHint {
             ttl_ms,
             cache_scope,
         }
+    }
+
+    /// Extracts `(ttlMs, cacheScope)` from a JSON `result` value, falling back
+    /// to [`CacheHint::CONSERVATIVE`] for any missing or invalid field.
+    #[must_use]
+    pub fn from_result_value(result: &Value) -> Self {
+        result
+            .as_object()
+            .map_or(Self::CONSERVATIVE, Self::from_result_map)
     }
 
     /// Writes `ttlMs` and `cacheScope` onto a JSON `result` object.
@@ -225,5 +234,28 @@ mod tests {
         strip_cache_hints(&mut interim);
         assert!(interim.get("ttlMs").is_none());
         assert!(interim.get("cacheScope").is_none());
+    }
+
+    #[test]
+    fn from_result_map_matches_from_result_value() {
+        let cases = [
+            serde_json::json!({ "ttlMs": 5000, "cacheScope": "public" }),
+            serde_json::json!({ "ttlMs": 5000, "cacheScope": "private" }),
+            serde_json::json!({ "ttlMs": 5000 }),
+            serde_json::json!({ "cacheScope": "public" }),
+            serde_json::json!({ "ttlMs": "bad", "cacheScope": "unknown" }),
+            serde_json::json!({}),
+        ];
+        for val in &cases {
+            let map = val.as_object().unwrap();
+            assert_eq!(
+                CacheHint::from_result_map(map),
+                CacheHint::from_result_value(val)
+            );
+        }
+        assert_eq!(
+            CacheHint::from_result_value(&serde_json::json!(null)),
+            CacheHint::CONSERVATIVE
+        );
     }
 }

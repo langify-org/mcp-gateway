@@ -2,7 +2,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::marker::PhantomData;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine;
@@ -33,6 +33,8 @@ pub(crate) enum SecretError {
     TooLarge(PathBuf),
     #[error("secret file '{0}' is not valid UTF-8")]
     InvalidUtf8(PathBuf),
+    #[error("relative secret path '{0}' must not contain '..' when CREDENTIALS_DIRECTORY is set")]
+    ParentTraversal(PathBuf),
     #[error("invalid vault key (expected 32 raw bytes, 64 hex, or 43/44 base64 chars)")]
     InvalidVaultKey,
     #[error("CSPRNG failure: {0}")]
@@ -126,6 +128,15 @@ pub(crate) fn read_secret_file(
     path: &SecretPath,
     creds_dir: Option<&Path>,
 ) -> Result<Zeroizing<Vec<u8>>, SecretError> {
+    if creds_dir.is_some()
+        && path.as_path().is_relative()
+        && path
+            .as_path()
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(SecretError::ParentTraversal(path.as_path().to_path_buf()));
+    }
     let resolved = path.resolve(creds_dir);
     let io_err = |source| SecretError::Io {
         path: resolved.clone(),
@@ -447,6 +458,40 @@ mod tests {
                 .unwrap()
                 .as_str(),
             "secret-value"
+        );
+    }
+
+    #[test]
+    fn read_secret_file_rejects_relative_parent_traversal_with_creds_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let creds = tmp.path().join("creds");
+        std::fs::create_dir(&creds).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::write(&outside, "escaped-secret\n").unwrap();
+
+        for bad in ["../outside", "sub/../../outside", ".."] {
+            assert!(
+                matches!(
+                    read_secret_file(&SecretPath::new(bad), Some(&creds)),
+                    Err(SecretError::ParentTraversal(_))
+                ),
+                "expected ParentTraversal for {bad}"
+            );
+            assert!(
+                matches!(
+                    read_secret_text(&SecretPath::new(bad), Some(&creds)),
+                    Err(SecretError::ParentTraversal(_))
+                ),
+                "expected ParentTraversal via read_secret_text for {bad}"
+            );
+        }
+
+        // Absolute paths remain allowed even when creds_dir is set.
+        assert_eq!(
+            read_secret_text(&SecretPath::new(&outside), Some(&creds))
+                .unwrap()
+                .as_str(),
+            "escaped-secret"
         );
     }
 }

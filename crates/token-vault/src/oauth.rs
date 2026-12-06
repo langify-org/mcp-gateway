@@ -262,33 +262,34 @@ pub(crate) fn generate_pkce() -> Result<(Secret<Pkce>, String), OAuthError> {
     Ok((v, ch))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_authorize_url(
-    ep: &PinnedEndpoints,
-    cid: &str,
-    redir: &str,
-    state: &str,
-    ch: &str,
-    scopes: &[String],
-    res: Option<&OutboundUrl>,
-    extra: &BTreeMap<String, String>,
-) -> String {
-    let mut url = ep.authorization_endpoint.as_url().clone();
+pub(crate) struct AuthorizeUrlParams<'a> {
+    pub(crate) endpoints: &'a PinnedEndpoints,
+    pub(crate) client_id: &'a str,
+    pub(crate) redirect_uri: &'a str,
+    pub(crate) state: &'a str,
+    pub(crate) code_challenge: &'a str,
+    pub(crate) scopes: &'a [String],
+    pub(crate) resource: Option<&'a OutboundUrl>,
+    pub(crate) extra_params: &'a BTreeMap<String, String>,
+}
+
+pub(crate) fn build_authorize_url(params: &AuthorizeUrlParams<'_>) -> String {
+    let mut url = params.endpoints.authorization_endpoint.as_url().clone();
     {
         let mut qp = url.query_pairs_mut();
         qp.append_pair("response_type", "code")
-            .append_pair("client_id", cid)
-            .append_pair("redirect_uri", redir)
-            .append_pair("state", state)
-            .append_pair("code_challenge", ch)
+            .append_pair("client_id", params.client_id)
+            .append_pair("redirect_uri", params.redirect_uri)
+            .append_pair("state", params.state)
+            .append_pair("code_challenge", params.code_challenge)
             .append_pair("code_challenge_method", "S256");
-        if !scopes.is_empty() {
-            qp.append_pair("scope", &scopes.join(" "));
+        if !params.scopes.is_empty() {
+            qp.append_pair("scope", &params.scopes.join(" "));
         }
-        if let Some(r) = res {
+        if let Some(r) = params.resource {
             qp.append_pair("resource", &canon_res(r));
         }
-        for (k, v) in extra {
+        for (k, v) in params.extra_params {
             if !RESERVED_AUTH_PARAMS
                 .iter()
                 .any(|r| r.eq_ignore_ascii_case(k))
@@ -321,88 +322,126 @@ pub(crate) fn verify_callback_iss(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct ExchangeCodeParams<'a> {
+    pub(crate) endpoints: &'a PinnedEndpoints,
+    pub(crate) client_id: &'a str,
+    pub(crate) client_secret: Option<&'a Secret<OAuthClient>>,
+    pub(crate) code: &'a str,
+    pub(crate) redirect_uri: &'a str,
+    pub(crate) pkce: Secret<Pkce>,
+    pub(crate) resource: Option<&'a OutboundUrl>,
+}
+
 pub(crate) async fn exchange_code(
     out: &OutboundClient,
-    ep: &PinnedEndpoints,
-    cid: &str,
-    sec: Option<&Secret<OAuthClient>>,
-    code: &str,
-    redir: &str,
-    pkce: Secret<Pkce>,
-    res: Option<&OutboundUrl>,
+    params: ExchangeCodeParams<'_>,
 ) -> Result<OAuthTokens, OAuthError> {
-    let r = res.map(canon_res);
+    let r = params.resource.map(canon_res);
     let mut f = vec![
         ("grant_type", "authorization_code"),
-        ("code", code),
-        ("redirect_uri", redir),
-        ("code_verifier", pkce.expose(ExposeWitness::for_pkce())),
+        ("code", params.code),
+        ("redirect_uri", params.redirect_uri),
+        (
+            "code_verifier",
+            params.pkce.expose(ExposeWitness::for_pkce()),
+        ),
     ];
-    let (st, bytes) = post_token(out, ep, cid, sec, r.as_deref(), &mut f, None).await?;
+    let target = TokenTarget {
+        endpoints: params.endpoints,
+        client_id: params.client_id,
+        client_secret: params.client_secret,
+        resource: r.as_deref(),
+    };
+    let (st, bytes) = post_token(out, target, &mut f, None).await?;
     parse_token(st, &bytes)
+}
+
+pub(crate) struct RefreshTokenParams<'a> {
+    pub(crate) endpoints: &'a PinnedEndpoints,
+    pub(crate) client_id: &'a str,
+    pub(crate) client_secret: Option<&'a Secret<OAuthClient>>,
+    pub(crate) refresh: Secret<Refresh>,
+    pub(crate) resource: Option<&'a OutboundUrl>,
+    pub(crate) timeout: Duration,
 }
 
 /// Consumes `Secret<Refresh>` by value (zero cloning). Only `invalid_grant` clears a grant;
 /// `invalid_client` and all other errors return `Transient` with the refresh token intact.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn refresh_token(
     out: &OutboundClient,
-    ep: &PinnedEndpoints,
-    cid: &str,
-    sec: Option<&Secret<OAuthClient>>,
-    refresh: Secret<Refresh>,
-    res: Option<&OutboundUrl>,
-    timeout: Duration,
+    params: RefreshTokenParams<'_>,
 ) -> RefreshHttpOutcome {
-    let r = res.map(canon_res);
+    let r = params.resource.map(canon_res);
     let http = {
         let mut f = vec![
             ("grant_type", "refresh_token"),
-            ("refresh_token", refresh.expose(ExposeWitness::for_wire())),
+            (
+                "refresh_token",
+                params.refresh.expose(ExposeWitness::for_wire()),
+            ),
         ];
-        post_token(out, ep, cid, sec, r.as_deref(), &mut f, Some(timeout)).await
+        let target = TokenTarget {
+            endpoints: params.endpoints,
+            client_id: params.client_id,
+            client_secret: params.client_secret,
+            resource: r.as_deref(),
+        };
+        post_token(out, target, &mut f, Some(params.timeout)).await
     };
     let (st, bytes) = match http {
         Ok(p) => p,
-        Err(e) => return RefreshHttpOutcome::Transient(sanitize_as_error(&e.to_string()), refresh),
+        Err(e) => {
+            return RefreshHttpOutcome::Transient(
+                sanitize_as_error(&e.to_string()),
+                params.refresh,
+            );
+        }
     };
     if !st.is_success() {
         let (err, msg) = parse_err(&bytes, st);
         return if err == "invalid_grant" {
-            RefreshHttpOutcome::InvalidGrant(msg, refresh)
+            RefreshHttpOutcome::InvalidGrant(msg, params.refresh)
         } else {
-            RefreshHttpOutcome::Transient(format!("HTTP {}: {msg}", st.as_u16()), refresh)
+            RefreshHttpOutcome::Transient(format!("HTTP {}: {msg}", st.as_u16()), params.refresh)
         };
     }
     match parse_token(st, &bytes) {
         Ok(mut tok) => {
             if tok.refresh.is_none() {
-                tok.refresh = Some(refresh);
+                tok.refresh = Some(params.refresh);
             }
             RefreshHttpOutcome::Ok(tok)
         }
-        Err(e) => RefreshHttpOutcome::Transient(sanitize_as_error(&e.to_string()), refresh),
+        Err(e) => RefreshHttpOutcome::Transient(sanitize_as_error(&e.to_string()), params.refresh),
     }
+}
+
+struct TokenTarget<'a> {
+    endpoints: &'a PinnedEndpoints,
+    client_id: &'a str,
+    client_secret: Option<&'a Secret<OAuthClient>>,
+    resource: Option<&'a str>,
 }
 
 async fn post_token<'a>(
     out: &OutboundClient,
-    ep: &PinnedEndpoints,
-    cid: &'a str,
-    sec: Option<&Secret<OAuthClient>>,
-    res: Option<&'a str>,
+    target: TokenTarget<'a>,
     f: &mut Vec<(&'static str, &'a str)>,
     t: Option<Duration>,
 ) -> Result<(StatusCode, Bytes), OutboundError> {
-    if sec.is_none() {
-        f.push(("client_id", cid));
+    if target.client_secret.is_none() {
+        f.push(("client_id", target.client_id));
     }
-    if let Some(r) = res {
+    if let Some(r) = target.resource {
         f.push(("resource", r));
     }
-    out.post_form_json(&ep.token_endpoint, f, sec.map(|s| (cid, s)), t)
-        .await
+    out.post_form_json(
+        &target.endpoints.token_endpoint,
+        f,
+        target.client_secret.map(|s| (target.client_id, s)),
+        t,
+    )
+    .await
 }
 
 /// What the vault actually KNOWS about the provider-side state of displaced tokens.
@@ -458,17 +497,23 @@ pub(crate) async fn revoke_displaced(
     outcome
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CallbackParseError {
+    Invalid(String),
+    Denied(String),
+}
+
 pub(crate) struct PastedCallback {
     pub(crate) code: String,
     pub(crate) state: String,
     pub(crate) iss: Option<String>,
 }
 
-pub(crate) fn parse_pasted_callback(input: &str) -> Result<PastedCallback, OAuthError> {
+pub(crate) fn parse_pasted_callback(input: &str) -> Result<PastedCallback, CallbackParseError> {
     let s = input.trim();
     let pairs: Vec<(String, String)> = if s.starts_with("http://") || s.starts_with("https://") {
         Url::parse(s)
-            .map_err(|_| proto("invalid pasted callback URL"))?
+            .map_err(|_| CallbackParseError::Invalid("invalid pasted callback URL".into()))?
             .query_pairs()
             .map(|(k, v)| (k.into(), v.into()))
             .collect()
@@ -477,7 +522,9 @@ pub(crate) fn parse_pasted_callback(input: &str) -> Result<PastedCallback, OAuth
             .map(|(k, v)| (k.into(), v.into()))
             .collect()
     } else {
-        return Err(proto("invalid pasted callback URL or query"));
+        return Err(CallbackParseError::Invalid(
+            "invalid pasted callback URL or query".into(),
+        ));
     };
     let (mut code, mut state, mut iss, mut err, mut desc) = (None, None, None, None, None);
     for (k, v) in pairs.into_iter().filter(|(_, v)| !v.is_empty()) {
@@ -492,19 +539,21 @@ pub(crate) fn parse_pasted_callback(input: &str) -> Result<PastedCallback, OAuth
     }
     if let Some(e) = err {
         let e = sanitize_as_error(&e);
-        return Err(proto(
+        return Err(CallbackParseError::Denied(
             match desc
                 .map(|d| sanitize_as_error(&d))
                 .filter(|d| !d.is_empty())
             {
-                Some(d) => format!("authorization denied: {e} ({d})"),
-                None => format!("authorization denied: {e}"),
+                Some(d) => format!("{e} ({d})"),
+                None => e,
             },
         ));
     }
     match (code, state) {
         (Some(code), Some(state)) => Ok(PastedCallback { code, state, iss }),
-        _ => Err(proto("callback missing required code or state")),
+        _ => Err(CallbackParseError::Invalid(
+            "callback missing required code or state".into(),
+        )),
     }
 }
 
@@ -614,5 +663,33 @@ mod tests {
             anchor_matches(&sub, "https://idp.example.com/tenant")
                 && !anchor_matches(&sub, "https://idp.example.com/tenant/")
         );
+    }
+
+    #[test]
+    fn parse_pasted_callback_distinguishes_invalid_denied_and_ok() {
+        assert!(matches!(
+            parse_pasted_callback("not-a-callback"),
+            Err(CallbackParseError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_pasted_callback("http://[::1"),
+            Err(CallbackParseError::Invalid(_))
+        ));
+        assert!(matches!(
+            parse_pasted_callback("http://localhost:3118/cb?code=only-code"),
+            Err(CallbackParseError::Invalid(_))
+        ));
+        assert_eq!(
+            parse_pasted_callback(
+                "http://localhost:3118/cb?error=access_denied&error_description=nope"
+            )
+            .err(),
+            Some(CallbackParseError::Denied("access_denied (nope)".into()))
+        );
+        let ok =
+            parse_pasted_callback("?code=abc&state=xyz&iss=https%3A%2F%2Fidp.example.com").unwrap();
+        assert_eq!(ok.code, "abc");
+        assert_eq!(ok.state, "xyz");
+        assert_eq!(ok.iss.as_deref(), Some("https://idp.example.com"));
     }
 }

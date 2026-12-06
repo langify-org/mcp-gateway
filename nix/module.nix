@@ -67,7 +67,7 @@ let
   isLoopbackHttpUrl =
     u:
     builtins.isString u
-    && (builtins.match "http://(127\\.0\\.0\\.1|\\[::1])(:[0-9]+)?(/.*)?" u != null);
+    && (builtins.match "http://(127\\.0\\.0\\.1|\\[::1])(:[0-9]+)?(/.*)?" (lib.toLower u) != null);
 
   isLoopbackListen =
     addr:
