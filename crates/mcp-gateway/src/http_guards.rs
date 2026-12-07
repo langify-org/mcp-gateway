@@ -110,11 +110,23 @@ pub async fn browser_guard(
                 .as_deref()
                 .is_some_and(|hp| path == hp));
     if !is_healthz && !valid_host(req.headers(), &cfg.expected_host, cfg.is_https) {
+        tracing::warn!(
+            method = %req.method(),
+            path,
+            "browser guard rejected: invalid Host header (400)"
+        );
         return plain_err(StatusCode::BAD_REQUEST, "invalid or missing Host header");
     }
     if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
         && !valid_post_csrf(req.headers(), &cfg.expected_origin)
     {
+        tracing::warn!(
+            method = %req.method(),
+            path,
+            origin = ?req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()),
+            sec_fetch_site = ?req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok()),
+            "browser guard rejected: CSRF check failed (403)"
+        );
         return plain_err(
             StatusCode::FORBIDDEN,
             "CSRF check failed: invalid or missing Origin / Sec-Fetch-Site",
@@ -144,7 +156,8 @@ pub async fn security_headers(
 /// Inserts the standard fail-closed browser security headers into `headers`.
 ///
 /// Preserves handler-specific `Content-Security-Policy` and `Referrer-Policy` headers when
-/// already set (e.g., `/authorize/poll` scoping `form-action` to the validated redirect origin).
+/// already set (e.g., `/authorize/poll` choosing scheme-scoped `form-action` for loopback HTTP
+/// vs HTTPS callbacks).
 pub fn apply_security_headers(
     headers: &mut HeaderMap,
     csp: &'static str,

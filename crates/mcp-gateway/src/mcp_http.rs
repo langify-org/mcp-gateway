@@ -7,18 +7,20 @@
 //!   `AuthServer::verify_authorization_header` into an unforgeable `EndpointGrant`, and enters
 //!   `EndpointTable::enter(&grant)` to obtain `(&Arc<McpMux>, &GrantId)`.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
 use axum::http::header::{self, HeaderValue};
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::{Json, Router};
 use gateway_auth::{AuthServer, EndpointTable};
 use gateway_core::EndpointName;
 use mcp_mux::{CallContext, McpMux};
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::auth_http;
@@ -77,6 +79,12 @@ async fn handle_mcp(State(state): State<McpEndpointState>, req: Request) -> Resp
         &state.expected_origin,
         &state.allowed_origins,
     ) {
+        tracing::warn!(
+            endpoint = %state.endpoint,
+            method = %req.method(),
+            origin = ?req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()),
+            "mcp request rejected: forbidden Origin (403)"
+        );
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
@@ -100,6 +108,12 @@ async fn handle_mcp(State(state): State<McpEndpointState>, req: Request) -> Resp
     {
         Ok(grant) => grant,
         Err(err) => {
+            tracing::info!(
+                endpoint = %state.endpoint,
+                method = %req.method(),
+                error = %err,
+                "mcp request unauthorized (401)"
+            );
             let mut resp = (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({
@@ -121,6 +135,10 @@ async fn handle_mcp(State(state): State<McpEndpointState>, req: Request) -> Resp
 
     // Invariant C1: enter the capability-gated EndpointTable with the verified EndpointGrant.
     let Some((mux, grant_id)) = state.endpoint_table.enter(&grant) else {
+        tracing::warn!(
+            endpoint = %state.endpoint,
+            "mcp request rejected: unknown endpoint (404)"
+        );
         return (
             StatusCode::NOT_FOUND,
             Json(json!({
@@ -133,14 +151,66 @@ async fn handle_mcp(State(state): State<McpEndpointState>, req: Request) -> Resp
 
     // Bound incoming request body before mux dispatch while preserving zero-copy SSE responses.
     let (parts, body) = req.into_parts();
+    let http_method = parts.method.clone();
     let bytes = match read_bounded_body(body, state.max_request_body_bytes).await {
         Ok(b) => b,
-        Err(resp) => return resp,
+        Err(resp) => {
+            tracing::warn!(
+                endpoint = %state.endpoint,
+                http_method = %http_method,
+                status = resp.status().as_u16(),
+                "mcp request body read failed"
+            );
+            return resp;
+        }
+    };
+
+    let rpc_method = if http_method == Method::POST {
+        extract_jsonrpc_method(&bytes)
+    } else {
+        None
     };
 
     let ctx = CallContext::new(grant_id.clone(), grant.expires_at(), now);
     let mux_req = http::Request::from_parts(parts, mcp_mux::full_body(bytes));
     let mux_resp = mux.handle(&ctx, mux_req).await;
+    let status = mux_resp.status();
+    if status.is_client_error() || status.is_server_error() {
+        tracing::warn!(
+            endpoint = %state.endpoint,
+            http_method = %http_method,
+            rpc_method = rpc_method.as_deref().unwrap_or("-"),
+            status = status.as_u16(),
+            "mcp request returned error"
+        );
+    } else {
+        tracing::info!(
+            endpoint = %state.endpoint,
+            http_method = %http_method,
+            rpc_method = rpc_method.as_deref().unwrap_or("-"),
+            status = status.as_u16(),
+            "mcp request handled"
+        );
+    }
     let (resp_parts, resp_body) = mux_resp.into_parts();
     Response::from_parts(resp_parts, Body::new(resp_body))
+}
+
+#[derive(Deserialize)]
+struct RpcMethodPeek<'a> {
+    #[serde(borrow)]
+    method: Option<Cow<'a, str>>,
+}
+
+/// Extracts only the JSON-RPC `method` name (capped at 64 ASCII-safe characters) for secret-free
+/// access logging; never inspects `params` or arguments.
+fn extract_jsonrpc_method(body: &[u8]) -> Option<String> {
+    let peek: RpcMethodPeek<'_> = serde_json::from_slice(body).ok()?;
+    let method = peek.method?;
+    let sanitized: String = method
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    (!sanitized.is_empty()).then_some(sanitized)
 }

@@ -226,6 +226,11 @@ async fn authorize_get(
     };
     match state.auth.begin_authorize(&params, unix_now()) {
         Ok(begun) => {
+            tracing::info!(
+                client_id = %begun.client_id,
+                endpoint = %begun.endpoint,
+                "oauth authorize flow started"
+            );
             let poll_loc = state.poll_url_with_token(&begun.flow_token);
             let mut resp = see_other(&poll_loc);
             resp.headers_mut().insert(
@@ -288,6 +293,7 @@ async fn poll_get(
     let flow_token = match single_form_param(uri.query().unwrap_or(""), "f") {
         Ok(f) => f,
         Err(msg) => {
+            tracing::warn!(reason = msg, "oauth poll GET rejected (400)");
             return html_resp(
                 StatusCode::BAD_REQUEST,
                 render_authorize_error(&state, "invalid_request", msg),
@@ -298,6 +304,10 @@ async fn poll_get(
     let flow_id = match state.auth.verify_flow_id(&flow_token) {
         Ok(id) => id,
         Err(_) => {
+            tracing::warn!(
+                reason = "invalid_or_expired_flow_token",
+                "oauth poll GET rejected (400)"
+            );
             return html_resp(
                 StatusCode::BAD_REQUEST,
                 render_authorize_error(
@@ -312,6 +322,10 @@ async fn poll_get(
     let cookie_name = state.auth.flow_cookie_name(&flow_id);
     let cookies: Vec<&str> = matching_cookies(&headers, &cookie_name).collect();
     if cookies.is_empty() {
+        tracing::warn!(
+            reason = "missing_flow_cookie",
+            "oauth poll GET rejected (403)"
+        );
         return html_resp(
             StatusCode::FORBIDDEN,
             render_authorize_error(
@@ -400,6 +414,10 @@ async fn poll_get(
     }
 
     // NEVER clear or modify cookies on nonce mismatch!
+    tracing::warn!(
+        reason = "flow_cookie_mismatch",
+        "oauth poll GET rejected (403)"
+    );
     html_resp(
         StatusCode::FORBIDDEN,
         render_authorize_error(
@@ -473,6 +491,11 @@ async fn poll_post(
     let cookie_name = state.auth.flow_cookie_name(&flow_id);
     let cookies: Vec<&str> = matching_cookies(&headers, &cookie_name).collect();
     if cookies.is_empty() {
+        tracing::warn!(
+            reason = "missing_flow_cookie",
+            action = action.as_deref().unwrap_or(""),
+            "oauth poll POST rejected (403)"
+        );
         return html_resp(
             StatusCode::FORBIDDEN,
             render_authorize_error(
@@ -489,11 +512,17 @@ async fn poll_post(
             for raw_nonce in cookies {
                 match state.auth.cancel_flow(&flow_token, raw_nonce, now) {
                     Ok(cancelled) => {
+                        tracing::info!(outcome = "cancelled", "oauth poll POST completed (303)");
                         let resp = see_other(cancelled.redirect_url.as_str());
                         return state.clear_flow_cookie(resp, &cancelled.flow_id);
                     }
                     Err(FlowError::InvalidOrMismatch) => continue,
                     Err(FlowError::ClientNotAuthorized) => {
+                        tracing::warn!(
+                            reason = "client_not_authorized",
+                            action = "cancel",
+                            "oauth poll POST rejected (403)"
+                        );
                         return html_resp(
                             StatusCode::FORBIDDEN,
                             render_authorize_error(
@@ -516,6 +545,11 @@ async fn poll_post(
                     }
                 }
             }
+            tracing::warn!(
+                reason = "flow_cookie_mismatch",
+                action = "cancel",
+                "oauth poll POST rejected (403)"
+            );
             html_resp(
                 StatusCode::FORBIDDEN,
                 render_authorize_error(
@@ -554,16 +588,26 @@ async fn poll_post(
                     Ok(PollOutcome::Approved {
                         flow_id,
                         redirect_url,
-                    })
-                    | Ok(PollOutcome::Expired {
+                    }) => {
+                        tracing::info!(outcome = "approved", "oauth poll POST completed (303)");
+                        let resp = see_other(redirect_url.as_str());
+                        return state.clear_flow_cookie(resp, &flow_id);
+                    }
+                    Ok(PollOutcome::Expired {
                         flow_id,
                         redirect_url,
                     }) => {
+                        tracing::info!(outcome = "expired", "oauth poll POST completed (303)");
                         let resp = see_other(redirect_url.as_str());
                         return state.clear_flow_cookie(resp, &flow_id);
                     }
                     Err(FlowError::InvalidOrMismatch) => continue,
                     Err(FlowError::ClientNotAuthorized) => {
+                        tracing::warn!(
+                            reason = "client_not_authorized",
+                            action = "continue",
+                            "oauth poll POST rejected (403)"
+                        );
                         return html_resp(
                             StatusCode::FORBIDDEN,
                             render_authorize_error(
@@ -586,6 +630,11 @@ async fn poll_post(
                     }
                 }
             }
+            tracing::warn!(
+                reason = "flow_cookie_mismatch",
+                action = "continue",
+                "oauth poll POST rejected (403)"
+            );
             html_resp(
                 StatusCode::FORBIDDEN,
                 render_authorize_error(
@@ -606,30 +655,23 @@ async fn poll_post(
     }
 }
 
+/// Builds the zero-JS CSP for `/authorize/poll`.
+///
+/// Chromium enforces `form-action` across every 30x hop following a `<form method="post">`
+/// submission; restricting `form-action` to a single `redirect_uri` origin breaks OAuth clients
+/// whose callback broker redirects onward to another HTTPS origin (e.g. a dedicated callback
+/// host redirecting back to the web app). Because `redirect_uri` is already strictly allowlisted
+/// server-side, scheme-scoped `https:` (or `http: https:` for loopback HTTP callbacks) preserves
+/// zero-JS isolation while permitting multi-hop callback redirects.
 fn poll_form_csp(redirect_uri: &str) -> HeaderValue {
-    let origin = url::Url::parse(redirect_uri)
-        .map(|u| u.origin().ascii_serialization())
-        .unwrap_or_default();
-    let safe_chars = !origin.is_empty()
-        && !origin
-            .bytes()
-            .any(|b| b <= 0x20 || matches!(b, b';' | b',' | b'\'' | b'"' | 0x7f));
-    let target = if origin.starts_with("http://[") {
-        // CSP3 host-source does not accept bracketed IPv6 literals in Chromium/Safari.
-        "http:"
-    } else if origin.starts_with("https://[") {
-        "https:"
-    } else if safe_chars && (origin.starts_with("http://") || origin.starts_with("https://")) {
-        origin.as_str()
-    } else if origin.starts_with("http:") {
-        "http:"
+    let is_http =
+        url::Url::parse(redirect_uri).is_ok_and(|u| u.scheme().eq_ignore_ascii_case("http"));
+    let policy = if is_http {
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' http: https:; frame-ancestors 'none'; base-uri 'none'"
     } else {
-        "https:"
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'"
     };
-    let policy = format!(
-        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {target}; frame-ancestors 'none'; base-uri 'none'"
-    );
-    HeaderValue::from_str(&policy).expect("valid CSP header value")
+    HeaderValue::from_static(policy)
 }
 
 fn finalize_poll_html(markup: Markup, redirect_uri: &str) -> Response {
@@ -688,11 +730,29 @@ fn poll_approved_response(
 
 fn authorize_error_response(state: &AuthHttpState, err: AuthorizeError) -> Response {
     match err {
-        AuthorizeError::Direct { error, description } => html_resp(
-            StatusCode::BAD_REQUEST,
-            render_authorize_error(state, error, &description),
-        ),
-        AuthorizeError::Redirect { redirect_url, .. } => see_other(redirect_url.as_str()),
+        AuthorizeError::Direct { error, description } => {
+            tracing::warn!(
+                error,
+                description = %description,
+                "oauth authorize rejected (direct 400)"
+            );
+            html_resp(
+                StatusCode::BAD_REQUEST,
+                render_authorize_error(state, error, &description),
+            )
+        }
+        AuthorizeError::Redirect {
+            error,
+            description,
+            redirect_url,
+        } => {
+            tracing::warn!(
+                error,
+                description = %description,
+                "oauth authorize rejected (redirect 303)"
+            );
+            see_other(redirect_url.as_str())
+        }
         AuthorizeError::Entropy(msg) => {
             tracing::error!(error = %msg, "CSPRNG failure during begin_authorize");
             html_resp(
@@ -709,6 +769,7 @@ async fn token_post(
     body: Body,
 ) -> Response {
     if !valid_host(&headers, &state.expected_host, state.is_https) {
+        tracing::warn!(reason = "invalid_host", "oauth token rejected (400)");
         let mut resp = (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -724,6 +785,11 @@ async fn token_post(
     let bytes = match read_bounded_body(body, state.max_body_bytes).await {
         Ok(b) => b,
         Err(mut resp) => {
+            tracing::warn!(
+                status = resp.status().as_u16(),
+                reason = "body_read_failed",
+                "oauth token rejected"
+            );
             set_no_store_headers(resp.headers_mut());
             return resp;
         }
@@ -735,6 +801,10 @@ async fn token_post(
         1 => match single_header_str(&headers, &header::AUTHORIZATION) {
             Some(s) => Some(s),
             None => {
+                tracing::warn!(
+                    reason = "malformed_authorization_header",
+                    "oauth token rejected (401)"
+                );
                 let mut resp = (
                     StatusCode::UNAUTHORIZED,
                     Json(json!({
@@ -748,6 +818,10 @@ async fn token_post(
             }
         },
         _ => {
+            tracing::warn!(
+                reason = "duplicate_authorization_header",
+                "oauth token rejected (400)"
+            );
             let mut resp = (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
@@ -763,16 +837,38 @@ async fn token_post(
 
     let token_req = match TokenRequest::from_form_urlencoded(auth_header, &bytes) {
         Ok(req) => req,
-        Err(err) => return token_error_response(&err),
+        Err(err) => {
+            tracing::warn!(
+                status = err.status_code(),
+                error = err.error_code(),
+                detail = %err,
+                "oauth token rejected"
+            );
+            return token_error_response(&err);
+        }
     };
+    let grant_type = token_req.grant_type.clone();
 
     match state.auth.exchange_token(token_req, unix_now()) {
         Ok(tok_resp) => {
+            tracing::info!(
+                grant_type = grant_type.as_deref().unwrap_or("unknown"),
+                "oauth token issued (200)"
+            );
             let mut resp = (StatusCode::OK, Json(tok_resp)).into_response();
             set_no_store_headers(resp.headers_mut());
             resp
         }
-        Err(err) => token_error_response(&err),
+        Err(err) => {
+            tracing::warn!(
+                grant_type = grant_type.as_deref().unwrap_or("unknown"),
+                status = err.status_code(),
+                error = err.error_code(),
+                detail = %err,
+                "oauth token rejected"
+            );
+            token_error_response(&err)
+        }
     }
 }
 
@@ -896,4 +992,36 @@ fn render_authorize_error(state: &AuthHttpState, code: &str, description: &str) 
             }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_form_csp_permits_multihop_https_and_loopback_http_redirects() {
+        let https_csp = poll_form_csp("https://broker.example.com/oauth/callback")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            https_csp,
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'"
+        );
+
+        let http_csp = poll_form_csp("http://127.0.0.1:8765/callback")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            http_csp,
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' http: https:; frame-ancestors 'none'; base-uri 'none'"
+        );
+
+        let ipv6_csp = poll_form_csp("http://[::1]:8765/callback")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(ipv6_csp, http_csp);
+    }
 }

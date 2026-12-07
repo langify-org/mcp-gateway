@@ -397,7 +397,7 @@ async fn approvals_post(
         return see_other(&state.path("/login"));
     };
 
-    let res = (|| -> Result<(), (StatusCode, String)> {
+    let res = (|| -> Result<(ClientId, EndpointName), (StatusCode, String)> {
         let client_id = ClientId::parse(&form.client_id)
             .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid client_id.".to_owned()))?;
         let endpoint = EndpointName::parse(&form.endpoint)
@@ -405,7 +405,7 @@ async fn approvals_post(
         state
             .auth
             .approve_code(&proof, &form.code, &client_id, &endpoint, now)
-            .map(|_| ())
+            .map(|_| (client_id, endpoint))
             .map_err(|err| {
                 let status = match err {
                     ApprovalError::TableFull => StatusCode::CONFLICT,
@@ -419,8 +419,20 @@ async fn approvals_post(
     })();
 
     match res {
-        Ok(()) => state.notice(Notice::Approved),
+        Ok((client_id, endpoint)) => {
+            tracing::info!(
+                client_id = %client_id,
+                endpoint = %endpoint,
+                "operator approved TV-Login confirmation code"
+            );
+            state.notice(Notice::Approved)
+        }
         Err((status, msg)) => {
+            tracing::warn!(
+                status = status.as_u16(),
+                reason = %msg,
+                "operator TV-Login approval rejected"
+            );
             let report = state.vault_admin.access(&proof).status();
             let pending_approvals = state.auth.pending_approval_count(&proof, now);
             html_resp(
