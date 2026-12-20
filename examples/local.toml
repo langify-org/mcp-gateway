@@ -1,0 +1,29 @@
+[server]
+mcp_listen = "127.0.0.1:8080"
+ui_listen = "127.0.0.1:8092"
+
+[storage]
+dir = "vault"
+vault_key_file = "vault.key"
+
+[ui]
+public_base_url = "http://127.0.0.1:8092"
+operator_token_file = "operator.token"
+
+[mcp]
+public_base_url = "http://127.0.0.1:8080"
+signing_key_file = "signing.key"
+
+[upstreams.local]
+url = "http://127.0.0.1:9000/mcp"
+protocol = "2026-07-28"
+
+[clients.demo]
+client_secret_file = "demo.secret"
+redirect_uris = ["http://127.0.0.1:7777/callback"]
+
+[endpoints.default]
+path = "/mcp"
+clients = ["demo"]
+upstreams = ["local"]
+allow_legacy_2025 = true

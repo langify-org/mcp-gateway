@@ -1,0 +1,34 @@
+import Weblib.Http
+import Weblib.System
+
+namespace Gateway.Vault
+open Weblib Lean
+
+private def response (s : String) : Option Reply := do
+  let (top,body) ← split s "\r\n\r\n"
+  let status :: lines := top.splitOn "\r\n" | none
+  let code ← (← (status.splitOn " ")[1]?).toNat?
+  let mut headers := []
+  for line in lines do
+    let (key,value) ← split line ":"
+    headers := (key.toLower,value.trimAscii.toString) :: headers
+  guard (200 ≤ code && code < 600)
+  return ⟨code,headers,body⟩
+
+def request (url method : String) (headers : Fields := []) (body := "") (timeout := 30) : IO Reply := do
+  unless httpUrl url && ["GET","POST","DELETE"].contains method && timeout > 0 &&
+    headers.all (fun (k,v) => headerOK k v) && (headers.map (·.1.toLower)).Nodup do
+    throw (IO.userError "invalid outbound request")
+  let hs := String.intercalate "\n" (headers.map fun (k,v) => k ++ ": " ++ v)
+  let bytes ← exchange url method hs body timeout.toUInt32
+  let some reply := String.fromUTF8? bytes >>= response | throw (IO.userError "invalid upstream HTTP response")
+  return reply
+
+def requestJson (url : String) (post : Option (String × String) := none) : IO Json := do
+  let r ← match post with
+    | none => request url "GET" [("Accept","application/json")]
+    | some (media,body) => request url "POST" [("Accept","application/json"),("Content-Type",media)] body
+  unless r.status == 200 || r.status == 201 do throw (IO.userError "OAuth endpoint rejected request")
+  let .ok j := Json.parse r.body | throw (IO.userError "bad OAuth response")
+  return j
+end Gateway.Vault

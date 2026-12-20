@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -109,6 +110,7 @@ obj gw_secret(obj path) {
 
 // Single gateway process owns the advisory lock until exit.
 obj gw_lock(obj dir) {
+    if (mkdir(str(dir),0700) && errno != EEXIST) return fail("cannot create vault directory");
     int d = open(str(dir), O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC|O_RDONLY);
     struct stat st;
     if (d < 0) return fail("cannot open vault directory");

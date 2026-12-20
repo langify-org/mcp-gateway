@@ -5,7 +5,7 @@ package gateway where
   moreLinkArgs := #["-lLake", "-lsodium", "-lcurl"]
 
 lean_lib Weblib
-@[default_target] lean_lib Gateway
+lean_lib Gateway
 
 input_file native where path := "native.c"
 target adapter pkg : System.FilePath := do
@@ -15,3 +15,6 @@ target adapter pkg : System.FilePath := do
 
 extern_lib libadapter pkg := do
   buildStaticLib (pkg.staticLibDir / nameToStaticLib "adapter") #[← adapter.fetch]
+
+@[default_target] lean_exe «mcp-gateway» where
+  root := `Main
