@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -156,19 +157,45 @@ static size_t collect(char *chunk, size_t size, size_t n, void *ctx) {
     return added;
 }
 
-// One bounded HTTP/1.1 response including its headers. Never follow redirects.
-obj gw_http(obj url, obj method, obj headers, obj body, uint32_t timeout) {
-    CURL *c = curl_easy_init();
-    struct curl_slist *list = NULL;
-    struct buffer buf = {0};
+// An owned libcurl request. Poll never invokes Lean from a C callback.
+// The Lean reader serializes access. Dropping it also closes an unfinished transfer.
+struct transfer {
+    CURL *easy;
+    CURLM *multi;
+    struct curl_slist *headers;
+    struct buffer buf;
+    int finished;
+};
+static void dispose(void *p) {
+    struct transfer *t = p;
+    if (t->easy && t->multi) curl_multi_remove_handle(t->multi,t->easy);
+    if (t->easy) curl_easy_cleanup(t->easy);
+    if (t->multi) curl_multi_cleanup(t->multi);
+    curl_slist_free_all(t->headers);
+    if (t->buf.data) sodium_memzero(t->buf.data,t->buf.used);
+    free(t->buf.data);
+    free(t);
+}
+static void foreach_ref(void *p, b_lean_obj_arg f) {}
+static lean_external_class *transfer_class;
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static void register_class(void) {
+    transfer_class = lean_register_external_class(dispose,foreach_ref);
+}
+obj gw_begin(obj url, obj method, obj headers, obj body, uint32_t timeout) {
+    pthread_once(&once,register_class);
+    struct transfer *t = calloc(1,sizeof *t);
+    if (!t) return fail("allocation failed");
+    CURL *c = t->easy = curl_easy_init();
+    t->multi = curl_multi_init();
     char *lines = strdup(str(headers)), *rest = lines;
     obj result = NULL;
-    if (!c || !lines) goto done;
+    if (!c || !t->multi || !lines) goto done;
     for (char *line; (line = strsep(&rest, "\n")); ) {
         if (!*line) continue;
-        struct curl_slist *next = curl_slist_append(list,line);
+        struct curl_slist *next = curl_slist_append(t->headers,line);
         if (!next) goto done;
-        list = next;
+        t->headers = next;
     }
 #define set(k,v) do { if (curl_easy_setopt(c,CURLOPT_##k,v)) goto done; } while (0)
     set(URL,str(url));
@@ -179,25 +206,47 @@ obj gw_http(obj url, obj method, obj headers, obj body, uint32_t timeout) {
     set(CONNECTTIMEOUT,10L);
     set(TIMEOUT,(long)timeout);
     set(HEADER,1L);
-    set(HTTPHEADER,list);
+    set(HTTPHEADER,t->headers);
     if (!strcmp(str(method),"POST")) {
         set(POSTFIELDSIZE,(long)lean_string_size(body)-1);
-        set(POSTFIELDS,str(body));
+        set(COPYPOSTFIELDS,str(body));
     }
     set(CUSTOMREQUEST,str(method));
     set(WRITEFUNCTION,collect);
-    set(WRITEDATA,&buf);
-    if (!curl_easy_perform(c) && buf.used) {
-        obj b = bytes(buf.used);
-        memcpy(ptr(b),buf.data,buf.used);
-        result = ok(b);
-    }
+    set(WRITEDATA,&t->buf);
+    if (curl_multi_add_handle(t->multi,c) == CURLM_OK)
+        result = ok(lean_alloc_external(transfer_class,t));
 done:
-    if (c) curl_easy_cleanup(c);
-    curl_slist_free_all(list);
-    if (lines) sodium_memzero(lines,lean_string_size(headers)-1);
+    if (lines) sodium_memzero(lines,strlen(str(headers)));
     free(lines);
-    if (buf.data) sodium_memzero(buf.data,buf.used);
-    free(buf.data);
+    if (!result) dispose(t);
     return result ? result : fail("upstream transport failed");
+}
+
+obj gw_next(obj h, uint32_t wait_ms) {
+    struct transfer *t = lean_get_external_data(h);
+    if (t->finished) return ok(lean_box(0));
+    int running;
+    if (curl_multi_perform(t->multi,&running)) return fail("transport failed");
+    if (running && !t->buf.used && wait_ms) {
+        if (curl_multi_poll(t->multi,NULL,0,wait_ms,NULL) ||
+            curl_multi_perform(t->multi,&running)) return fail("transport poll failed");
+    }
+    if (!running) {
+        int left;
+        CURLMsg *msg = curl_multi_info_read(t->multi,&left);
+        t->finished = 1;
+        if (!msg || msg->msg != CURLMSG_DONE || msg->data.result != CURLE_OK)
+            return fail("transport interrupted");
+        if (!t->buf.used) return ok(lean_box(0));
+    }
+    obj b = bytes(t->buf.used);
+    if (t->buf.used) {
+        memcpy(ptr(b),t->buf.data,t->buf.used);
+        sodium_memzero(t->buf.data,t->buf.used);
+        t->buf.used = 0;
+    }
+    obj some = lean_alloc_ctor(1,1,0);
+    lean_ctor_set(some,0,b);
+    return ok(some);
 }

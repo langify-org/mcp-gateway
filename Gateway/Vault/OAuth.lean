@@ -168,4 +168,11 @@ def send (rt : Runtime π) (u : Upstream) (method : String) (headers : Fields) (
   let reply ← auth access
   if reply.status == 401 then auth (← lease rt p (some access)) else return reply
 
+def subscribe (rt : Runtime π) (u : Upstream) (headers : Fields) (body : String) (ttl : Nat) : IO Reader := do
+  let run := fun extra => stream u.url (extra ++ headers ++ u.headers) body ttl
+  let some id := u.credential | return ← run []
+  if let some fixed := rt.fixed.lookup id then return ← run [fixed]
+  let some p := rt.providers.find? (·.id == id) | throw (IO.userError "no credential")
+  run [("Authorization","Bearer " ++ (← lease rt p none))]
+
 end Gateway.Vault

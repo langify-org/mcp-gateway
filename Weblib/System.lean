@@ -16,7 +16,6 @@ namespace Weblib
 @[extern "gw_open"] opaque decrypt : @& ByteArray → @& ByteArray → @& ByteArray → @& ByteArray → IO ByteArray
 @[extern "gw_lock"] opaque lockDirectory : @& String → IO Unit
 @[extern "gw_save"] opaque savePrivate : @& String → @& ByteArray → IO Unit
-@[extern "gw_http"] opaque exchange : @& String → @& String → @& String → @& String → UInt32 → IO ByteArray
 
 def randomBytes (n : UInt16 := 32) := randomImpl n
 def b64 (bytes : ByteArray) := encode64 bytes true
@@ -29,4 +28,25 @@ def decode64 (s : String) (url := true) : Option ByteArray :=
 def secureEq (x y : String) : Bool := same (sha256 x.toUTF8) (sha256 y.toUTF8)
 
 def now : IO Nat := return (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val.toNat
+
+private opaque Transfer : NonemptyType
+@[extern "gw_begin"] private opaque beginRequest :
+  @& String → @& String → @& String → @& String → UInt32 → IO Transfer.type
+@[extern "gw_next"] private opaque pollRequest : @& Transfer.type → UInt32 → IO (Option ByteArray)
+
+abbrev Reader := UInt32 → IO (Option ByteArray)
+
+def connect (url method headers body : String) (timeout : UInt32) : IO Reader := do
+  let request ← Std.Mutex.new (← beginRequest url method headers body timeout)
+  return fun ms => request.atomically do pollRequest (← getThe Transfer.type) ms
+
+def exchange (url method headers body : String) (timeout : UInt32) : IO ByteArray := do
+  let read ← connect url method headers body timeout
+  let mut data := ByteArray.empty
+  while true do
+    let some chunk ← read 100 | break
+    if data.size + chunk.size > 8388608 then throw (IO.userError "response too large")
+    data := data ++ chunk
+  return data
+
 end Weblib

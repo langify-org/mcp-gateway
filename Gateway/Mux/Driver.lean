@@ -6,6 +6,7 @@ open Weblib Lean
 structure Port where
   mode : UpstreamId → String
   send : UpstreamId → String → Fields → String → IO (Except TransportError Reply)
+  stream : UpstreamId → Fields → String → Nat → IO Reader
   policy : UpstreamId → String → Bool := fun _ _ => true
 
 structure Session where
@@ -31,7 +32,7 @@ structure Driver where
 
 abbrev Rpc := ExceptT TransportError IO
 
-private def common := [("Content-Type","application/json"),("Accept","application/json, text/event-stream")]
+def common := [("Content-Type","application/json"),("Accept","application/json, text/event-stream")]
 
 def events (body : String) : List Json := Id.run do
   let mut out := []
@@ -90,7 +91,7 @@ private def probe (d : Driver) (u : UpstreamId) (ctx : Context) (time : Nat) : R
       !([400,404].contains r.status || [-32601,-32022].contains code) then throw .invalidReply
   initializeLegacy d u ctx time
 
-private def sessionFor (d : Driver) (ctx : Context) (u : UpstreamId) : Rpc Session := do
+def sessionFor (d : Driver) (ctx : Context) (u : UpstreamId) : Rpc Session := do
   let time ← now
   if d.port.mode u == current then return ⟨u,"",time,current,"",.null⟩
   let matchesSession := fun (s : Session) => s.upstream == u && (s.grant.isEmpty || s.grant == ctx.gid)

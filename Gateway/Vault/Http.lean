@@ -15,11 +15,18 @@ private def response (s : String) : Option Reply := do
   guard (200 ≤ code && code < 600)
   return ⟨code,headers,body⟩
 
-def request (url method : String) (headers : Fields := []) (body := "") (timeout := 30) : IO Reply := do
+private def prepare (url method : String) (headers : Fields) (timeout : Nat) : IO String := do
   unless httpUrl url && ["GET","POST","DELETE"].contains method && timeout > 0 &&
     headers.all (fun (k,v) => headerOK k v) && (headers.map (·.1.toLower)).Nodup do
     throw (IO.userError "invalid outbound request")
-  let hs := String.intercalate "\n" (headers.map fun (k,v) => k ++ ": " ++ v)
+  return String.intercalate "\n" (headers.map fun (k,v) => k ++ ": " ++ v)
+
+def stream (url : String) (headers : Fields) (body : String) (timeout : Nat) : IO Reader := do
+  let hs ← prepare url "POST" headers timeout
+  connect url "POST" hs body timeout.toUInt32
+
+def request (url method : String) (headers : Fields := []) (body := "") (timeout := 30) : IO Reply := do
+  let hs ← prepare url method headers timeout
   let bytes ← exchange url method hs body timeout.toUInt32
   let some reply := String.fromUTF8? bytes >>= response | throw (IO.userError "invalid upstream HTTP response")
   return reply

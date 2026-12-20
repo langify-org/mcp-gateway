@@ -83,6 +83,24 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         params = j.get("params", {})
         auth = self.headers.get("Authorization")
         self.seen.append((self.path, method, params, auth, self.headers.get("Mcp-Name")))
+        if method == "subscriptions/listen":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for name, fields in [
+                ("subscriptions/acknowledged", {"notifications": params["notifications"]}),
+                ("resources/updated", {"uri": "doc://not-requested"}),
+                ("resources/updated", {"uri": "doc://a/b", "detail": "通知"}),
+            ]:
+                msg = {"jsonrpc": "2.0", "method": "notifications/" + name, "params": fields}
+                raw = json.dumps(msg, ensure_ascii=False).encode()
+                self.wfile.write(b"data: " + raw[:-4])
+                self.wfile.flush()
+                time.sleep(.025)
+                self.wfile.write(raw[-4:] + b"\n\n")
+            self.wfile.flush()
+            time.sleep(.6)
+            return
         if method == "server/discover":
             result = {"capabilities": {"tools": {}, "resources": {}}}
         elif method == "tools/list":
@@ -221,6 +239,37 @@ def rpc(mcp, token, method, params=None, status=200, *, path="/mcp", extra=None)
     return json.loads(data) if data else None
 
 
+def subscription(mcp, token):
+    target = "x-mcpgw:local/doc://a/b"
+    args = {"_meta": META, "notifications": {"resourceSubscriptions": [target]}}
+    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json",
+               "Mcp-Protocol-Version": V, "Mcp-Method": "subscriptions/listen",
+               "Accept": "application/json, text/event-stream"}
+    conn = http.client.HTTPConnection(url.urlsplit(mcp).netloc, timeout=5)
+    try:
+        body = json.dumps({"jsonrpc": "2.0", "id": 88, "method": "subscriptions/listen", "params": args})
+        conn.request("POST", "/mcp", body, headers)
+        r = conn.getresponse()
+        assert r.status == 200 and r.headers["Content-Type"] == "text/event-stream"
+        def frame():
+            line = r.readline()
+            assert line.startswith(b"data: "), line
+            assert not r.readline().strip()
+            return json.loads(line[6:])
+        ack = frame()
+        assert ack["method"] == "notifications/subscriptions/acknowledged"
+        assert ack["params"]["notifications"] == args["notifications"]
+        update = frame()
+        assert update["params"]["uri"] == target and update["params"]["detail"] == "通知"
+        headers["Mcp-Method"] = "notifications/cancelled"
+        notification = {"jsonrpc": "2.0", "method": "notifications/cancelled",
+                        "params": {"_meta": META, "requestId": 88}}
+        request(mcp, "/mcp", 202, body=json.dumps(notification), headers=headers)
+        assert frame()["result"]["resultType"] == "complete"
+    finally:
+        conn.close()
+
+
 def check_token(token, master):
     tag, payload, mac = token.split(".")
     prk = hmac.digest(b"", master.encode(), "sha256")
@@ -256,6 +305,7 @@ def exercise(work, upstream):
         assert result["content"][1]["uri"] == "x-mcpgw:other/doc://a/b"
         path, _, p, auth, name = Upstream.seen[-1]
         assert (path, name, p["name"], auth) == ("/other", "echo__nested", "echo__nested", "Bearer access-upstream")
+        subscription(mcp, token)
         before = len(Upstream.seen)
         rpc(mcp, token, "tools/call", args, 400, extra={"Mcp-Name": "local__tail"})
         rpc(mcp, token, "tools/call", {"name": "missing__tail"}, 403)

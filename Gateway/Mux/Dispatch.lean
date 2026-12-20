@@ -117,7 +117,11 @@ private def one (d : Driver) (ctx : Context) (c : Call) : IO Reply := do
     if !(get msg "error").isNull then return json (rpc c.id "error" (get msg "error"))
     let r := rewrite t.upstream (get msg "result")
     if c.method == "tools/call" then remember d ctx r
-    let r := if c.version == current && (str r "resultType").isEmpty && !c.method.startsWith "tasks/"
+    let transient := str r "resultType" == "input_required" || c.method == "tasks/update" ||
+      (c.params.getObjVal? "inputResponses").isOk
+    let r := if transient then remove (remove r "cacheScope") "ttlMs"
+      else if c.version == current && c.method == "resources/read" then (Hint.read r).apply r else r
+    let r := if c.version == current && (str r "resultType").isEmpty
       then put r "resultType" (.str "complete") else r
     return json (rpc c.id "result" r)
 

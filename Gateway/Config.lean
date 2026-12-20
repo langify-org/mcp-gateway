@@ -108,8 +108,9 @@ private def listen (s : String) : Check Std.Net.SocketAddress := do
 
 private def safeHeader (k v : String) (auth := false) := headerOK k v &&
   !(["connection","host","cookie","transfer-encoding","te","upgrade","trailer","expect",
-     "content-length","content-type","proxy-authorization","accept"].contains k.toLower) &&
-  (auth || k.toLower != "authorization") && !k.toLower.startsWith "mcp-"
+     "content-length","content-type","proxy-authorization","accept","forwarded","keep-alive","proxy-connection"].contains k.toLower) &&
+  (auth || k.toLower != "authorization") && !k.toLower.startsWith "mcp-" &&
+  !k.toLower.startsWith "x-forwarded-"
 
 private def fields (j : Json) (k : String) : Check Fields := do
   (entries (← table j k)).mapM fun (key,v) => do
@@ -166,6 +167,7 @@ private def config (j : Json) : Check Config := do
   let ui ← base u
   let hostname := fun (b : Base) =>
     ((Std.Http.URI.parse? b.url >>= (·.authority)).map (fun a => (toString a.host).toLower)).getD ""
+  require (![hostname mcp,hostname ui].contains "localhost") "use a literal loopback IP"
   require (hostname mcp != hostname ui) "separate admin and MCP hostnames required for cookie isolation"
   let origins : List String ← parse m "allowed_origins" (some [])
   require (origins.all fun s => (Base.parse s).any (·.origin == s)) "invalid allowed_origin"
@@ -187,6 +189,9 @@ private def config (j : Json) : Check Config := do
       pure (some name)
     let headers ← fields v "extra_headers"
     let files ← fields v "extra_header_files"
+    let sensitive := ["key","token","secret","auth","password","cookie","credential","bearer","session","signature"]
+    require (headers.all fun (name,_) => !sensitive.any (fun x => name.toLower.contains x))
+      "store sensitive header values in extra_header_files"
     let custom := headers ++ files
     require (custom.all (fun (n,x) => safeHeader n x) && (custom.map fun p => p.1.toLower).Nodup)
       s!"unsafe headers for {k}"
@@ -218,6 +223,9 @@ private def config (j : Json) : Check Config := do
       ← num v "max_fan_out_items" 4096, ← num v "max_fan_out_bytes" 8388608,
       ← num v "max_concurrent_subscriptions" 16, ← num v "max_subscriptions_per_caller" 4⟩
   require (!endpoints.isEmpty && (endpoints.map (·.path)).Nodup) "missing or duplicate endpoint"
+  let maxStreams ← num server "max_concurrent_streams" 64
+  let demand := (endpoints.map fun e => e.subscriptions * e.upstreams.length).sum
+  require (demand ≤ maxStreams) s!"max_concurrent_streams must be at least {demand}"
   let signing ← file m "signing_key_file"
   let previous ← optionalFile m "previous_signing_key_file"
   let vaultKey ← file store "vault_key_file"
@@ -230,7 +238,7 @@ private def config (j : Json) : Check Config := do
     title := ← parse u "title" (some "mcp-gateway"),
     maxBody := ← num server "max_request_body_bytes" 4194304,
     maxMcp := ← num server "max_mcp_connections" 512, maxUi := ← num server "max_ui_connections" 64,
-    maxRpc := ← num server "max_concurrent_rpc" 256, maxStreams := ← num server "max_concurrent_streams" 64,
+    maxRpc := ← num server "max_concurrent_rpc" 256, maxStreams,
     margin := ← num server "refresh_margin_secs" 300 0, flowTtl := ← num server "upstream_oauth_ttl_secs" 600 }
 
 def read (filename : String) : IO Config := do
