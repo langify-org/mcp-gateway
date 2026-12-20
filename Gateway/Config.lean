@@ -96,10 +96,14 @@ private def optionalFile (j : Json) (k : String) : Check (Option String) := do
 private def base (j : Json) := expectValue (Base.parse (str j "public_base_url")) "invalid public_base_url"
 
 private def listen (s : String) : Check Std.Net.SocketAddress := do
-  let some (host,port) := split s ":" | throw "expected IPv4:port"
-  let some ip := Std.Net.IPv4Addr.ofString host | throw "invalid IPv4"
+  let some (host,port) := if s.startsWith "[" then split (s.drop 1).toString "]:" else split s ":"
+    | throw "expected IP:port"
   let some p := port.toNat? | throw "invalid port"
   require (0 < p && p < 65536) "invalid port"
+  if s.startsWith "[" then
+    let some ip := Std.Net.IPv6Addr.ofString host | throw "invalid IPv6"
+    return .v6 ⟨ip,p.toUInt16⟩
+  let some ip := Std.Net.IPv4Addr.ofString host | throw "invalid IPv4"
   return .v4 ⟨ip,p.toUInt16⟩
 
 private def safeHeader (k v : String) (auth := false) := headerOK k v &&
@@ -160,7 +164,9 @@ private def config (j : Json) : Check Config := do
   only m "public_base_url signing_key_file previous_signing_key_file tv_login_ttl_secs access_token_ttl_secs refresh_token_ttl_secs max_grant_lifetime_secs title allowed_origins"
   let mcp ← base m
   let ui ← base u
-  require (mcp.origin != ui.origin) "separate admin and MCP origins required"
+  let hostname := fun (b : Base) =>
+    ((Std.Http.URI.parse? b.url >>= (·.authority)).map (fun a => (toString a.host).toLower)).getD ""
+  require (hostname mcp != hostname ui) "separate admin and MCP hostnames required for cookie isolation"
   let origins : List String ← parse m "allowed_origins" (some [])
   require (origins.all fun s => (Base.parse s).any (·.origin == s)) "invalid allowed_origin"
   let lifetime : Auth.Lifetime := ⟨← num m "tv_login_ttl_secs" 300, ← num m "access_token_ttl_secs" 3600,

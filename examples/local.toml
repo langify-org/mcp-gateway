@@ -1,13 +1,13 @@
 [server]
 mcp_listen = "127.0.0.1:8080"
-ui_listen = "127.0.0.1:8092"
+ui_listen = "[::1]:8092"
 
 [storage]
 dir = "vault"
 vault_key_file = "vault.key"
 
 [ui]
-public_base_url = "http://127.0.0.1:8092"
+public_base_url = "http://[::1]:8092"
 operator_token_file = "operator.token"
 
 [mcp]
