@@ -1,0 +1,7 @@
+.lake/
+.env
+*.key
+*.secret
+*.token
+__pycache__/
+result
