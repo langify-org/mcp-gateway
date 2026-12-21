@@ -43,6 +43,8 @@ structure Feed where
   id : Json
   upstream : UpstreamId
   read : Reader
+  lastActivity : Nat
+  idleTimeout : Nat
   requested : Topics
   honored : Option Topics := none
   headers : List String := []
@@ -59,7 +61,7 @@ def subscribe (d : Driver) (ctx : Context) (c : Call) (u : UpstreamId) (t : Topi
   let params := put c.params "notifications" t.json
   let hs := [("Mcp-Method",c.method),("Mcp-Protocol-Version",current)] ++ common
   let read ← d.port.stream u hs (requestBody id c.method params).compress (max 1 (ctx.expires - (← now)))
-  return {id,upstream := u,read,requested := t}
+  return {id,upstream := u,read,requested := t,lastActivity := ← IO.monoMsNow,idleTimeout := d.port.idleTimeout u}
 
 private def onFrame (s : Feed) (v : Json) : IO (Feed × Option Json) := do
   let m := str v "method"
@@ -90,7 +92,9 @@ private def onFrame (s : Feed) (v : Json) : IO (Feed × Option Json) := do
 /-- Keep raw bytes until a complete line, including across split UTF-8 sequences. -/
 def Feed.step (f : Feed) : IO (Feed × Array Json) := do
   let some chunk ← f.read 0 | return ({f with ended := true},#[])
-  let mut s := f
+  let time ← IO.monoMsNow
+  if time - f.lastActivity ≥ f.idleTimeout * 1000 then throw (IO.userError "idle stream")
+  let mut s := if chunk.isEmpty then f else {f with lastActivity := time}
   let mut out := #[]
   for b in chunk do
     if s.ended then break

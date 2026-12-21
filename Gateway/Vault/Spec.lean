@@ -31,5 +31,8 @@ structure Upstream where
   headers : Fields
   files : Fields
   timeout : Nat
+  connectTimeout : Nat
+  headerTimeout : Nat
+  idleTimeout : Nat
 
 end Gateway.Vault

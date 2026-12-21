@@ -27,7 +27,6 @@ structure Runtime (Proof : Type) where
   providers : List Provider
   margin : Nat
   ttl : Nat
-  private witness : Option Proof := none
 
 private def ensure (value : Bool) (msg := "invalid upstream OAuth response") : IO Unit :=
   unless value do throw (IO.userError msg)
@@ -158,8 +157,8 @@ private def lease (rt : Runtime π) (p : Provider) (rejected : Option String) : 
     set (← commit rt.storage s p.id updated)
     return str (get updated "grant") "access_token"
 
-def send (rt : Runtime π) (u : Upstream) (method : String) (headers : Fields) (body : String) : IO Reply := do
-  let run := fun extra => request u.url method (extra ++ headers ++ u.headers) body u.timeout
+def send (rt : Runtime π) (u : Upstream) (method : String) (headers : Fields) (body : String) (cancelled : IO Bool) : IO Reply := do
+  let run := fun extra => request u.url method (extra ++ headers ++ u.headers) body u.timeout u.connectTimeout u.headerTimeout cancelled
   let some id := u.credential | return ← run []
   if let some fixed := rt.fixed.lookup id then return ← run [fixed]
   let some p := rt.providers.find? (·.id == id) | throw (IO.userError "no credential")
@@ -169,7 +168,7 @@ def send (rt : Runtime π) (u : Upstream) (method : String) (headers : Fields) (
   if reply.status == 401 then auth (← lease rt p (some access)) else return reply
 
 def subscribe (rt : Runtime π) (u : Upstream) (headers : Fields) (body : String) (ttl : Nat) : IO Reader := do
-  let run := fun extra => stream u.url (extra ++ headers ++ u.headers) body ttl
+  let run := fun extra => stream u.url (extra ++ headers ++ u.headers) body ttl u.connectTimeout
   let some id := u.credential | return ← run []
   if let some fixed := rt.fixed.lookup id then return ← run [fixed]
   let some p := rt.providers.find? (·.id == id) | throw (IO.userError "no credential")

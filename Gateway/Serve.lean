@@ -1,4 +1,5 @@
 import Gateway.Web.Streams
+import Std.Async.Signal
 
 namespace Gateway.Web
 open Weblib Lean
@@ -13,14 +14,16 @@ private def mcp (app : App) (ep : Endpoint) (req : Input) : IO Answer := do
   let metaUrl := b.origin ++ protectedPath b ep
   let unauthorized := Reply.mk 401 [("www-authenticate","Bearer resource_metadata=\"" ++ metaUrl ++ "\"")] ""
   if req.bearer.isEmpty then return .fixed unauthorized
-  for c in s.clients do
-    let some grant := Auth.enter s.keys .access ep.resource c time s.lifetime.absolute req.bearer | continue
-    unless req.method == "POST" do return .fixed ⟨405,[("allow","POST")],""⟩
-    unless (req.header "content-type").toLower.startsWith "application/json" do return .fixed (problem 415 "invalid_media_type")
-    match Mux.parseCall ep.legacy req.headers req.body with
-    | .error reply => return .fixed reply
-    | .ok call => return ← runCall app ep grant call
-  return .fixed unauthorized
+  let some v := Auth.validate s.keys .access req.bearer | return .fixed unauthorized
+  let some c := s.clients.find? (·.id.text == v.claims.cid) | return .fixed unauthorized
+  let some grant := v.enter ep.resource c time s.lifetime.absolute | return .fixed unauthorized
+  unless req.method == "POST" do return .fixed ⟨405,[("allow","POST")],""⟩
+  unless ((req.header "content-type").splitOn ";").head?.any
+    (fun mime => mime.trimAscii.toString.toLower == "application/json") do
+    return .fixed (problem 415 "invalid_media_type")
+  match Mux.parseCall ep.legacy req.headers req.body with
+  | .error reply => return .fixed reply
+  | .ok call => runCall app ep grant call
 
 def route (app : App) (isAdmin : Bool) (req : Input) : IO Answer := do
   let rt := app.rt
@@ -94,11 +97,23 @@ def serve (rt : Runtime) : IO Unit := do
   let app ← App.create rt
   let cfg := rt.config
   Async.block do
-    let _admin ← Server.serve cfg.uiAddr (Listener.mk app true)
-      {generateDate := false,maxConnections := cfg.maxUi, maxBodySize := cfg.maxBody}
+    let term ← Signal.Waiter.mk .sigterm false
+    let interrupt ← Signal.Waiter.mk .sigint false
+    let headerTimeout : Std.Time.Millisecond.Offset := ⟨Int.ofNat (cfg.headerTimeout * 1000)⟩
+    let panel ← Server.serve cfg.uiAddr (Listener.mk app true)
+      {headerTimeout, generateDate := false, maxConnections := cfg.maxUi, maxBodySize := cfg.maxBody}
     let publicServer ← Server.serve cfg.mcpAddr (Listener.mk app false)
-      {generateDate := false,maxConnections := cfg.maxMcp, maxBodySize := cfg.maxBody}
+      {headerTimeout, generateDate := false, maxConnections := cfg.maxMcp, maxBodySize := cfg.maxBody}
     IO.println s!"MCP {cfg.mcp.url}   Admin {cfg.ui.url}"
-    publicServer.waitShutdown
+    Selectable.one #[
+      .case term.selector (fun _ => pure ()),
+      .case interrupt.selector (fun _ => pure ())]
+    term.stop
+    interrupt.stop
+    app.jobs.atomically do modify (List.map fun j => {j with cancelled := true})
+    publicServer.shutdown
+    panel.shutdown
+    Async.race (do publicServer.waitShutdown; panel.waitShutdown)
+      (sleep ⟨Int.ofNat (cfg.shutdown * 1000)⟩)
 
 end Gateway.Web

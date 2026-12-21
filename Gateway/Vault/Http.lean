@@ -21,13 +21,14 @@ private def prepare (url method : String) (headers : Fields) (timeout : Nat) : I
     throw (IO.userError "invalid outbound request")
   return String.intercalate "\n" (headers.map fun (k,v) => k ++ ": " ++ v)
 
-def stream (url : String) (headers : Fields) (body : String) (timeout : Nat) : IO Reader := do
+def stream (url : String) (headers : Fields) (body : String) (timeout connectTimeout : Nat) : IO Reader := do
   let hs ← prepare url "POST" headers timeout
-  connect url "POST" hs body timeout.toUInt32
+  connect url "POST" hs body timeout.toUInt32 connectTimeout.toUInt32
 
-def request (url method : String) (headers : Fields := []) (body := "") (timeout := 30) : IO Reply := do
+def request (url method : String) (headers : Fields := []) (body := "") (timeout := 30)
+    (connectTimeout := 10) (headerTimeout := 30) (cancelled : IO Bool := pure false) : IO Reply := do
   let hs ← prepare url method headers timeout
-  let bytes ← exchange url method hs body timeout.toUInt32
+  let bytes ← exchange url method hs body timeout.toUInt32 connectTimeout headerTimeout cancelled
   let some reply := String.fromUTF8? bytes >>= response | throw (IO.userError "invalid upstream HTTP response")
   return reply
 

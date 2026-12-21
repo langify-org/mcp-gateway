@@ -21,18 +21,21 @@ structure App where
   mux : Mux.Driver
   jobs : Std.Mutex (List Job)
 
-def App.create (rt : Runtime) : IO App := do
+private def portFor (rt : Runtime) (cancelled : IO Bool) : Mux.Port := Id.run do
   let upstream := fun id => rt.config.upstreams.find? (·.id == id)
-  let port : Mux.Port := {
+  return {
+    idleTimeout := fun id => ((upstream id).map (·.idleTimeout)).getD 300
     mode := fun id => ((upstream id).map (·.protocol)).getD ""
     stream := fun id fields body ttl => do
       let some u := upstream id | throw (IO.userError "unknown upstream")
       Vault.subscribe rt.vault u fields body ttl
     send := fun id verb fields body => do
       let some u := upstream id | return .error .denied
-      try return .ok (← Vault.send rt.vault u verb fields body)
+      try return .ok (← Vault.send rt.vault u verb fields body cancelled)
       catch _ => return .error .unavailable }
-  return ⟨rt,⟨port,← Std.Mutex.new [],← Std.Mutex.new []⟩,← Std.Mutex.new []⟩
+
+def App.create (rt : Runtime) : IO App := do
+  return ⟨rt,⟨portFor rt (pure false),← Std.Mutex.new [],← Std.Mutex.new []⟩,← Std.Mutex.new []⟩
 
 def Job.sameRequest (j other : Job) := j.grant == other.grant && j.id == other.id
 
@@ -55,12 +58,12 @@ private def release (app : App) (j : Job) : IO Unit :=
 private def stopped (app : App) (j : Job) : IO Bool := app.jobs.atomically do
   return ((← getThe (List Job)).find? j.sameRequest).all (·.cancelled)
 
-private def emit (out : Body.Stream) (line : String) : Async Unit :=
+private def emit (app : App) (out : Body.Stream) (line : String) : Async Unit :=
   Async.race (out.send {data := line.toUTF8}) (do
-    sleep 10000
+    sleep ⟨Int.ofNat (app.rt.config.writeTimeout * 1000)⟩
     throw (IO.userError "slow downstream reader"))
 
-private def event (out : Body.Stream) (j : Json) := emit out ("data: " ++ j.compress ++ "\n\n")
+private def event (app : App) (out : Body.Stream) (j : Json) := emit app out ("data: " ++ j.compress ++ "\n\n")
 
 private def pump (app : App) (job : Job) (ctx : Mux.Context) (feeds : List Mux.Feed) (out : Body.Stream) :
     Async Unit := do
@@ -88,23 +91,23 @@ private def pump (app : App) (job : Job) (ctx : Mux.Context) (feeds : List Mux.F
       active := next.reverse
       if !sent && (ms - start > 10000 || active.all (·.honored.isSome)) then
         active := active.filter (·.honored.isSome)
-        event out (Mux.acknowledge job.id active)
+        event app out (Mux.acknowledge job.id active)
         sent := true
       if sent then
-        for msg in buffer do event out (Mux.stamp job.id msg)
+        for msg in buffer do event app out (Mux.stamp job.id msg)
         buffer := #[]
         if active.isEmpty then break
         if ms - last ≥ 15000 then
-          emit out ": keepalive\n\n"
+          emit app out ": keepalive\n\n"
           last := ms
       sleep 15
-    if !sent then event out (Mux.acknowledge job.id [])
-    event out (Mux.complete job.id)
+    if !sent then event app out (Mux.acknowledge job.id [])
+    event app out (Mux.complete job.id)
   finally
     release app job
 
-def runCall (app : App) (ep : Endpoint) {c : Auth.Client String} {time limit : Nat}
-    (grant : Auth.Grant .access ep.resource c time limit) (call : Mux.Call) : IO Answer := do
+def runCall (app : App) (ep : Endpoint) {c : Auth.Client String} {time : Nat} {wire : String}
+    (grant : Auth.Grant app.rt.auth.keys .access wire ep.resource c time app.rt.auth.lifetime.absolute) (call : Mux.Call) : IO Answer := do
   let t := grant.claims
   let ctx : Mux.Context := ⟨t.gid,t.exp,ep.upstreams,ep.legacy,ep.maxItems,ep.maxBytes⟩
   if call.id.isNull then
@@ -131,7 +134,11 @@ def runCall (app : App) (ep : Endpoint) {c : Auth.Client String} {time limit : N
       throw e
   unless ← reserve app ep job do return busy
   try
-    let reply ← Mux.handle app.mux ctx call
+    let stop : IO Bool := do
+      if ← stopped app job then return true
+      return (← now) ≥ ctx.expires
+    let driver := {app.mux with port := portFor app.rt stop}
+    let reply ← Mux.handle driver ctx call
     if ← stopped app job then return .fixed (Mux.err call.id (-32800) "Cancelled" 200)
     return .fixed reply
   finally release app job

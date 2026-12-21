@@ -62,12 +62,6 @@ theorem refresh_bound (t : Claims) (time duration limit : Nat) :
     (reissue t time duration limit).exp ≤ t.orig_iat + limit :=
   Nat.min_le_right ..
 
-theorem isolated {r s : Resource} {c : Client α} {time limit : Nat} {t : Claims}
-    (h : Admits r c time limit t) (h' : Admits s c time limit t) :
-    r.id = s.id ∧ r.url = s.url := by
-  have eq := h.2.1.symm.trans h'.2.1
-  exact ⟨Id.ext eq, h.2.2.1.symm.trans h'.2.2.1⟩
-
 structure Keys where
   active : ByteArray
   previous : Option ByteArray
@@ -76,7 +70,7 @@ def sign (keys : Keys) (k : Kind) (t : Claims) :=
   let input := k.tag ++ "." ++ b64 (toJson t).compress.toUTF8
   input ++ "." ++ b64 (hmac (k.key keys.active) input.toUTF8)
 
-private def verify (keys : Keys) (k : Kind) (token : String) : Option Claims := do
+def verify (keys : Keys) (k : Kind) (token : String) : Option Claims := do
   guard (token.utf8ByteSize ≤ 4096)
   let [tag,payload,sig] := token.splitOn "." | none
   guard (tag == k.tag)
@@ -89,14 +83,33 @@ private def verify (keys : Keys) (k : Kind) (token : String) : Option Claims := 
   guard (t.gid.length == 32 && t.gid.toList.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f'))
   return t
 
-structure Grant (k : Kind) (r : Resource) (c : Client α) (time limit : Nat) where
-  private mk ::
+/-- The wire parser authenticated this exact token with the configured key ring.
+The proof field is erased at runtime. The underlying cryptography remains trusted. -/
+structure Verified (keys : Keys) (k : Kind) (token : String) where
   claims : Claims
+  checked : verify keys k token = some claims
+
+def validate (keys : Keys) (k : Kind) (token : String) : Option (Verified keys k token) :=
+  match h : verify keys k token with
+  | none => none
+  | some t => some ⟨t,h⟩
+
+structure Grant (keys : Keys) (k : Kind) (token : String) (r : Resource)
+    (c : Client α) (time limit : Nat) extends Verified keys k token where
   admitted : Admits r c time limit claims
 
-def enter (keys : Keys) (k : Kind) (r : Resource) (c : Client α) (time limit : Nat)
-    (token : String) : Option (Grant k r c time limit) := do
-  let t ← verify keys k token
-  if h : Admits r c time limit t then some ⟨t,h⟩ else none
+def Verified.enter (v : Verified keys k token) (r : Resource) (c : Client α)
+    (time limit : Nat) : Option (Grant keys k token r c time limit) :=
+  if h : Admits r c time limit v.claims then some ⟨v,h⟩ else none
+
+/-- The same bearer cannot authorize two different endpoint identities, even
+if the callers supplied different client records or observation times. -/
+theorem Grant.uniqueResource {c d : Client α}
+    (a : Grant keys k token r c time limit) (b : Grant keys k token s d time' limit') :
+    r.id = s.id ∧ r.url = s.url := by
+  have eq := Option.some.inj (a.checked.symm.trans b.checked)
+  have ep := a.admitted.2.1.symm.trans ((congrArg Claims.ep eq).trans b.admitted.2.1)
+  have aud := a.admitted.2.2.1.symm.trans ((congrArg Claims.aud eq).trans b.admitted.2.2.1)
+  exact ⟨Id.ext ep,aud⟩
 
 end Gateway.Auth

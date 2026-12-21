@@ -22,6 +22,9 @@ structure Config where
   mcpAddr : Std.Net.SocketAddress
   uiAddr : Std.Net.SocketAddress
   maxBody : Nat
+  headerTimeout : Nat
+  writeTimeout : Nat
+  shutdown : Nat
   maxMcp : Nat
   maxUi : Nat
   maxRpc : Nat
@@ -153,7 +156,7 @@ private def credential (ui : Base) (id : CredentialId) (j : Json) : Check Vault.
 private def config (j : Json) : Check Config := do
   only j "server mcp storage ui credentials upstreams clients endpoints"
   let server ← table j "server"
-  only server "mcp_listen ui_listen max_mcp_connections max_ui_connections max_request_body_bytes max_concurrent_rpc max_concurrent_streams refresh_margin_secs upstream_oauth_ttl_secs rpc_json_total_timeout_secs"
+  only server "mcp_listen ui_listen max_mcp_connections max_ui_connections max_request_body_bytes max_concurrent_rpc max_concurrent_streams refresh_margin_secs upstream_oauth_ttl_secs rpc_json_total_timeout_secs connect_timeout_secs rpc_header_timeout_secs stream_idle_timeout_secs header_read_timeout_secs downstream_sse_write_timeout_secs graceful_shutdown_secs"
   let mcpAddr ← listen (← parse server "mcp_listen" (some "127.0.0.1:8080"))
   let uiAddr ← listen (← parse server "ui_listen" (some "127.0.0.1:8092"))
   require (toString mcpAddr != toString uiAddr) "duplicate listen address"
@@ -176,6 +179,9 @@ private def config (j : Json) : Check Config := do
   let credentials ← (entries (← table j "credentials")).mapM fun (k,v) => do
     let id ← idOf .credential k
     return (id,← credential ui id v)
+  let connectTimeout ← num server "connect_timeout_secs" 10
+  let rpcHeader ← num server "rpc_header_timeout_secs" 30
+  let idle ← num server "stream_idle_timeout_secs" 300
   let timeout ← num server "rpc_json_total_timeout_secs" 120
   let upstreams : List Vault.Upstream ← (entries (← table j "upstreams")).mapM fun (k,v) => do
     only v "url credential protocol extra_headers extra_header_files timeouts"
@@ -197,8 +203,9 @@ private def config (j : Json) : Check Config := do
       s!"unsafe headers for {k}"
     for (_,p) in files do discard <| path p
     let ts ← table v "timeouts"
-    only ts "rpc_json_total_timeout_secs"
-    return ⟨id,url,cred,protocol,headers,files,← num ts "rpc_json_total_timeout_secs" timeout⟩
+    only ts "rpc_json_total_timeout_secs rpc_header_timeout_secs stream_idle_timeout_secs"
+    return ⟨id,url,cred,protocol,headers,files,← num ts "rpc_json_total_timeout_secs" timeout,
+      connectTimeout, ← num ts "rpc_header_timeout_secs" rpcHeader, ← num ts "stream_idle_timeout_secs" idle⟩
   let clients : List (Auth.Client String) ← (entries (← table j "clients")).mapM fun (k,v) => do
     only v "client_secret_file redirect_uris revocation_epoch"
     let redirects : List String ← parse v "redirect_uris"
@@ -236,7 +243,10 @@ private def config (j : Json) : Check Config := do
     mcp, ui, mcpAddr, uiAddr, clients, credentials, upstreams, endpoints, lifetime, origins,
     signing, previous, vaultKey, operatorFile, dir := ← file store "dir",
     title := ← parse u "title" (some "mcp-gateway"),
-    maxBody := ← num server "max_request_body_bytes" 4194304,
+    maxBody := ← num server "max_request_body_bytes" 1048576,
+    headerTimeout := ← num server "header_read_timeout_secs" 30,
+    writeTimeout := ← num server "downstream_sse_write_timeout_secs" 30,
+    shutdown := ← num server "graceful_shutdown_secs" 10,
     maxMcp := ← num server "max_mcp_connections" 512, maxUi := ← num server "max_ui_connections" 64,
     maxRpc := ← num server "max_concurrent_rpc" 256, maxStreams,
     margin := ← num server "refresh_margin_secs" 300 0, flowTtl := ← num server "upstream_oauth_ttl_secs" 600 }

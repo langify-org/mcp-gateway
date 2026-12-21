@@ -9,6 +9,8 @@ import json
 import os
 import pathlib
 import re
+import random
+from concurrent.futures import ThreadPoolExecutor
 import secrets
 import socket
 import subprocess
@@ -57,6 +59,8 @@ def request(base, path, status=200, *, form=None, headers=None, body=None):
 class Upstream(http.server.BaseHTTPRequestHandler):
     seen = []
     auth_requests = []
+    entered = threading.Event()
+    resume = threading.Event()
 
     def log_message(self, *args):
         pass
@@ -107,6 +111,10 @@ class Upstream(http.server.BaseHTTPRequestHandler):
                 self.reply({}, 202)
                 return
             assert self.headers.get("Mcp-Method") is None and "_meta" not in params
+        if method == "tools/call" and params["name"] == "blocked":
+            self.entered.set()
+            self.resume.wait(timeout=4)
+            return
         if method == "subscriptions/listen":
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -297,6 +305,36 @@ def subscription(mcp, token):
         conn.close()
 
 
+def cancel_rpc(mcp, token):
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(rpc, mcp, token, "tools/call", {"name": "local__blocked"})
+        try:
+            assert Upstream.entered.wait(timeout=3)
+            headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json",
+                       "Mcp-Protocol-Version": V, "Mcp-Method": "notifications/cancelled"}
+            body = {"jsonrpc": "2.0", "method": "notifications/cancelled",
+                    "params": {"_meta": META, "requestId": 12}}
+            request(mcp, "/mcp", 202, body=json.dumps(body), headers=headers)
+            assert pending.result(timeout=2)["error"]["code"] == -32800
+        finally:
+            Upstream.resume.set()
+
+
+def generated_calls(mcp, token):
+    """A fixed seed, increasing lengths and the unqualified name identify each case."""
+    rng = random.Random(int(os.getenv("GATEWAY_SEED", "20260728")))
+    oracle = {}
+    for n in range(1, 33):
+        name = rng.choice(["_", "__", "echo__", "a___b__"]) + "".join(
+            rng.choices("_-0123456789abcdefghijklmnopqrstuvwxyz", k=n))
+        full = "local__" + name
+        result = rpc(mcp, token, "tools/call", {"name": full})["result"]
+        path, _, sent, _, mirrored = Upstream.seen[-1]
+        assert sent["name"] == mirrored == name, (n, name)
+        oracle[full] = (path, result["content"])
+    return oracle
+
+
 def check_token(token, master):
     tag, payload, mac = token.split(".")
     prk = hmac.digest(b"", master.encode(), "sha256")
@@ -372,6 +410,8 @@ def exercise(work, upstream):
         transient = rpc(mcp, token, "tools/call", {"name": "local__ask"})["result"]
         assert "ttlMs" not in transient and "cacheScope" not in transient
         subscription(mcp, token)
+        cancel_rpc(mcp, token)
+        observed = generated_calls(mcp, token)
         before = len(Upstream.seen)
         rpc(mcp, token, "tools/call", args, 400, extra={"Mcp-Name": "local__tail"})
         rpc(mcp, token, "tools/call", {"name": "missing__tail"}, 403)
@@ -388,12 +428,18 @@ def exercise(work, upstream):
         rpc(mcp, token, "tasks/get", {"taskId": "local__work"})
     if reference := os.getenv("RUST_GATEWAY"):
         with running(work, mcp, reference):
+            assert generated_calls(mcp, token) == observed
             reply = rpc(mcp, token, "tools/call", args)
             assert reply["result"]["content"][0]["text"] == "/other"
     sealed = work / "vault/state.sealed"
     assert sealed.read_bytes().startswith(b"OBV1") and b"access-upstream" not in sealed.read_bytes()
     with running(work, mcp):
         rpc(mcp, token, "tools/call", args)
+    previous = work / "previous.key"
+    (work / "signing.key").rename(previous)
+    (work / "signing.key").write_text(secrets.token_hex(32))
+    config = work / "config.toml"
+    config.write_text(config.read_text().replace("[mcp]", '[mcp]\nprevious_signing_key_file = "previous.key"'))
     cfg = work / "config.toml"
     legacy_and_dcr(work, cfg, upstream, mcp, ui, keys, token)
     cfg.write_text(cfg.read_text().replace("[clients.demo]", "[clients.demo]\nrevocation_epoch = 1"))

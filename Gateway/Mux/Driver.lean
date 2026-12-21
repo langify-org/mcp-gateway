@@ -4,6 +4,7 @@ namespace Gateway.Mux
 open Weblib Lean
 
 structure Port where
+  idleTimeout : UpstreamId → Nat
   mode : UpstreamId → String
   send : UpstreamId → String → Fields → String → IO (Except TransportError Reply)
   stream : UpstreamId → Fields → String → Nat → IO Reader

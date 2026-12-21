@@ -68,8 +68,9 @@ def beginLogin (s : Server) (f : Fields) (time : Nat) (nonce : String) : Option 
     ((field f "resource").isEmpty || r.url == field f "resource")) | none
   let challenge := field f "code_challenge"
   guard (field f "response_type" == "code" && field f "code_challenge_method" == "S256")
-  guard ((← decode64 challenge).size == 32 && (field f "scope").isEmpty)
-  guard ((field f "state").utf8ByteSize ≤ 512)
+  guard ((← decode64 challenge).size == 32)
+  let bounded := fun (x : String) n => x.utf8ByteSize ≤ n && x.toList.all (fun c => c.toNat ≥ 32 && c.toNat != 127)
+  guard (bounded (field f "state") 1024 && bounded (field f "scope") 512)
   return ⟨c.id.text, r.id.text, field f "redirect_uri", challenge, field f "state", nonce, time + s.lifetime.login⟩
 
 def cookie (s : Server) (l : Login) :=
@@ -139,8 +140,8 @@ def tokens (s : Server) (st : State) (c : Client String) (f : Fields) (time : Na
   let next := if isCode then { st with tickets := burn st.tickets key } else st
   let claims := if isCode then exchangeTicket s c st.tickets key f time gid
     else if field f "grant_type" == "refresh_token" then
-      s.resources.findSome? fun r =>
-        (enter s.keys .refresh r c time s.lifetime.absolute (field f "refresh_token")).map (·.claims)
+      (validate s.keys .refresh (field f "refresh_token")).bind fun v =>
+        s.resources.findSome? fun r => (v.enter r c time s.lifetime.absolute).map (·.claims)
     else none
   let some t := claims | return (next,none)
   unless (f.lookup "resource").all (· == t.aud) && (field f "scope").isEmpty do return (next,none)

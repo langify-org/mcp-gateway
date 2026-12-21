@@ -182,7 +182,7 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 static void register_class(void) {
     transfer_class = lean_register_external_class(dispose,foreach_ref);
 }
-obj gw_begin(obj url, obj method, obj headers, obj body, uint32_t timeout) {
+obj gw_begin(obj url, obj method, obj headers, obj body, uint32_t timeout, uint32_t connect_timeout) {
     pthread_once(&once,register_class);
     struct transfer *t = calloc(1,sizeof *t);
     if (!t) return fail("allocation failed");
@@ -203,9 +203,12 @@ obj gw_begin(obj url, obj method, obj headers, obj body, uint32_t timeout) {
     set(PROXY,"");
     set(NOSIGNAL,1L);
     set(HTTP_VERSION,(long)CURL_HTTP_VERSION_1_1);
-    set(CONNECTTIMEOUT,10L);
+    set(CONNECTTIMEOUT,(long)connect_timeout);
     set(TIMEOUT,(long)timeout);
     set(HEADER,1L);
+    struct curl_slist *all = curl_slist_append(t->headers,"Expect:");
+    if (!all) goto done;
+    t->headers = all;
     set(HTTPHEADER,t->headers);
     if (!strcmp(str(method),"POST")) {
         set(POSTFIELDSIZE,(long)lean_string_size(body)-1);
