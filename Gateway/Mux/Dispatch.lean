@@ -1,7 +1,7 @@
 import Gateway.Mux.Driver
 
 namespace Gateway.Mux
-open Weblib Lean
+open Transport Lean
 
 /-- Combine the supported capability flags from all upstreams. The legacy
 initialization response disables downstream subscription support. -/

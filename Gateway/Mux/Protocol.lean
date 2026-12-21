@@ -1,10 +1,10 @@
-import JsonRpc
+import JsonRpcLean.Codec.Laws
 import Gateway.Mux.Namespace
-import Weblib.Http
-import Weblib.System
+import Gateway.Transport.Http
+import Gateway.Transport.System
 
 namespace Gateway.Mux
-open Weblib Lean
+open Transport Lean
 
 def current := "2026-07-28"
 def legacyVersions := ["2025-11-25","2025-06-18","2025-03-26"]
@@ -22,34 +22,38 @@ def namedCall (method : String) (params : Json) : JsonRpc.Call :=
   ⟨method,some (.obj (params.getObj?.toOption.getD {}))⟩
 
 def requestBody (id : JsonRpc.RequestId) (method : String) (params : Json) :=
-  (JsonRpc.Message.request id (namedCall method params)).encode
+  (JsonRpc.Request.withId id (namedCall method params)).encode
 
 theorem requestBody_roundtrip (id : JsonRpc.RequestId) (method : String) (params : Json) :
-    JsonRpc.Message.decode (requestBody id method params) =
-      some (.request id (namedCall method params)) :=
-  JsonRpc.Message.roundtrip _
+    JsonRpc.Request.decode (requestBody id method params) =
+      some (.withId id (namedCall method params)) :=
+  JsonRpc.Request.roundtrip _
 
 theorem response_roundtrip (id : JsonRpc.RequestId) (outcome : JsonRpc.Outcome) :
     JsonRpc.Response.decode (response id outcome) = some ⟨id,outcome⟩ :=
   JsonRpc.Response.roundtrip _
 
 def notification (method : String) (params : Json) :=
-  (JsonRpc.Message.notification (namedCall method params)).encode
+  (JsonRpc.Request.notification (namedCall method params)).encode
+
+theorem notification_spec (method : String) (params : Json) :
+    JsonRpc.Spec.notification (notification method params) :=
+  ⟨namedCall method params, JsonRpc.Request.encode_correct (.notification (namedCall method params))⟩
 
 /-- MCP accepts named parameters and string or integer request IDs only. -/
 def decodeMessage (j : Json) : Option (Option JsonRpc.RequestId × String × Json) := do
-  guard (!(j.getObjVal? "result").isOk && !(j.getObjVal? "error").isOk)
-  let (id,c) ← match ← JsonRpc.Message.decode j with
+  guard ((JsonRpc.member? j "result").isNone && (JsonRpc.member? j "error").isNone)
+  let (id,c) ← match ← JsonRpc.Request.decode j with
     | .notification c => pure (none,c)
-    | .request .null _ => none
-    | .request (.number ⟨_,_+1⟩) _ => none
-    | .request id c => pure (some id,c)
+    | .withId .null _ => none
+    | .withId (.number ⟨_,_+1⟩) _ => none
+    | .withId id c => pure (some id,c)
   let params := (c.params.map (·.toJson)).getD (obj [])
   guard (params.getObj?.isOk && !c.method.isEmpty)
   return (id,c.method,params)
 
 def decodeOutcome (j : Json) : Option JsonRpc.Outcome := do
-  guard (!(j.getObjVal? "method").isOk)
+  guard (JsonRpc.member? j "method").isNone
   let r ← JsonRpc.Response.decode j
   if let .success result := r.outcome then guard result.getObj?.isOk
   return r.outcome

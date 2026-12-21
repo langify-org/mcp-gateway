@@ -1,9 +1,9 @@
 import Gateway.Core
-import Weblib.System
-import Weblib.Http
+import Gateway.Transport.System
+import Gateway.Transport.Http
 
 namespace Gateway.Auth
-open Weblib Lean
+open Transport Lean
 
 structure Client (α : Type) where
   id : ClientId

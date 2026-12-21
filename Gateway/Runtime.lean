@@ -2,7 +2,7 @@ import Gateway.Config
 import Gateway.Vault.OAuth
 
 namespace Gateway
-open Weblib
+open Transport
 
 structure Runtime where
   config : Config

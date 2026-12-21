@@ -1,6 +1,6 @@
 import Lean.Data.Json
 
-namespace Weblib
+namespace Gateway.Transport
 open Lean
 
 structure EventStream where
@@ -40,4 +40,4 @@ def EventStream.feed (state : EventStream) (chunk : ByteArray) : IO (EventStream
     else if line.startsWith "data:" then
       s := {s with dataLines := (line.drop 5).toString :: s.dataLines}
   return (s,out)
-end Weblib
+end Gateway.Transport

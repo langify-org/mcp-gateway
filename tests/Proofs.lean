@@ -6,7 +6,7 @@ open Gateway
 
 -- Fail the build if any of the public guarantees picks up sorryAx or a new axiom.
 run_cmd do
-  for name in [``Mux.requestBody_roundtrip, ``Mux.response_roundtrip,
+  for name in [``Mux.requestBody_roundtrip, ``Mux.response_roundtrip, ``Mux.notification_spec,
       ``Mux.roundtrip, ``Mux.injective, ``Auth.Grant.uniqueResource,
       ``Auth.singleUse, ``Auth.refresh_bound, ``Mux.ownerWitness,
       ``Mux.Hint.conservative, ``Mux.Budget.decreases] do

@@ -1,8 +1,8 @@
 import Gateway.Vault.Spec
-import Weblib.System
+import Gateway.Transport.System
 
 namespace Gateway.Vault
-open Weblib Lean
+open Transport Lean
 
 /-! The OBV1 binding serializes the *declared* options separately from their
 effective values. The order and tags match token-vault's CanonicalHasher. -/

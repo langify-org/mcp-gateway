@@ -1,7 +1,7 @@
 import Std
 
 /-! Small native boundary. Protocol decisions and key separation live in Lean. -/
-namespace Weblib
+namespace Gateway.Transport
 
 @[extern "gw_init"] opaque initializeRuntime : IO Unit
 @[extern "gw_random"] private opaque randomImpl : UInt16 → IO ByteArray
@@ -64,4 +64,4 @@ def exchange (url method headers body : String) (timeout : UInt32)
       if eol < 4 && data.size ≥ 65536 then throw (IO.userError "header limit")
   return data
 
-end Weblib
+end Gateway.Transport

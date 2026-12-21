@@ -2,7 +2,7 @@ import Gateway.Web.Streams
 import Std.Async.Signal
 
 namespace Gateway.Web
-open Weblib Lean
+open Transport Lean
 
 private def protectedPath (b : Base) (ep : Endpoint) :=
   "/.well-known/oauth-protected-resource" ++ b.path ++ ep.path

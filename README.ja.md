@@ -9,10 +9,15 @@
 
 Linux で Nix と flakes が使える場合、次のコマンドで一連の流れを試せる。
 テストは一時ディレクトリに鍵を作り、IPv4 と IPv6 のループバックで実行する。
+`nix flake check -L` でビルドから証明と E2E の検査まで実行できる。
+
+個別に実行する場合は次の手順を使う。Nix シェルとビルドは [Weblib の固定版](lake-manifest.json)と
+同じ [Lean の版](lean-toolchain)を使う。以前の版から切り替える場合は、新しいシェルで
+ビルド前に一度 `lake clean` を実行する。
 
 ```sh
 nix develop
-lake build Weblib Gateway mcp-gateway
+lake build Gateway mcp-gateway
 python3 tests/e2e.py
 lake env lean tests/Proofs.lean
 ```
@@ -39,10 +44,10 @@ Rust 版との一致を確認した範囲と未検証の前提は[検証ガイ�
 
 | 場所 | 扱うもの |
 | --- | --- |
-| [Weblib](Weblib.lean) | HTTP、フォーム、コールバック URL、イベントの読み取り、外部ライブラリの呼び出し |
+| [Gateway.Transport](Gateway/Transport) | HTTP、フォーム、コールバック URL、イベントの読み取り、外部ライブラリの呼び出し |
 | [Core](Gateway/Core.lean) | 上流・クライアント・エンドポイントなどの識別子と通信エラー |
 | [Auth](Gateway/Auth) | 利用者の認可、確認コード、PKCE、アクセストークンと更新 |
-| [jsonrpc](https://github.com/langify-org/jsonrpc) | 単一の要求・通知・応答の型、JSON 変換と往復性 |
+| [Weblib](https://github.com/langify-org/weblib) | 単一の要求・通知・応答の型、JSON 変換と往復性 |
 | [Mux](Gateway/Mux) | MCP 固有の検査、一覧統合、名前修飾、タスクの分離、購読 |
 | [Vault](Gateway/Vault) | 上流ごとの資格情報、OAuth、暗号化保存、外向き HTTP |
 | [Web](Gateway/Web) と [Serve](Gateway/Serve.lean) | 二つのリスナー、ブラウザの承認画面、キャンセル、実行時の接続 |
@@ -52,12 +57,14 @@ Rust 版との一致を確認した範囲と未検証の前提は[検証ガイ�
 
 ## JSON-RPC から MCP へ
 
-[Protocol](Gateway/Mux/Protocol.lean) の `decodeMessage` は JSON-RPC の要求と通知を
-読み分け、MCP 用に ID を文字列か整数、引数を名前付きに絞る。ID の省略は通知になり、
+[Protocol](Gateway/Mux/Protocol.lean) は Weblib の `JsonRpcLean.Codec.Laws` を使う。
+`decodeMessage` は JSON-RPC の要求と通知を読み分け、指定された引数を名前付きに絞る。
+要求の ID には文字列か、小数桁数が 0 の数値を受け付ける。ID の省略は通知になり、
 明示した `null` はここで拒否される。受理した通知は [runCall](Gateway/Web/Streams.lean)
 で HTTP 202 を返し、通常の要求だけが上流への振り分けに進む。
 
 `requestBody_roundtrip` と `response_roundtrip` は、ゲートウェイが作った
 `Lean.Json` をライブラリで復号すると、その要求や応答が得られることを保証する。
-要求の対象は `namedCall` で整えた値。文字列の変換、上流と下流の ID の付け替え、
+要求の対象は `namedCall` で整えた値。`notification_spec` は、生成した通知が Weblib の
+通知の定義を満たすことを保証する。文字列の変換、上流と下流の ID の付け替え、
 不正な応答の扱いは [E2E の rpc_boundary](tests/e2e.py) で確かめる。

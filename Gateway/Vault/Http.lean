@@ -1,8 +1,8 @@
-import Weblib.Http
-import Weblib.System
+import Gateway.Transport.Http
+import Gateway.Transport.System
 
 namespace Gateway.Vault
-open Weblib Lean
+open Transport Lean
 
 private def response (s : String) : Option Reply := do
   let (top,body) ← split s "\r\n\r\n"
