@@ -64,8 +64,10 @@ private def render (answer : Answer) : Async (Response Body.Any) := do
     return b.body (Body.Any.ofBody (← Body.stream pump))
   let status := (Status.ofCode none r.status.toUInt16).getD .internalServerError
   let mut b := dated.status status
-  for (k,v) in r.headers ++ [("cache-control","no-store"),("x-content-type-options","nosniff"),
-      ("referrer-policy","no-referrer"),("content-security-policy","default-src 'none'; frame-ancestors 'none'; form-action 'self'")] do
+  let fallback := if (r.headers.lookup "content-security-policy").isSome then [] else
+    [("content-security-policy","default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")]
+  for (k,v) in r.headers ++ fallback ++ [("cache-control","no-store"),("x-content-type-options","nosniff"),
+      ("referrer-policy","no-referrer")] do
     let some next := b.header? k v | throw (IO.userError "invalid header")
     b := next
   return b.body (Body.Any.ofBody (← Body.Full.ofString r.body))

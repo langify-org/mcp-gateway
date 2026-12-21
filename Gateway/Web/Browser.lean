@@ -43,7 +43,7 @@ def input (name : String) (kind := "text") :=
 
 def redirect (url : String) : Reply := ⟨303,[("location",url)],""⟩
 
-def cookieName (b : Base) (name : String) := (if b.secure then "__Host-" else "") ++ "mcpgw-" ++ name
+def cookieName (b : Base) (name : String) := (if b.secure then "__Host-" else "") ++ "mcpgw_" ++ name
 
 def setCookie (b : Base) (name value : String) (ttl : Nat) (reply : Reply) :=
   let cookie := cookieName b name ++ "=" ++ value ++ "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" ++
@@ -80,38 +80,71 @@ def token (rt : Runtime) (req : Input) : IO Reply := do
     set next
     return (result.map (json ·)).getD (problem 400 "invalid_grant")
 
-private def pollPage (b : Base) (s : Auth.Server) (l : Auth.Login) (approved : Bool) : Reply :=
+private def pollPage (b : Base) (wire : String) (flow : Auth.BrowserLogin) (approved : Bool) : Reply :=
+  let l := flow.login
   let url := b.path ++ "/authorize/poll"
+  let hidden := "<input type=hidden name=f value=\"" ++ escape wire ++ "\">"
+  let action := fun verb => hidden ++ "<input type=hidden name=action value=" ++ verb ++ ">"
+  let display := (flow.code.take 5).toString ++ "-" ++ (flow.code.drop 5).toString
   let status := if approved then "<p>Approved</p>" else
     "<p>Give the operator this code for the client and endpoint shown below.</p><code>" ++
-    Auth.userCode s l ++ "</code><p><a href=\"" ++ escape url ++ "\">Check approval</a></p>"
-  page "Authorize MCP access" <| status ++ "<p>Client " ++ escape l.client ++ " · Endpoint " ++
-    escape l.endpoint ++ "</p>" ++ post url "Continue" ++ post url "Cancel" "<input type=hidden name=cancel value=yes>"
+    display ++ "</code><p><a href=\"" ++ escape (withQuery url [("f",wire)]) ++ "\">Check approval</a></p>"
+  let html := page "Authorize MCP access" <| status ++ "<p>Client " ++ escape l.client ++ " · Endpoint " ++
+    escape l.endpoint ++ "</p><p>Return to " ++ escape l.redirect ++ "</p>" ++
+    post url "Continue" (action "continue") ++ post url "Cancel" (action "cancel")
+  let destinations := if l.redirect.startsWith "http://" then "http: https:" else "https:"
+  let policy := "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' " ++ destinations
+  {html with headers := ("content-security-policy",policy) :: html.headers}
+
+private def prune (b : Base) (req : Input) (r : Reply) :=
+  let pre := cookieName b "flow."
+  let old := ((req.header "cookie").splitOn ";").filterMap fun x => do
+    let (name,_) ← split x.trimAscii.toString "="
+    guard (name.startsWith pre)
+    let fid := (name.drop pre.length).toString
+    guard (fid.length == 32 && fid.toList.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')))
+    return fid
+  (old.reverse.drop 3).foldl (fun reply id => setCookie b ("flow." ++ id) "" 0 reply) r
 
 def authorize (rt : Runtime) (req : Input) : IO Reply := do
   let s := rt.auth
   let time ← now
-  let some l := Auth.beginLogin s req.query time (← randomText) | return problem 400 "invalid_request"
+  let fid := Auth.hex (← randomBytes 16)
+  let nonce ← randomText
+  let some l := Auth.beginLogin s req.query time fid nonce | do
+    let some _ := Auth.validClient s req.query | return problem 400 "invalid_request"
+    let error := if field req.query "response_type" != "code" then "unsupported_response_type" else "invalid_request"
+    let state := field req.query "state"
+    let rest := if state.isEmpty || state.utf8ByteSize > 1024 || !ascii state then [] else [("state",state)]
+    return redirect (withQuery (field req.query "redirect_uri") ([("iss",s.issuer),("error",error)] ++ rest))
   let b := rt.config.mcp
-  return setCookie b "flow" (Auth.cookie s l) s.lifetime.login (pollPage b s l false)
+  let url := withQuery (b.path ++ "/authorize/poll") [("f",Auth.flowToken s l)]
+  return prune b req (setCookie b ("flow." ++ l.fid) nonce s.lifetime.login (redirect url))
 
 def poll (rt : Runtime) (req : Input) : IO Reply := do
   let b := rt.config.mcp
   let s := rt.auth
   let time ← now
-  let some l := Auth.resume s (req.cookie (cookieName b "flow")) time | return problem 400 "invalid_request"
+  let some params := if req.method == "GET" then some req.query else req.post b
+    | return problem 403 "invalid_origin"
+  let wire := field params "f"
+  let some flow := Auth.resume s wire (fun id => req.cookie (cookieName b ("flow." ++ id))) time
+    | return problem 403 "invalid_flow"
+  let l := flow.login
+  if req.method == "GET" then
+    let st ← rt.logins.atomically do getThe Auth.State
+    return pollPage b wire flow ((st.live time).approved.any (Auth.matchesLogin flow))
+  unless req.header "origin" == b.origin do return problem 403 "invalid_origin"
   let code ← randomText
   rt.logins.atomically do
     let st := (← getThe Auth.State).live time
-    if req.method == "GET" then return pollPage b s l (st.approved.any (Auth.matchesLogin s l))
-    let some params := req.post b | return problem 403 "invalid_origin"
-    unless req.header "origin" == b.origin do return problem 403 "invalid_origin"
     let args := [("iss",s.issuer)] ++ (if l.state.isEmpty then [] else [("state",l.state)])
-    let finish := fun pair => setCookie b "flow" "" 0 (redirect (withQuery l.redirect (pair::args)))
-    if field params "cancel" == "yes" then
-      set {st with approved := st.approved.filter (!Auth.matchesLogin s l ·)}
+    let finish := fun pair => setCookie b ("flow." ++ l.fid) "" 0 (redirect (withQuery l.redirect (pair::args)))
+    if field params "action" == "cancel" then
+      set {st with approved := st.approved.filter (!Auth.matchesLogin flow ·)}
       return finish ("error","access_denied")
-    let some next := Auth.redeem s st l time code | return problem 409 "authorization_pending"
+    unless field params "action" == "continue" do return problem 400 "invalid_request"
+    let some next := Auth.redeem s st flow time code | return problem 409 "authorization_pending"
     set next
     return finish ("code",code)
 

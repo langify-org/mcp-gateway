@@ -39,7 +39,10 @@ private def dashboard (rt : Runtime) (_proof : Auth.Operator) (asJson : Bool) : 
       post (base ++ "/auth/start/" ++ name) "Connect" ++
       post (base ++ "/auth/paste/" ++ name) "Submit callback URL" (input "url") ++
       post (base ++ "/auth/revoke/" ++ name) "Revoke"
-  return page rt.config.title (html ++ post (base ++ "/logout") "Log out")
+  let reply := page rt.config.title (html ++ post (base ++ "/logout") "Log out")
+  let policy := "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https:" ++
+    (if rt.config.ui.secure then "" else " http:")
+  return {reply with headers := ("content-security-policy",policy) :: reply.headers}
 
 def admin (rt : Runtime) (req : Input) : IO Reply := do
   let b := rt.config.ui

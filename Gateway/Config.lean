@@ -209,7 +209,8 @@ private def config (j : Json) : Check Config := do
   let clients : List (Auth.Client String) ← (entries (← table j "clients")).mapM fun (k,v) => do
     only v "client_secret_file redirect_uris revocation_epoch"
     let redirects : List String ← parse v "redirect_uris"
-    require (!redirects.isEmpty && redirects.all httpUrl) s!"invalid redirect for {k}"
+    let redirects ← redirects.mapM fun url => expectValue (Redirect.parse url) s!"invalid redirect for {k}"
+    require (!redirects.isEmpty) "at least one registered redirect is required"
     return ⟨← idOf .client k, ← file v "client_secret_file", redirects, ← num v "revocation_epoch" 0 0⟩
   let endpoints : List Endpoint ← (entries (← table j "endpoints")).mapM fun (k,v) => do
     only v "path upstreams clients client_revocation_epochs allow_legacy_2025 max_concurrent_subscriptions max_subscriptions_per_caller max_fan_out_items max_fan_out_bytes"
@@ -226,7 +227,7 @@ private def config (j : Json) : Check Config := do
       require (members.contains id) "unknown revocation target"
       return (id, ← epoch.getNat?)
     let resource := Auth.Resource.mk (← idOf .endpoint k) (mcp.url ++ p) members epochs
-    return ⟨resource, p, ids, ← parse v "allow_legacy_2025" (some false),
+    return ⟨resource, p, ids, ← parse v "allow_legacy_2025" (some true),
       ← num v "max_fan_out_items" 4096, ← num v "max_fan_out_bytes" 8388608,
       ← num v "max_concurrent_subscriptions" 16, ← num v "max_subscriptions_per_caller" 4⟩
   require (!endpoints.isEmpty && (endpoints.map (·.path)).Nodup) "missing or duplicate endpoint"

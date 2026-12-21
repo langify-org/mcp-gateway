@@ -209,8 +209,16 @@ upstreams = ["local"]
     (work / "config.toml").write_text(cfg)
     subprocess.run([BIN, "check", "--offline", "-c", "config.toml"], cwd=work, check=True)
     bad = work / "invalid.toml"
-    bad.write_text(cfg.replace('clients = ["demo"]', 'clients = ["missing"]'))
-    assert subprocess.run([BIN, "check", "--offline", "-c", bad], cwd=work).returncode != 0
+    for change in [
+        cfg.replace('clients = ["demo"]', 'clients = ["missing"]'),
+        cfg.replace("[::1]", "127.0.0.1"),
+        cfg.replace(REDIRECT, REDIRECT + "?code=reserved"),
+        cfg.replace(REDIRECT, REDIRECT + "/../invalid"),
+        cfg.replace("[server]", "[server]\nmax_concurrent_streams = 1"),
+        cfg.replace('[upstreams.local]', '[upstreams.local]\nextra_headers = { X-Api-Key = "oops" }'),
+    ]:
+        bad.write_text(change)
+        assert subprocess.run([BIN, "check", "--offline", "-c", bad], cwd=work, capture_output=True).returncode != 0
     keys = {}
     for name in ["signing.key", "operator.token", "demo.secret", "fixed.secret", "vault.key"]:
         keys[name] = secrets.token_hex(32)
@@ -237,19 +245,30 @@ def connect(ui, op):
     request(ui, callback, 502, headers=op)
 
 
-def issue(mcp, ui, keys, op, *, invalid=False):
+def begin(mcp):
     args = dict(response_type="code", client_id=CLIENT, redirect_uri=REDIRECT, state="abc 1",
                 resource=mcp + "/mcp", code_challenge_method="S256",
                 code_challenge=b64(hashlib.sha256(VERIFIER.encode()).digest()))
-    h, html = request(mcp, "/authorize?" + url.urlencode(args))
+    h, _ = request(mcp, "/authorize?" + url.urlencode(args), 303)
+    target = h["location"]
+    assert target.startswith("/authorize/poll?f=mg_flow_v1.")
     browser = {"Cookie": h["set-cookie"].split(";")[0]}
-    user_code = re.search(r"<code>([^<]+)</code>", html)[1]
+    request(mcp, target, 403)
+    reply, html = request(mcp, target, headers=browser)
+    assert "http:" in reply["Content-Security-Policy"]
+    code = re.search(r"<code>([^<]+)</code>", html)[1]
+    return target, browser, code
+
+
+def issue(mcp, ui, keys, op, *, invalid=False):
+    target, browser, user_code = begin(mcp)
+    poll = dict(f=url.parse_qs(url.urlsplit(target).query)["f"][0], action="continue")
     approval = {"code": user_code, "client_id": CLIENT, "endpoint": "default"}
     request(ui, "/approvals", 403, form=approval, headers={**op, "Origin": "https://invalid.test"})
     request(ui, "/approvals", 303, form=approval, headers=op)
-    request(mcp, "/authorize/poll", headers=browser)
-    h, _ = request(mcp, "/authorize/poll", 303, form={}, headers=browser)
-    request(mcp, "/authorize/poll", 409, form={}, headers=browser)
+    request(mcp, target, headers=browser)
+    h, _ = request(mcp, "/authorize/poll", 303, form=poll, headers=browser)
+    request(mcp, "/authorize/poll", 409, form=poll, headers=browser)
     q = url.parse_qs(url.urlsplit(h["location"]).query)
     assert q["state"] == ["abc 1"] and q["iss"] == [mcp]
     form = dict(grant_type="authorization_code", code=q["code"][0], client_id=CLIENT,
@@ -412,6 +431,12 @@ def exercise(work, upstream):
         subscription(mcp, token)
         cancel_rpc(mcp, token)
         observed = generated_calls(mcp, token)
+        target, browser, code = begin(mcp)
+        other_target, other_browser, _ = begin(mcp)
+        request(mcp, target, 403, headers=other_browser)
+        combined = {"Cookie": browser["Cookie"] + "; " + other_browser["Cookie"]}
+        request(mcp, other_target, headers=combined)
+        request(mcp, target, headers=combined)
         before = len(Upstream.seen)
         rpc(mcp, token, "tools/call", args, 400, extra={"Mcp-Name": "local__tail"})
         rpc(mcp, token, "tools/call", {"name": "missing__tail"}, 403)
@@ -428,6 +453,8 @@ def exercise(work, upstream):
         rpc(mcp, token, "tasks/get", {"taskId": "local__work"})
     if reference := os.getenv("RUST_GATEWAY"):
         with running(work, mcp, reference):
+            _, html = request(mcp, target, headers=browser)
+            assert code in html, "Rust and Lean displayed different approval codes"
             assert generated_calls(mcp, token) == observed
             reply = rpc(mcp, token, "tools/call", args)
             assert reply["result"]["content"][0]["text"] == "/other"

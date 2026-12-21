@@ -6,3 +6,6 @@
 __pycache__/
 result
 vault/
+
+# Local code-server toolchain paths
+.vscode/settings.json

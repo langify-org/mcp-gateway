@@ -57,10 +57,43 @@ def httpUrl (s : String) : Bool := Id.run do
   let some a := u.authority | return false
   if a.userInfo.isSome then return false
   let host := toString a.host
+  let some (_,tail) := split s "://" | return false
+  let authority := ((tail.splitOn "/").headD "").splitOn "?" |>.headD ""
+  let suffix := match a.port with
+    | .value port => ":" ++ toString port
+    | _ => ""
+  if a.port == .empty || a.port == .value 0 || authority.toLower != host.toLower ++ suffix ||
+    host.endsWith "." then return false
   return s.startsWith "https://" ||
     (s.startsWith "http://" && ["127.0.0.1", "[::1]", "localhost"].contains host &&
       (s == "http://" ++ host || s.startsWith ("http://" ++ host ++ "/") ||
        s.startsWith ("http://" ++ host ++ ":")))
+
+/-- HTTP loopback clients may register without a port, then select a free
+ephemeral port on each launch. Every other component must match. -/
+structure Redirect where
+  scheme : String
+  host : String
+  port : Option UInt16
+  resource : String
+
+def Redirect.parse (s : String) : Option Redirect := do
+  guard (httpUrl s)
+  let u ← URI.parse? s
+  let a ← u.authority
+  let (scheme,tail) ← split s "://"
+  let (noQuery,query) := (split tail "?").getD (tail,"")
+  let path := ((split noQuery "/").map (fun pair => "/" ++ pair.2)).getD "/"
+  guard (path == "/" || cleanPath path)
+  let reserved := ["state","code","iss","error","error_uri","error_description"]
+  guard ((← parseForm query).all fun (k,_) => !reserved.contains k.toLower)
+  let port := match a.port with | .value n => some n | _ => none
+  return ⟨scheme,(toString a.host).toLower,port,path ++ "?" ++ query⟩
+
+def Redirect.accepts (r candidate : Redirect) : Bool :=
+  let d : UInt16 := if r.scheme == "https" then 443 else 80
+  r.scheme == candidate.scheme && r.host == candidate.host && r.resource == candidate.resource &&
+    ((r.scheme == "http" && r.port.isNone) || r.port.getD d == candidate.port.getD d)
 
 def Base.parse (s : String) : Option Base := do
   guard (httpUrl s && !s.contains '?')

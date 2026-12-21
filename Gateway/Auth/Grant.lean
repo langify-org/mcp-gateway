@@ -8,7 +8,7 @@ open Weblib Lean
 structure Client (α : Type) where
   id : ClientId
   secret : α
-  redirects : List String
+  redirects : List Redirect
   epoch : Nat
 
 structure Resource where
