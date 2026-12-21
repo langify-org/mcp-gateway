@@ -44,8 +44,7 @@ private def Channel.retry (c : Channel) (ms : Nat) (stable := false) : Option Ch
 /-- During the outage the list or any subscribed document may have changed.
 Send invalidations, never invent task outcomes. -/
 private def Channel.invalidate (c : Channel) : Array Json := Id.run do
-  let notice := fun method p => obj [("method",Json.str ("notifications/" ++ method)),
-    ("jsonrpc",.str "2.0"), ("params",p)]
+  let notice := fun method p => notification ("notifications/" ++ method) p
   let mut out := #[]
   for (key,name) in [("toolsListChanged","tools"),("promptsListChanged","prompts"),
       ("resourcesListChanged","resources")] do

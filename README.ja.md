@@ -42,9 +42,22 @@ Rust 版との一致を確認した範囲と未検証の前提は[検証ガイ�
 | [Weblib](Weblib.lean) | HTTP、フォーム、コールバック URL、イベントの読み取り、外部ライブラリの呼び出し |
 | [Core](Gateway/Core.lean) | 上流・クライアント・エンドポイントなどの識別子と通信エラー |
 | [Auth](Gateway/Auth) | 利用者の認可、確認コード、PKCE、アクセストークンと更新 |
-| [Mux](Gateway/Mux) | JSON-RPC の検査、一覧統合、名前修飾、タスクの分離、購読 |
+| [jsonrpc](https://github.com/langify-org/jsonrpc) | 単一の要求・通知・応答の型、JSON 変換と往復性 |
+| [Mux](Gateway/Mux) | MCP 固有の検査、一覧統合、名前修飾、タスクの分離、購読 |
 | [Vault](Gateway/Vault) | 上流ごとの資格情報、OAuth、暗号化保存、外向き HTTP |
 | [Web](Gateway/Web) と [Serve](Gateway/Serve.lean) | 二つのリスナー、ブラウザの承認画面、キャンセル、実行時の接続 |
 
 `Auth`、`Mux`、`Vault` は互いを import しない。三者が必要になる処理はその上で組み合わせる。
 この構成で、MCP の詳しい仕様を知らずにトークンの有効条件を読める。
+
+## JSON-RPC から MCP へ
+
+[Protocol](Gateway/Mux/Protocol.lean) の `decodeMessage` は JSON-RPC の要求と通知を
+読み分け、MCP 用に ID を文字列か整数、引数を名前付きに絞る。ID の省略は通知になり、
+明示した `null` はここで拒否される。受理した通知は [runCall](Gateway/Web/Streams.lean)
+で HTTP 202 を返し、通常の要求だけが上流への振り分けに進む。
+
+`requestBody_roundtrip` と `response_roundtrip` は、ゲートウェイが作った
+`Lean.Json` をライブラリで復号すると、その要求や応答が得られることを保証する。
+要求の対象は `namedCall` で整えた値。文字列の変換、上流と下流の ID の付け替え、
+不正な応答の扱いは [E2E の rpc_boundary](tests/e2e.py) で確かめる。

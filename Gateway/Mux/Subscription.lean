@@ -54,18 +54,17 @@ structure Feed where
 def subscribe (d : Driver) (ctx : Context) (c : Call) (u : UpstreamId) (t : Topics) : IO Feed := do
   let .ok session ← (sessionFor d ctx u).run | throw (IO.userError "protocol probe failed")
   unless session.version == current do throw (IO.userError "legacy subscription")
-  let id := Json.str (← randomText 16)
+  let id := JsonRpc.RequestId.string (← randomText 16)
   let params := put c.params "notifications" t.json
   let hs := [("Mcp-Method",c.method),("Mcp-Protocol-Version",current)] ++ common
   let read ← d.port.stream u hs (requestBody id c.method params).compress (max 1 (ctx.expires - (← now)))
-  return {id,upstream := u,read,requested := t,lastActivity := ← IO.monoMsNow,idleTimeout := d.port.idleTimeout u}
+  return {id := id.encode,upstream := u,read,requested := t,lastActivity := ← IO.monoMsNow,idleTimeout := d.port.idleTimeout u}
 
 private def onFrame (s : Feed) (v : Json) : IO (Feed × Option Json) := do
-  let m := str v "method"
-  let p := get v "params"
-  unless str v "jsonrpc" == "2.0" do throw (IO.userError "invalid frame")
-  if get v "id" == s.id then return ({s with ended := true},none)
-  unless (get v "id").isNull do return (s,none)
+  if get v "id" == s.id then
+    unless (decodeOutcome v).isSome do throw (IO.userError "invalid subscription response")
+    return ({s with ended := true},none)
+  let some (none,m,p) := decodeMessage v | throw (IO.userError "invalid notification")
   if m == ack && s.honored.isNone then
     let some offered := topics (get p "notifications") | throw (IO.userError "invalid acknowledgment")
     let allowed : Topics := ⟨offered.flags.filter s.requested.flags.contains,
@@ -102,20 +101,20 @@ def Feed.step (f : Feed) : IO (Feed × Array Json) := do
     if let some msg := event then out := out.push msg
   return (s,out)
 
-def stamp (id j : Json) : Json :=
+def stamp (id : JsonRpc.RequestId) (j : Json) : Json :=
   let p := get j "params"
-  put j "params" (put p "_meta" (put (get p "_meta") subscriptionKey id))
+  put j "params" (put p "_meta" (put (get p "_meta") subscriptionKey id.encode))
 
-def acknowledge (id : Json) (feeds : List Feed) :=
+def acknowledge (id : JsonRpc.RequestId) (feeds : List Feed) :=
   let all := feeds.foldl (fun (acc : Topics) f =>
     let t := f.honored.getD {}
     let names := fun (sp : Space) (xs : List String) => xs.filterMap fun name =>
       if h : name ≠ "" then some (qualify sp ⟨f.upstream,name,h⟩) else none
     Topics.mk (acc.flags ++ t.flags).eraseDups (acc.uris ++ names .uri t.uris)
       (acc.tasks ++ names .name t.tasks)) {}
-  stamp id <| obj [("jsonrpc",.str "2.0"),("method",.str ack),("params",obj [("notifications",all.json)])]
+  stamp id <| notification ack (obj [("notifications",all.json)])
 
-def complete (id : Json) :=
-  rpc id "result" (obj [("resultType",.str "complete"),("_meta",obj [(subscriptionKey,id)])])
+def complete (id : JsonRpc.RequestId) :=
+  response id (.success (obj [("resultType",.str "complete"),("_meta",obj [(subscriptionKey,id.encode)])]))
 
 end Gateway.Mux

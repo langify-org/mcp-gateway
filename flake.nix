@@ -11,6 +11,15 @@
       ];
       build =
         pkgs:
+        let
+          manifest = builtins.fromJSON (builtins.readFile ./lake-manifest.json);
+          rpc = builtins.head (builtins.filter (p: p.name == "jsonrpc") manifest.packages);
+          jsonrpc = pkgs.fetchzip {
+            url = "https://codeload.github.com/langify-org/jsonrpc/tar.gz/${rpc.rev}";
+            extension = "tar.gz";
+            sha256 = "1asshnkams0l40mi4qvja4dvijmxw8fa9wa9d3km4v8x10cbsvzz";
+          };
+        in
         pkgs.stdenv.mkDerivation {
           pname = "mcp-gateway";
           version = "0.1.0-lean";
@@ -41,6 +50,12 @@
           buildPhase = ''
             export HOME=$TMPDIR
             export LEAN_NUM_THREADS=$NIX_BUILD_CORES
+            mkdir -p .lake/packages
+            cp -R ${jsonrpc} .lake/packages/jsonrpc
+            chmod -R u+w .lake/packages/jsonrpc
+            # Resolve the pinned source locally inside the networkless build.
+            sed -i 's|^require jsonrpc from git .*|require jsonrpc from ".lake/packages/jsonrpc"|' lakefile.lean
+            lake update jsonrpc
             lake build Weblib Gateway mcp-gateway
           '';
           doCheck = true;

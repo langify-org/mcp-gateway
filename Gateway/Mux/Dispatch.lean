@@ -24,8 +24,7 @@ private def metadata (j : Json) (failed : List String) :=
 
 private def discover (d : Driver) (ctx : Context) (c : Call) : IO Reply := do
   let replies ← parallel ctx fun u => do
-    let j ← call d ctx u {c with method := "server/discover",hints := []}
-    let result := get j "result"
+    let .success result ← call d ctx u {c with method := "server/discover",hints := []} | throw .invalidReply
     unless (get result "capabilities").getObj?.isOk do throw .invalidReply
     return result
   let mut caps := []
@@ -48,7 +47,7 @@ private def discover (d : Driver) (ctx : Context) (c : Call) : IO Reply := do
   let out := if init then put (put base "serverInfo" info) "protocolVersion" (.str c.version)
     else hint.apply <| put (put (put base "supportedVersions" (toJson versions))
       "_meta" (obj [("io.modelcontextprotocol/serverInfo",info)])) "resultType" (.str "complete")
-  return json (rpc c.id "result" (metadata out failed.reverse))
+  return json (response c.id (.success (metadata out failed.reverse)))
 
 structure Page where
   items : Array Json := #[]
@@ -62,7 +61,7 @@ private def pages (d : Driver) (ctx : Context) (c : Call) (cat : Catalog) (u : U
   let owners ← d.owners.atomically do getThe (List Ownership)
   let time ← now
   for _ in [:128] do
-    let result := get (← call d ctx u {c with params, hints := []}) "result"
+    let .success result ← call d ctx u {c with params, hints := []} | throw .invalidReply
     let .arr items := get result cat.items | throw .invalidReply
     page := {page with hint := page.hint.meet (Hint.read result)}
     for item in items do
@@ -98,7 +97,7 @@ private def fanOut (d : Driver) (ctx : Context) (c : Call) (cat : Catalog) : IO 
   let j := obj [(cat.items,.arr out.items)]
   let hint := if failed.isEmpty && cat.key != "taskId" then out.hint else ⟨0,false⟩
   let result := if c.version == current then hint.apply (put j "resultType" (.str "complete")) else j
-  return json (rpc c.id "result" (metadata result failed.reverse))
+  return json (response c.id (.success (metadata result failed.reverse)))
 
 private def remember (d : Driver) (ctx : Context) (result : Json) : IO Unit := do
   let task := if str result "resultType" == "task" then result else get result "task"
@@ -121,9 +120,9 @@ private def one (d : Driver) (ctx : Context) (c : Call) : IO Reply := do
   match ← (call d ctx t.upstream {c with params := p}).run with
   | .error .denied => return err c.id (-32001) "Upstream authorization required" 403
   | .error _ => return err c.id (-32002) "Upstream failed" 502
-  | .ok msg =>
-    if !(get msg "error").isNull then return json (rpc c.id "error" (get msg "error"))
-    let r := rewrite t.upstream (get msg "result")
+  | .ok (.failure e) => return json (response c.id (.failure e))
+  | .ok (.success result) =>
+    let r := rewrite t.upstream result
     if c.method == "tools/call" then remember d ctx r
     let transient := str r "resultType" == "input_required" || c.method == "tasks/update" ||
       (c.params.getObjVal? "inputResponses").isOk
@@ -131,15 +130,14 @@ private def one (d : Driver) (ctx : Context) (c : Call) : IO Reply := do
       else if c.version == current && c.method == "resources/read" then (Hint.read r).apply r else r
     let r := if c.version == current && (str r "resultType").isEmpty
       then put r "resultType" (.str "complete") else r
-    return json (rpc c.id "result" r)
+    return json (response c.id (.success r))
 
 def handle (d : Driver) (ctx : Context) (c : Call) : IO Reply := do
-  if c.id.isNull then return {status := 202}
   if let some cat := catalog c.method then return ← fanOut d ctx c cat
   match c.method with
   | "server/discover" => discover d ctx c
   | "initialize" => if c.version != current then discover d ctx c else return err c.id (-32601) "Method not found"
-  | "ping" => return json (rpc c.id "result" (obj []))
+  | "ping" => return json (response c.id (.success (obj [])))
   | "tools/call" | "prompts/get" | "resources/read" | "completion/complete"
   | "tasks/get" | "tasks/update" | "tasks/cancel" | "tasks/result" => one d ctx c
   | _ => return err c.id (-32601) "Method not found"

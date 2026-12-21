@@ -11,7 +11,7 @@ inductive Answer where
 
 structure Job where
   grant : String
-  id : Json
+  id : JsonRpc.RequestId
   endpoint : EndpointName
   streams : Nat
   cancelled : Bool := false
@@ -40,7 +40,7 @@ private def portFor (rt : Runtime) (cancelled : IO Bool)
 def App.create (rt : Runtime) : IO App := do
   return ⟨rt,⟨portFor rt (pure false),← Std.Mutex.new [],← Std.Mutex.new []⟩,← Std.Mutex.new []⟩
 
-def Job.sameRequest (j other : Job) := j.grant == other.grant && j.id == other.id
+def Job.sameRequest (j other : Job) := j.grant == other.grant && j.id.encode == other.id.encode
 
 private def reserve (app : App) (ep : Endpoint) (job : Job) : IO Bool := app.jobs.atomically do
   let jobs ← getThe (List Job)
@@ -101,8 +101,7 @@ private def pump (app : App) (job : Job) (ctx : Mux.Context) (call : Mux.Call)
       for channel in channels do
         let (live,events) ← channel.advance app.mux ctx call ms
         let some ongoing := live | do
-          event app out (Mux.rpc job.id "error" (obj [
-            ("code",toJson (-32603 : Int)), ("message",.str "Subscription recovery failed")]))
+          event app out (Mux.response job.id (.failure ⟨-32603,"Subscription recovery failed",none⟩))
           return ()
         next := ongoing :: next
         for msg in events do event app out (Mux.stamp job.id msg)
@@ -131,11 +130,11 @@ private def Progress.observe (p : Progress) (call : Mux.Call) : Observe := fun _
     let (next,events) ← (← state.get).feed bytes
     state.set next
     for msg in events do
-      unless str msg "jsonrpc" == "2.0" do throw (IO.userError "invalid RPC frame")
-      if get msg "id" == id then return true
-      if !(get msg "id").isNull then throw (IO.userError "unexpected request on RPC stream")
-      if str msg "method" == "notifications/progress" && !token.isNull &&
-        get (get msg "params") "progressToken" == token then
+      if get msg "id" == id then
+        unless (Mux.decodeOutcome msg).isSome do throw (IO.userError "invalid RPC response")
+        return true
+      let some (none,method,params) := Mux.decodeMessage msg | throw (IO.userError "invalid RPC notification")
+      if method == "notifications/progress" && !token.isNull && get params "progressToken" == token then
         p.pending.atomically do
           let q ← getThe (Array Json)
           if q.size ≥ 64 then throw (IO.userError "downstream too slow")
@@ -166,14 +165,14 @@ private def Progress.drain (p : Progress) (app : App) (job : Job)
     release app job
 
 def runCall (app : App) (ep : Endpoint) {c : Auth.Client String} {time : Nat} {wire : String}
-    (grant : Auth.Grant app.rt.auth.keys .access wire ep.resource c time app.rt.auth.lifetime.absolute) (call : Mux.Call) : IO Answer := do
+    (grant : Auth.Grant app.rt.auth.keys .access wire ep.resource c time app.rt.auth.lifetime.absolute) (incoming : Mux.Inbound) : IO Answer := do
   let t := grant.claims
   let ctx : Mux.Context := ⟨t.gid,t.exp,ep.upstreams,ep.legacy,ep.maxItems,ep.maxBytes⟩
-  if call.id.isNull then
-    if call.method == "notifications/cancelled" then
-      let id := get call.params "requestId"
+  let .request call := incoming | do
+    if let .notification "notifications/cancelled" params := incoming then
+      let id := get params "requestId"
       app.jobs.atomically do
-        modify (List.map fun j => if j.grant == t.gid && j.id == id then {j with cancelled := true} else j)
+        modify (List.map fun j => if j.grant == t.gid && j.id.encode == id then {j with cancelled := true} else j)
     return .fixed {status := 202}
   let busy := Answer.fixed (Mux.err call.id (-32003) "Busy or duplicate request ID" 503)
   let job := Job.mk t.gid call.id ep.resource.id 0 false

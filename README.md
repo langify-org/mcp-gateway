@@ -75,6 +75,12 @@ done
 | Where does the outbound token come from? | [lease and send](Gateway/Vault/OAuth.lean) → [sealed storage](Gateway/Vault/Storage.lean) |
 | How do updates survive a disconnect? | [subscription contract](Gateway/Mux/Subscription.lean) → [recovery](Gateway/Mux/Recovery.lean) |
 
+[jsonrpc](https://github.com/langify-org/jsonrpc) supplies the single-message codec.
+[Protocol](Gateway/Mux/Protocol.lean) restricts MCP calls to named parameters and
+string or integer IDs. An omitted ID signals a notification. An explicit null ID is rejected.
+`requestBody_roundtrip` and `response_roundtrip` cover the generated Lean JSON values.
+[The HTTP tests](tests/e2e.py) exercise ID translation and malformed upstream replies.
+
 [Weblib](Weblib.lean) contains the reusable HTTP, event-stream and native interfaces.
 [Gateway.Core](Gateway/Core.lean) supplies domain identifiers. Auth, Mux and Vault depend
 on these foundations independently. [Runtime](Gateway/Runtime.lean) and

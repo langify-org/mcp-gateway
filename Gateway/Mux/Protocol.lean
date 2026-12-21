@@ -1,3 +1,4 @@
+import JsonRpc
 import Gateway.Mux.Namespace
 import Weblib.Http
 import Weblib.System
@@ -11,14 +12,47 @@ def versionKey := "io.modelcontextprotocol/protocolVersion"
 def capsKey := "io.modelcontextprotocol/clientCapabilities"
 def info := obj [("name",.str "mcp-gateway"),("version",.str "0.1.0")]
 
-def rpc (id : Json) (k : String) (value : Json) :=
-  obj [("jsonrpc",.str "2.0"),("id",id),(k,value)]
+def response (id : JsonRpc.RequestId) (outcome : JsonRpc.Outcome) :=
+  (JsonRpc.Response.mk id outcome).encode
 
-def err (id : Json) (code : Int) (msg : String) (status := 400) :=
-  json (rpc id "error" (obj [("code",toJson code),("message",.str msg)])) status
+def err (id : JsonRpc.RequestId) (code : Int) (msg : String) (status := 400) :=
+  json (response id (.failure ⟨code,msg,none⟩)) status
 
-def requestBody (id : Json) (method : String) (params : Json) :=
-  put (rpc id "method" (.str method)) "params" params
+def namedCall (method : String) (params : Json) : JsonRpc.Call :=
+  ⟨method,some (.obj (params.getObj?.toOption.getD {}))⟩
+
+def requestBody (id : JsonRpc.RequestId) (method : String) (params : Json) :=
+  (JsonRpc.Message.request id (namedCall method params)).encode
+
+theorem requestBody_roundtrip (id : JsonRpc.RequestId) (method : String) (params : Json) :
+    JsonRpc.Message.decode (requestBody id method params) =
+      some (.request id (namedCall method params)) :=
+  JsonRpc.Message.roundtrip _
+
+theorem response_roundtrip (id : JsonRpc.RequestId) (outcome : JsonRpc.Outcome) :
+    JsonRpc.Response.decode (response id outcome) = some ⟨id,outcome⟩ :=
+  JsonRpc.Response.roundtrip _
+
+def notification (method : String) (params : Json) :=
+  (JsonRpc.Message.notification (namedCall method params)).encode
+
+/-- MCP accepts named parameters and string or integer request IDs only. -/
+def decodeMessage (j : Json) : Option (Option JsonRpc.RequestId × String × Json) := do
+  guard (!(j.getObjVal? "result").isOk && !(j.getObjVal? "error").isOk)
+  let (id,c) ← match ← JsonRpc.Message.decode j with
+    | .notification c => pure (none,c)
+    | .request .null _ => none
+    | .request (.number ⟨_,_+1⟩) _ => none
+    | .request id c => pure (some id,c)
+  let params := (c.params.map (·.toJson)).getD (obj [])
+  guard (params.getObj?.isOk && !c.method.isEmpty)
+  return (id,c.method,params)
+
+def decodeOutcome (j : Json) : Option JsonRpc.Outcome := do
+  guard (!(j.getObjVal? "method").isOk)
+  let r ← JsonRpc.Response.decode j
+  if let .success result := r.outcome then guard result.getObj?.isOk
+  return r.outcome
 
 def nameField : String → Option String
   | "tools/call" | "prompts/get" => some "name"
@@ -37,21 +71,22 @@ def validParam (p : String × String) := Id.run do
   return ((decode64 data false >>= String.fromUTF8?).any (encodeName · == v))
 
 structure Call where
-  id : Json
+  id : JsonRpc.RequestId
   method : String
   params : Json
   version : String
   hints : Fields
 
-def parseCall (allowLegacy : Bool) (headers : Fields) (body : String) : Except Reply Call := do
+inductive Inbound where
+  | request (call : Call)
+  | notification (method : String) (params : Json)
+
+def parseCall (allowLegacy : Bool) (headers : Fields) (body : String) : Except Reply Inbound := do
   let .ok j := Json.parse body | throw (err .null (-32700) "Parse error")
-  let id := get j "id"
-  let m := str j "method"
-  let p := get j "params"
-  unless str j "jsonrpc" == "2.0" && !m.isEmpty && headerOK "method" m &&
-    (id.getStr?.isOk || id.getInt?.isOk || (j.getObjVal? "id").toOption.isNone) &&
-    (p.getObj?.isOk || (j.getObjVal? "params").toOption.isNone) && (j.getObjVal? "result").toOption.isNone &&
-    (j.getObjVal? "error").toOption.isNone do throw (err .null (-32600) "Invalid request")
+  let invalid := err .null (-32600) "Invalid request"
+  let some (requestId,m,p) := decodeMessage j | throw invalid
+  unless headerOK "method" m do throw invalid
+  let id := requestId.getD .null
   let metadata := get p "_meta"
   let header := field headers "mcp-protocol-version"
   let version := str metadata versionKey
@@ -63,7 +98,7 @@ def parseCall (allowLegacy : Bool) (headers : Fields) (body : String) : Except R
     else if m == "initialize" then str p "protocolVersion" else "2025-03-26"
   if v == current then
     if header != current || hv != m then throw bad
-    if !id.isNull && (version != current || !(get metadata capsKey).getObj?.isOk) then
+    if requestId.isSome && (version != current || !(get metadata capsKey).getObj?.isOk) then
       throw (err id (-32602) "Missing MCP client metadata")
   else if !allowLegacy || !legacyVersions.contains v then throw (err id (-32022) "Unsupported protocol version")
   else if !hv.isEmpty && (header.isEmpty || hv != m) then throw bad
@@ -71,7 +106,9 @@ def parseCall (allowLegacy : Bool) (headers : Fields) (body : String) : Except R
   if (v == current || hn.isSome) && hn != expected then throw bad
   let hints := headers.filter (·.1.startsWith "mcp-param-")
   unless hints.length ≤ 16 && hints.all validParam do throw bad
-  return ⟨id,m,if p.isNull then obj [] else p,v,hints⟩
+  match requestId with
+  | none => return .notification m p
+  | some rid => return .request ⟨rid,m,p,v,hints⟩
 
 structure Catalog where
   items : String
