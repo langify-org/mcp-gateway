@@ -115,12 +115,17 @@ private def content (u : UpstreamId) (v : Json) :=
   atKey v "resource" (rename u .uri "uri")
 
 /-- Only rewrite protocol fields. Arbitrary structured tool output stays opaque. -/
-def rewrite (u : UpstreamId) (v : Json) :=
+private def rewriteFields (u : UpstreamId) (v : Json) : Json :=
   let v := atKey v "contents" (arrayMap (rename u .uri "uri"))
   let v := atKey v "content" (arrayMap (content u))
   let v := atKey v "messages" (arrayMap fun x => atKey x "content" (arrayMap (content u)))
   let v := atKey v "task" (rename u .name "taskId")
   rename u .name "taskId" v
+
+def rewrite (u : UpstreamId) (v : Json) :=
+  let v := atKey v "result" (rewriteFields u)
+  let v := atKey v "tasks" (arrayMap (rename u .name "taskId"))
+  rewriteFields u v
 
 structure Hint where
   ttl : Nat

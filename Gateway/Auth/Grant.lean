@@ -80,7 +80,9 @@ def verify (keys : Keys) (k : Kind) (token : String) : Option Claims := do
   let j ← (Json.parse (← String.fromUTF8? (← decode64 payload))).toOption
   guard ((entries j).length == 8)
   let t : Claims ← (fromJson? j).toOption
-  guard (t.gid.length == 32 && t.gid.toList.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f'))
+  let hexadecimal := t.gid.length == 32 && t.gid.toList.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')
+  let urlSafe := t.gid.length == 22 && t.gid.toList.all fun c => c.isAlphanum || c == '-' || c == '_'
+  guard (hexadecimal || urlSafe)
   return t
 
 /-- The wire parser authenticated this exact token with the configured key ring.

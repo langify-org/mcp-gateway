@@ -13,6 +13,7 @@ import random
 from concurrent.futures import ThreadPoolExecutor
 import secrets
 import socket
+import signal
 import subprocess
 import tempfile
 import threading
@@ -170,7 +171,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def running(work, base, exe=BIN):
+def running(work, base, exe=BIN, shutdown=signal.SIGTERM):
     p = subprocess.Popen([exe, "serve", "--config", "config.toml"], cwd=work)
     try:
         for _ in range(100):
@@ -185,8 +186,14 @@ def running(work, base, exe=BIN):
             raise AssertionError((base, "listener timeout", repr(last_error)))
         yield
     finally:
-        p.terminate()
-        p.wait(timeout=5)
+        if p.poll() is None:
+            p.send_signal(shutdown)
+            try:
+                assert p.wait(timeout=12) == 0
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
 
 
 def setup(work, upstream):
@@ -352,7 +359,7 @@ def progress_rpc(mcp, token):
     try:
         conn.request("POST", "/mcp", body, headers)
         r = conn.getresponse()
-        assert r.status == 200 and r.headers["Content-Type"] == "text/event-stream", (r.status, r.headers["Content-Type"],r.read()[:120])
+        assert r.status == 200 and r.headers["Content-Type"] == "text/event-stream"
         assert json.loads(r.readline()[6:])["params"]["progressToken"] == "test-progress"
         assert not r.readline().strip()
         # No final result is available to the gateway until we received the progress event.
@@ -439,6 +446,10 @@ protocol = "auto"
 
 def exercise(work, upstream):
     mcp, ui, keys = setup(work, upstream)
+    for n in range(int(os.getenv("GATEWAY_RESTARTS", "2"))):
+        shutdown = signal.SIGTERM if n % 2 else signal.SIGINT
+        with running(work, mcp, shutdown=shutdown):
+            request(ui, "/healthz")
     with running(work, mcp):
         request(mcp, "/.well-known/oauth-authorization-server")
         request(mcp, "/.well-known/oauth-protected-resource/mcp")
@@ -514,7 +525,8 @@ def exercise(work, upstream):
         rpc(mcp, token, "ping", status=401)
     raw = sealed.read_bytes()
     sealed.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
-    assert subprocess.run([BIN, "check", "-c", "config.toml"], cwd=work).returncode != 0
+    invalid = subprocess.run([BIN, "check", "-c", "config.toml"], cwd=work, capture_output=True)
+    assert invalid.returncode == 1 and b"cannot authenticate vault" in invalid.stderr
 
 
 if __name__ == "__main__":

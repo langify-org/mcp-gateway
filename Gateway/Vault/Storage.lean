@@ -16,13 +16,19 @@ private def text (s : String) := tag 0x13 ++ raw s
 private def opt (s : String) := if s.isEmpty then tag 0x15 else tag 0x16 ++ text s
 private def seq (xs : List ByteArray) := (xs.foldl (fun b v => b.push 0xfe ++ v) ByteArray.empty).push 0xff
 
+-- The Rust URL formatter prints a slash for an empty path.
+private def urlOpt (s : String) :=
+  match Base.parse s with
+  | some b => opt (if b.path.isEmpty then b.origin ++ "/" else s)
+  | none => opt s
+
 def digest (id : CredentialId) (c : OAuth) : ByteArray :=
   let pairs := c.extra.mergeSort (fun x y => x.1 ≤ y.1)
   let params := tag 0x20 ++ seq (pairs.map fun (k,v) => (text k).push 0xfd ++ text v)
   let common := tag 0x21 ++ raw "OAuthCommon" ++ seq (
-    [("auth_url",opt c.authorize),("token_url",opt c.token),("revocation_url",opt c.revoke),
-     ("registration_url",opt c.register),("auth_server",opt c.issuer),("resource",opt c.resource),
-     ("scopes",tag 0x1c ++ seq (c.scopes.map text)),("redirect_uri",opt c.declaredCallback),
+    [("auth_url",urlOpt c.authorize),("token_url",urlOpt c.token),("revocation_url",urlOpt c.revoke),
+     ("registration_url",urlOpt c.register),("auth_server",urlOpt c.issuer),("resource",urlOpt c.resource),
+     ("scopes",tag 0x1c ++ seq (c.scopes.map text)),("redirect_uri",urlOpt c.declaredCallback),
      ("extra_auth_params",params)].map fun (k,v) => raw k ++ v)
   let auth := if c.dynamic then [] else [(tag 1).push (if c.secretFile.isSome then 1 else 0)]
   let args := [text id.text,text c.client] ++ auth ++ [common,text c.callback]

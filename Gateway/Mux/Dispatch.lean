@@ -3,12 +3,17 @@ import Gateway.Mux.Driver
 namespace Gateway.Mux
 open Weblib Lean
 
-private def summary (caps : Json) (legacy : Bool) :=
-  let present := fun k => (get caps k).getObj?.isOk
-  let flags := fun k => if k == "resources" then obj [("listChanged",.bool false),("subscribe",.bool false)]
-    else if k == "completions" then obj [] else obj [("listChanged",.bool false)]
-  obj <| (["tools","prompts","resources","completions"] ++ (if legacy then [] else ["tasks"])).filterMap
-    fun k => if present k then some (k,if k == "tasks" then get caps k else flags k) else none
+/-- Combine the supported capability flags from all upstreams. The legacy
+initialization response disables downstream subscription support. -/
+private def summary (caps : List Json) (legacy : Bool) :=
+  let enabled := fun k flag => !legacy && caps.any (fun c => get (get c k) flag == .bool true)
+  let flags := fun k => obj ([("listChanged",Json.bool (enabled k "listChanged"))] ++
+    if k == "resources" then [("subscribe",.bool (enabled k "subscribe"))] else [])
+  let keys := ["tools","prompts","resources","completions"] ++
+    if legacy then [] else ["tasks","subscriptions"]
+  obj <| keys.filterMap fun k => do
+    let first ← caps.find? (fun c => (get c k).getObj?.isOk)
+    return (k,if ["tools","prompts","resources"].contains k then flags k else get first k)
 
 private def parallel (ctx : Context) (work : UpstreamId → Rpc α) : IO (List (UpstreamId × Except TransportError α)) := do
   let jobs ← ctx.upstreams.mapM (fun u => do return (u, ← IO.asTask (work u).run))
@@ -23,22 +28,25 @@ private def discover (d : Driver) (ctx : Context) (c : Call) : IO Reply := do
     let result := get j "result"
     unless (get result "capabilities").getObj?.isOk do throw .invalidReply
     return result
-  let mut caps := obj []
+  let mut caps := []
+  let mut hint : Hint := ⟨18446744073709551615,true⟩
   let mut failed := []
   let mut notes := []
   for (u,j) in replies do
     match j with
     | .ok result =>
-      for (k,v) in entries (get result "capabilities") do caps := put caps k v
+      caps := get result "capabilities" :: caps
+      hint := hint.meet (Hint.read result)
       unless (str result "instructions").isEmpty do notes := (u.text ++ ": " ++ str result "instructions") :: notes
     | .error _ => failed := u.text :: failed
   if failed.length == replies.length then return err c.id (-32002) "Discovery failed" 502
+  if !failed.isEmpty then hint := ⟨0,false⟩
   let init := c.method == "initialize"
-  let base := obj [("capabilities",summary caps (c.version != current))]
+  let base := obj [("capabilities",summary caps.reverse (c.version != current))]
   let base := if notes.isEmpty then base else put base "instructions" (.str (String.intercalate "\n" notes.reverse))
   let versions := current :: (if ctx.allowLegacy then legacyVersions else [])
   let out := if init then put (put base "serverInfo" info) "protocolVersion" (.str c.version)
-    else Hint.apply ⟨0,false⟩ <| put (put (put base "supportedVersions" (toJson versions))
+    else hint.apply <| put (put (put base "supportedVersions" (toJson versions))
       "_meta" (obj [("io.modelcontextprotocol/serverInfo",info)])) "resultType" (.str "complete")
   return json (rpc c.id "result" (metadata out failed.reverse))
 
