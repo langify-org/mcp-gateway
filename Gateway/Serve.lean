@@ -52,13 +52,15 @@ def route (app : App) (isAdmin : Bool) (req : Input) : IO Answer := do
 open Std Async Http
 
 private def render (answer : Answer) : Async (Response Body.Any) := do
+  let utc := Std.Time.DateTime.ofTimestamp (← Std.Time.Timestamp.now) .UTC
+  let dated := Response.ok.header! "date" utc.toRFC822String
   let .fixed r := answer | do
     let .stream pump := answer | throw (IO.userError "missing stream")
-    let b := Response.ok.header! "content-type" "text/event-stream"
+    let b := dated.header! "content-type" "text/event-stream"
       |>.header! "cache-control" "no-store" |>.header! "x-accel-buffering" "no"
     return b.body (Body.Any.ofBody (← Body.stream pump))
   let status := (Status.ofCode none r.status.toUInt16).getD .internalServerError
-  let mut b := Response.ok.status status
+  let mut b := dated.status status
   for (k,v) in r.headers ++ [("cache-control","no-store"),("x-content-type-options","nosniff"),
       ("referrer-policy","no-referrer"),("content-security-policy","default-src 'none'; frame-ancestors 'none'; form-action 'self'")] do
     let some next := b.header? k v | throw (IO.userError "invalid header")
@@ -93,9 +95,9 @@ def serve (rt : Runtime) : IO Unit := do
   let cfg := rt.config
   Async.block do
     let _admin ← Server.serve cfg.uiAddr (Listener.mk app true)
-      {maxConnections := cfg.maxUi, maxBodySize := cfg.maxBody}
+      {generateDate := false,maxConnections := cfg.maxUi, maxBodySize := cfg.maxBody}
     let publicServer ← Server.serve cfg.mcpAddr (Listener.mk app false)
-      {maxConnections := cfg.maxMcp, maxBodySize := cfg.maxBody}
+      {generateDate := false,maxConnections := cfg.maxMcp, maxBodySize := cfg.maxBody}
     IO.println s!"MCP {cfg.mcp.url}   Admin {cfg.ui.url}"
     publicServer.waitShutdown
 

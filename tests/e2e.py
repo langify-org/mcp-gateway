@@ -70,8 +70,18 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_GET(self):
+        assert self.path == "/.well-known/oauth-authorization-server"
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        self.reply({"issuer": base, "authorization_endpoint": base + "/authorize",
+                    "registration_endpoint": base + "/register", "token_endpoint": base + "/token"})
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/register":
+            assert json.loads(body)["token_endpoint_auth_method"] == "none"
+            self.reply({"client_id": "registered"}, 201)
+            return
         if self.path == "/token":
             fields = url.parse_qs(body.decode())
             self.auth_requests.append(fields)
@@ -83,6 +93,20 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         params = j.get("params", {})
         auth = self.headers.get("Authorization")
         self.seen.append((self.path, method, params, auth, self.headers.get("Mcp-Name")))
+        if self.path == "/old":
+            if method == "server/discover":
+                self.reply({"jsonrpc": "2.0", "id": j["id"], "error": {"code": -32601, "message": "legacy"}})
+                return
+            if method == "initialize":
+                self.reply({"jsonrpc": "2.0", "id": j["id"], "result": {
+                    "protocolVersion": "2025-11-25", "capabilities": {"tools": {}}}},
+                    headers={"Mcp-Session-Id": "test-session"})
+                return
+            assert self.headers.get("Mcp-Session-Id") == "test-session"
+            if method == "notifications/initialized":
+                self.reply({}, 202)
+                return
+            assert self.headers.get("Mcp-Method") is None and "_meta" not in params
         if method == "subscriptions/listen":
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -110,6 +134,8 @@ class Upstream(http.server.BaseHTTPRequestHandler):
                 result["nextCursor"] = "2"
         elif method == "resources/list":
             result = {"resources": [{"uri": "doc://a/b", "name": "doc"}]}
+        elif method == "tools/call" and params.get("name") == "ask":
+            result = {"resultType": "input_required", "ttlMs": 10, "cacheScope": "public"}
         elif method == "tools/call" and params.get("name") == "start":
             result = {"resultType": "task", "taskId": "work"}
         elif method == "tasks/list":
@@ -131,10 +157,11 @@ def running(work, base, exe=BIN):
             try:
                 request(base, "/healthz")
                 break
-            except OSError:
+            except OSError as err:
+                last_error = err
                 time.sleep(0.04)
         else:
-            raise AssertionError("listener timeout")
+            raise AssertionError((base, "listener timeout", repr(last_error)))
         yield
     finally:
         p.terminate()
@@ -277,6 +304,43 @@ def check_token(token, master):
     assert tag == "mg_at_v2" and mac == b64(hmac.digest(key, (tag + "." + payload).encode(), "sha256"))
 
 
+def legacy_and_dcr(work, cfg, upstream, mcp, ui, keys, token):
+    original = cfg.read_text()
+    extra = f"""
+[credentials.dynamic]
+type = "oauth_dcr"
+auth_server = "http://127.0.0.1:{upstream}"
+
+[upstreams.old]
+url = "http://127.0.0.1:{upstream}/old"
+credential = "dynamic"
+protocol = "auto"
+"""
+    cfg.write_text(original.replace('["local","other"]', '["local","other","old"]') + extra)
+    with running(work, mcp):
+        op = admin_session(ui, keys)
+        h, _ = request(ui, "/auth/start/dynamic", 303, headers=op, form={})
+        q = url.parse_qs(url.urlsplit(h["location"]).query)
+        assert q["client_id"] == ["registered"]
+        request(ui, "/auth/callback/dynamic?code=demo&state=" + q["state"][0], 303, headers=op)
+        args = {"name": "old__echo__nested"}
+        assert rpc(mcp, token, "tools/call", args)["result"]["content"][0]["text"] == "/old"
+        headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json",
+                   "Accept": "application/json, text/event-stream"}
+        initialize = {"method": "initialize", "jsonrpc": "2.0", "id": 4,
+                      "params": {"protocolVersion": "2025-11-25", "capabilities": {}}}
+        h, body = request(mcp, "/mcp", headers=headers, body=json.dumps(initialize))
+        assert "Mcp-Session-Id" not in h
+        assert json.loads(body)["result"]["protocolVersion"] == "2025-11-25"
+        headers["Mcp-Protocol-Version"] = "2025-11-25"
+        call = {"method": "tools/call", "jsonrpc": "2.0", "id": 5, "params": args}
+        _, body = request(mcp, "/mcp", headers=headers, body=json.dumps(call))
+        assert json.loads(body)["result"]["content"][0]["text"] == "/old"
+        request(ui, "/auth/revoke/dynamic", 303, headers=op, form={})
+        rpc(mcp, token, "tools/call", args, 502)
+    cfg.write_text(original)
+
+
 def exercise(work, upstream):
     mcp, ui, keys = setup(work, upstream)
     with running(work, mcp):
@@ -305,6 +369,8 @@ def exercise(work, upstream):
         assert result["content"][1]["uri"] == "x-mcpgw:other/doc://a/b"
         path, _, p, auth, name = Upstream.seen[-1]
         assert (path, name, p["name"], auth) == ("/other", "echo__nested", "echo__nested", "Bearer access-upstream")
+        transient = rpc(mcp, token, "tools/call", {"name": "local__ask"})["result"]
+        assert "ttlMs" not in transient and "cacheScope" not in transient
         subscription(mcp, token)
         before = len(Upstream.seen)
         rpc(mcp, token, "tools/call", args, 400, extra={"Mcp-Name": "local__tail"})
@@ -329,6 +395,7 @@ def exercise(work, upstream):
     with running(work, mcp):
         rpc(mcp, token, "tools/call", args)
     cfg = work / "config.toml"
+    legacy_and_dcr(work, cfg, upstream, mcp, ui, keys, token)
     cfg.write_text(cfg.read_text().replace("[clients.demo]", "[clients.demo]\nrevocation_epoch = 1"))
     with running(work, mcp):
         rpc(mcp, token, "ping", status=401)
