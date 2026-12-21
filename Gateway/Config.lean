@@ -3,7 +3,7 @@ import Gateway.Auth.Login
 import Gateway.Vault.Spec
 
 namespace Gateway
-open Lean Weblib
+open Lean Transport
 
 structure Endpoint where
   resource : Auth.Resource

@@ -1,8 +1,8 @@
 import Gateway.Core
-import Weblib.Http
+import Gateway.Transport.Http
 
 namespace Gateway.Vault
-open Weblib Lean
+open Transport Lean
 
 structure OAuth where
   client : String

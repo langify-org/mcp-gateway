@@ -20,11 +20,13 @@ nix flake check -L
 nix run . -- check --offline -c examples/local.toml
 ```
 
-For development, use the pinned Lean 4.35 toolchain in the shell.
+The Nix shell and package use the same [Lean toolchain](lean-toolchain) as the
+[pinned Weblib dependency](lake-manifest.json). When switching from an older
+Lean version, run `lake clean` once inside the new shell before building.
 
 ```sh
 nix develop
-lake build Weblib Gateway mcp-gateway
+lake build Gateway mcp-gateway
 lake env lean tests/Proofs.lean
 python3 tests/e2e.py
 ```
@@ -75,13 +77,16 @@ done
 | Where does the outbound token come from? | [lease and send](Gateway/Vault/OAuth.lean) → [sealed storage](Gateway/Vault/Storage.lean) |
 | How do updates survive a disconnect? | [subscription contract](Gateway/Mux/Subscription.lean) → [recovery](Gateway/Mux/Recovery.lean) |
 
-[jsonrpc](https://github.com/langify-org/jsonrpc) supplies the single-message codec.
-[Protocol](Gateway/Mux/Protocol.lean) restricts MCP calls to named parameters and
-string or integer IDs. An omitted ID signals a notification. An explicit null ID is rejected.
-`requestBody_roundtrip` and `response_roundtrip` cover the generated Lean JSON values.
-[The HTTP tests](tests/e2e.py) exercise ID translation and malformed upstream replies.
+[Weblib](https://github.com/langify-org/weblib) supplies the JSON-RPC types, codec and proofs.
+[Protocol](Gateway/Mux/Protocol.lean) imports `JsonRpcLean.Codec.Laws` for single messages.
+The gateway requires named parameters when supplied. An omitted ID signals a notification.
+A request ID must be a string or a number with zero decimal scale. Explicit null is rejected.
 
-[Weblib](Weblib.lean) contains the reusable HTTP, event-stream and native interfaces.
+`requestBody_roundtrip` and `response_roundtrip` cover the generated Lean JSON values.
+`notification_spec` proves that the gateway's notification constructor satisfies Weblib's
+definition. [The HTTP tests](tests/e2e.py) exercise ID translation and malformed upstream replies.
+
+[Gateway.Transport](Gateway/Transport) contains the local HTTP, event-stream and native interfaces.
 [Gateway.Core](Gateway/Core.lean) supplies domain identifiers. Auth, Mux and Vault depend
 on these foundations independently. [Runtime](Gateway/Runtime.lean) and
 [Web](Gateway/Web) connect them. [native.c](native.c) binds libsodium, libcurl and Linux

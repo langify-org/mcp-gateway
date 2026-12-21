@@ -1,7 +1,7 @@
 import Gateway.Auth.Grant
 
 namespace Gateway.Auth
-open Weblib Lean
+open Transport Lean
 
 structure Server where
   issuer : String

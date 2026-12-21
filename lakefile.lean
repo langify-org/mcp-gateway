@@ -4,9 +4,8 @@ open Lake DSL
 package gateway where
   moreLinkArgs := #["-lLake", "-lsodium", "-lcurl"]
 
-require jsonrpc from git "https://github.com/langify-org/jsonrpc.git" @ "a611751f8384b7497469e3a23697445174fc0581"
+require weblib from git "https://github.com/langify-org/weblib.git" @ "56ec5c8d71d43a81af54e28ede3118b47c7ff93f"
 
-lean_lib Weblib
 lean_lib Gateway
 
 input_file native where path := "native.c"

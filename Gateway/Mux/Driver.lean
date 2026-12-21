@@ -1,7 +1,7 @@
 import Gateway.Mux.Protocol
 
 namespace Gateway.Mux
-open Weblib Lean
+open Transport Lean
 
 structure Port where
   idleTimeout : UpstreamId → Nat
@@ -74,7 +74,7 @@ private def initializeLegacy (d : Driver) (u : UpstreamId) (ctx : Context) (time
   let session := r.headers.filter (·.1 == "mcp-session-id")
   if session.length > 1 then throw .invalidReply
   let headers := ("Mcp-Protocol-Version",version)::session
-  let ack ← send d u headers (JsonRpc.Message.notification {method := "notifications/initialized"}).encode
+  let ack ← send d u headers (JsonRpc.Request.notification {method := "notifications/initialized"}).encode
   unless ack.status ≥ 200 && ack.status < 300 do throw .invalidReply
   return ⟨u,ctx.gid,min ctx.expires (time+900),version,field session "mcp-session-id",result⟩
 

@@ -2,7 +2,7 @@ import Gateway.Vault.Http
 import Gateway.Vault.Storage
 
 namespace Gateway.Vault
-open Weblib Lean
+open Transport Lean
 
 structure Provider where
   id : CredentialId

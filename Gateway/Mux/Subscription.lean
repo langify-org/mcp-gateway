@@ -1,8 +1,8 @@
-import Weblib.EventStream
+import Gateway.Transport.EventStream
 import Gateway.Mux.Driver
 
 namespace Gateway.Mux
-open Weblib Lean
+open Transport Lean
 
 def subscriptionKey := "io.modelcontextprotocol/subscriptionId"
 private def ack := "notifications/subscriptions/acknowledged"

@@ -1,25 +1,64 @@
 {
   description = "Lean 4 MCP gateway";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+  inputs.lean-nixpkgs.url = "github:NixOS/nixpkgs/67d0f2afb9ccc6780bb52a4c80872775477becc7";
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      lean-nixpkgs,
+    }:
     let
       each = nixpkgs.lib.genAttrs [
         "x86_64-linux"
         "aarch64-linux"
       ];
+      toolchain = nixpkgs.lib.strings.trim (builtins.readFile ./lean-toolchain);
+      leanFor =
+        system:
+        let
+          lean = lean-nixpkgs.legacyPackages.${system}.lean4;
+          actual = "leanprover/lean4:v${lean.version}";
+        in
+        assert nixpkgs.lib.assertMsg (
+          actual == toolchain
+        ) "lean-nixpkgs provides ${actual}, but lean-toolchain requires ${toolchain}";
+        lean;
+
       build =
         pkgs:
         let
           manifest = builtins.fromJSON (builtins.readFile ./lake-manifest.json);
-          rpc = builtins.head (builtins.filter (p: p.name == "jsonrpc") manifest.packages);
-          jsonrpc = pkgs.fetchzip {
-            url = "https://codeload.github.com/langify-org/jsonrpc/tar.gz/${rpc.rev}";
-            extension = "tar.gz";
-            sha256 = "1asshnkams0l40mi4qvja4dvijmxw8fa9wa9d3km4v8x10cbsvzz";
+          weblib = builtins.head manifest.packages;
+          source = pkgs.fetchFromGitHub {
+            owner = "langify-org";
+            repo = "weblib";
+            name = "weblib-${weblib.rev}";
+            inherit (weblib) rev;
+            hash = "sha256-K3f2X17rxaMyDldM832Pnc8RKrBgK+1vBZ2LX+GzAk8=";
           };
+          overrides = pkgs.writeText "package-overrides.json" (
+            builtins.toJSON {
+              inherit (manifest) version;
+              packages = [
+                {
+                  inherit (weblib) name inherited configFile;
+                  type = "path";
+                  dir = ".lake/packages/weblib";
+                }
+              ];
+            }
+          );
         in
+        assert nixpkgs.lib.assertMsg (
+          builtins.length manifest.packages == 1
+          && weblib.name == "weblib"
+          && weblib.type == "git"
+          && weblib.rev == weblib.inputRev
+          && builtins.match "[0-9a-f]{40}" weblib.rev != null
+          && weblib.url == "https://github.com/langify-org/weblib.git"
+        ) "Review the Lake dependencies and their Nix sources together";
         pkgs.stdenv.mkDerivation {
           pname = "mcp-gateway";
           version = "0.1.0-lean";
@@ -28,8 +67,7 @@
             fileset = nixpkgs.lib.fileset.unions [
               ./Gateway
               ./Gateway.lean
-              ./Weblib
-              ./Weblib.lean
+              ./LICENSE
               ./Main.lean
               ./native.c
               ./lakefile.lean
@@ -40,7 +78,7 @@
             ];
           };
           nativeBuildInputs = [
-            pkgs.lean4
+            (leanFor pkgs.stdenv.hostPlatform.system)
             pkgs.python3
           ];
           buildInputs = [
@@ -51,19 +89,22 @@
             export HOME=$TMPDIR
             export LEAN_NUM_THREADS=$NIX_BUILD_CORES
             mkdir -p .lake/packages
-            cp -R ${jsonrpc} .lake/packages/jsonrpc
-            chmod -R u+w .lake/packages/jsonrpc
-            # Resolve the pinned source locally inside the networkless build.
-            sed -i 's|^require jsonrpc from git .*|require jsonrpc from ".lake/packages/jsonrpc"|' lakefile.lean
-            lake update jsonrpc
-            lake build Weblib Gateway mcp-gateway
+            # Keep Lake's Git pin intact while building from the verified local copy.
+            cp -R ${source} .lake/packages/weblib
+            chmod -R u+w .lake/packages/weblib
+            cp ${overrides} .lake/package-overrides.json
+            lake build Gateway mcp-gateway
           '';
           doCheck = true;
           checkPhase = ''
             lake env lean tests/Proofs.lean
             python3 tests/e2e.py
           '';
-          installPhase = "install -Dm755 .lake/build/bin/mcp-gateway $out/bin/mcp-gateway";
+          installPhase = ''
+            install -Dm755 .lake/build/bin/mcp-gateway "$out/bin/mcp-gateway"
+            install -Dm644 LICENSE "$out/share/doc/mcp-gateway/LICENSE"
+            install -Dm644 -t "$out/share/doc/mcp-gateway/weblib" ${source}/LICENSE ${source}/THIRD_PARTY_NOTICES.md
+          '';
           meta.mainProgram = "mcp-gateway";
         };
     in
@@ -84,7 +125,7 @@
         {
           default = pkgs.mkShell {
             packages = with pkgs; [
-              lean4
+              (leanFor system)
               libsodium
               curl.dev
               pkg-config

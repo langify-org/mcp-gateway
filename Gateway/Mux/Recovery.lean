@@ -1,7 +1,7 @@
 import Gateway.Mux.Subscription
 
 namespace Gateway.Mux
-open Lean Weblib
+open Lean Transport
 
 /-- A stable connection earns a fresh burst budget, never a fresh lifetime budget. -/
 structure Budget where

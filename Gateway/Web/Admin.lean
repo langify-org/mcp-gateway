@@ -1,7 +1,7 @@
 import Gateway.Web.Browser
 
 namespace Gateway.Web
-open Weblib Lean
+open Transport Lean
 
 private def adminSession (rt : Runtime) (req : Input) :=
   req.cookie (cookieName rt.config.ui "admin")

@@ -1,7 +1,7 @@
 import Std.Http
 import Lean.Data.Json
 
-namespace Weblib
+namespace Gateway.Transport
 open Lean Std.Http
 
 abbrev Fields := List (String × String)
@@ -120,4 +120,4 @@ def put (j : Json) (key : String) (v : Json) :=
   (if j.getObj?.isOk then j else obj []).setObjVal! key v
 def remove (j : Json) (key : String) := obj ((entries j).filter (·.1 != key))
 
-end Weblib
+end Gateway.Transport

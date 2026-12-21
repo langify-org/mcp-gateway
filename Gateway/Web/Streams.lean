@@ -3,7 +3,7 @@ import Gateway.Mux.Dispatch
 import Gateway.Web.Admin
 
 namespace Gateway.Web
-open Std Async Http Weblib Lean
+open Std Async Http Transport Lean
 
 inductive Answer where
   | fixed (r : Reply)

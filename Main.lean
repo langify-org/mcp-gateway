@@ -12,7 +12,7 @@ def main (args : List String) : IO UInt32 := do
       | [] => do pure ((← IO.getEnv "MCP_GATEWAY_CONFIG").getD "")
       | _ => throw (IO.userError usage)
     unless (action == "check" || (action == "serve" && !offline)) && !filename.isEmpty do throw (IO.userError usage)
-    Weblib.initializeRuntime
+    Gateway.Transport.initializeRuntime
     let config ← Gateway.Config.read filename
     if action == "serve" then
       Gateway.Web.serve (← Gateway.load config true)

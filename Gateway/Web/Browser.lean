@@ -1,7 +1,7 @@
 import Gateway.Runtime
 
 namespace Gateway.Web
-open Weblib Lean
+open Transport Lean
 
 structure Input where
   method : String

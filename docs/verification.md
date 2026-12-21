@@ -14,6 +14,9 @@ each named theorem and rejects any outside `propext`, `Quot.sound` and
 
 | Declaration | Guarantee | Where it is used |
 | --- | --- | --- |
+| [Mux.requestBody_roundtrip](../Gateway/Mux/Protocol.lean) | Weblib decodes the generated JSON value to the same ID and the call constructed by `namedCall`. | Upstream requests |
+| [Mux.response_roundtrip](../Gateway/Mux/Protocol.lean) | Weblib recovers the encoded response ID and outcome. | Downstream JSON replies |
+| [Mux.notification_spec](../Gateway/Mux/Protocol.lean) | The JSON value from `notification` satisfies `JsonRpc.Spec.notification`, including the absence of an ID. | Subscription invalidations before metadata changes |
 | [Mux.roundtrip](../Gateway/Mux/Namespace.lean) | For each space and well-formed target, resolving its qualified representation recovers exactly that target. | List responses and dispatch |
 | [Mux.injective](../Gateway/Mux/Namespace.lean) | Within one space, equal qualified strings imply equal targets. | Names and resource URIs |
 | [Auth.Grant.uniqueResource](../Gateway/Auth/Grant.lean) | Any two grants for the same key ring, token kind and wire string agree on endpoint identity and URL. | [mcp](../Gateway/Serve.lean) passes an access grant indexed by the configured keys to [runCall](../Gateway/Web/Streams.lean). |
@@ -28,15 +31,36 @@ For instance, the grant theorem relies on the deterministic result of
 The task theorem concerns the lookup predicate. It leaves the provenance,
 insertion and concurrent maintenance of the table as further obligations.
 
+## JSON-RPC boundary
+
+The [Lake lock](../lake-manifest.json) selects Weblib. Its
+[codec laws](https://github.com/langify-org/weblib/blob/56ec5c8d71d43a81af54e28ede3118b47c7ff93f/Impl/JsonRpcLean/Codec/Laws.lean)
+apply to `Lean.Json` values. Parsing bytes, printing text and changing IDs between
+clients and upstreams are outside the round-trip proofs.
+
+The gateway keeps its existing numeric checks after JSON parsing. For example,
+Weblib can decode `-32602.0` as an integer error code. The gateway requires a
+zero decimal scale for error codes and numeric request IDs. The
+[HTTP tests](../tests/e2e.py) check that an upstream code of `-32602.0` yields
+HTTP 502 while `-32602` passes through, including an explicit null error payload.
+
 ## Reproduce the checks
 
 ```sh
 nix flake check -L
 nix develop
-lake build Weblib Gateway mcp-gateway
+lake build Gateway mcp-gateway
 lake env lean tests/Proofs.lean
 python3 tests/e2e.py
 ```
+
+[CI](../.github/workflows/lean.yml) checks the Lake lock and runs the flake checks
+for pull requests targeting `lean` and pushes to that branch. To update Weblib,
+pin a full commit in [lakefile.lean](../lakefile.lean), run
+`lake --keep-toolchain update weblib` in the development shell, and update the
+unpacked source hash in [flake.nix](../flake.nix). The Nix build uses a local
+Lake override for that source. The installed package includes the gateway license
+and Weblib's license and notices under `share/doc/mcp-gateway`.
 
 To include the reference executable, run the following from a checkout
 with the Rust history available. Both binaries use a temporary vault.
@@ -79,7 +103,7 @@ parsers, the clock, the host filesystem, process isolation and the C ABI.
 The native code in [native.c](../native.c) binds libsodium for entropy, encodings,
 SHA-256, HMAC, HKDF, constant-time comparison and XChaCha20-Poly1305, libcurl for
 outbound HTTP/TLS, and Linux file APIs for locking and atomic replacement.
-Review the native bindings alongside [Weblib.System](../Weblib/System.lean).
+Review the native bindings alongside [Gateway.Transport.System](../Gateway/Transport/System.lean).
 The service trusts the configured upstreams, the configured OAuth issuer and its
 discovery document, the operator, and any reverse proxy in front of the listeners.
 
