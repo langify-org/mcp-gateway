@@ -1,4 +1,4 @@
-import Gateway.Mux.Subscription
+import Gateway.Mux.Recovery
 import Gateway.Mux.Dispatch
 import Gateway.Web.Admin
 
@@ -65,43 +65,49 @@ private def emit (app : App) (out : Body.Stream) (line : String) : Async Unit :=
 
 private def event (app : App) (out : Body.Stream) (j : Json) := emit app out ("data: " ++ j.compress ++ "\n\n")
 
-private def pump (app : App) (job : Job) (ctx : Mux.Context) (feeds : List Mux.Feed) (out : Body.Stream) :
+private def pump (app : App) (job : Job) (ctx : Mux.Context) (call : Mux.Call)
+    (feeds : List Mux.Feed) (out : Body.Stream) :
     Async Unit := do
   try
     let start ← IO.monoMsNow
     let mut last := start
-    let mut active := feeds
-    let mut sent := false
+    let mut initial := feeds
     let mut buffer := #[]
-    while true do
+    while initial.any (·.honored.isNone) && (← IO.monoMsNow) - start < 10000 do
       if ← out.isClosed then return ()
-      let ms ← IO.monoMsNow
       if (← now) ≥ ctx.expires || (← stopped app job) then break
       let mut next := []
-      for f in active do
-        if f.ended then
-          if !sent then next := f :: next
-          continue
-        if sent == false && f.honored.isSome then
-          next := f :: next
-          continue
-        let (f,events) ← f.step
-        if !f.ended || (!sent && f.honored.isSome) then next := f :: next
-        buffer := buffer ++ events
-      active := next.reverse
-      if !sent && (ms - start > 10000 || active.all (·.honored.isSome)) then
-        active := active.filter (·.honored.isSome)
-        event app out (Mux.acknowledge job.id active)
-        sent := true
-      if sent then
-        for msg in buffer do event app out (Mux.stamp job.id msg)
-        buffer := #[]
-        if active.isEmpty then break
-        if ms - last ≥ 15000 then
-          emit app out ": keepalive\n\n"
-          last := ms
+      for f in initial do
+        if f.honored.isSome then next := f :: next
+        else
+          try
+            let (f,events) ← f.step
+            if !f.ended || f.honored.isSome then next := f :: next
+            buffer := buffer ++ events
+          catch _ => pure ()
+      initial := next.reverse
       sleep 15
-    if !sent then event app out (Mux.acknowledge job.id [])
+    event app out (Mux.acknowledge job.id initial)
+    let mut channels := initial.filterMap (Mux.Channel.establish start)
+    for msg in buffer do event app out (Mux.stamp job.id msg)
+    while !channels.isEmpty do
+      if ← out.isClosed then return ()
+      if (← now) ≥ ctx.expires || (← stopped app job) then break
+      let ms ← IO.monoMsNow
+      let mut next := []
+      for channel in channels do
+        let (live,events) ← channel.advance app.mux ctx call ms
+        let some ongoing := live | do
+          event app out (Mux.rpc job.id "error" (obj [
+            ("code",toJson (-32603 : Int)), ("message",.str "Subscription recovery failed")]))
+          return ()
+        next := ongoing :: next
+        for msg in events do event app out (Mux.stamp job.id msg)
+      channels := next.reverse
+      if ms - last ≥ 15000 then
+        emit app out ": keepalive\\n\\n"
+        last := ms
+      sleep 15
     event app out (Mux.complete job.id)
   finally
     release app job
@@ -128,7 +134,7 @@ def runCall (app : App) (ep : Endpoint) {c : Auth.Client String} {time : Nat} {w
       for (u,topics) in plan do
         try feeds := (← Mux.subscribe app.mux ctx call u topics) :: feeds
         catch _ => pure ()
-      return .stream (pump app job ctx feeds.reverse)
+      return .stream (pump app job ctx call feeds.reverse)
     catch e =>
       release app job
       throw e

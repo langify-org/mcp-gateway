@@ -131,7 +131,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
                 time.sleep(.025)
                 self.wfile.write(raw[-4:] + b"\n\n")
             self.wfile.flush()
-            time.sleep(.6)
+            time.sleep(.1)
             return
         if method == "server/discover":
             result = {"capabilities": {"tools": {}, "resources": {}}}
@@ -315,6 +315,11 @@ def subscription(mcp, token):
         assert ack["params"]["notifications"] == args["notifications"]
         update = frame()
         assert update["params"]["uri"] == target and update["params"]["detail"] == "通知"
+        # After the upstream drops, the next frame is an invalidation, never a second ack.
+        recovery = frame()
+        assert recovery["method"] == "notifications/resources/updated"
+        assert recovery["params"]["uri"] == target and "detail" not in recovery["params"]
+        assert frame()["params"]["detail"] == "通知"
         headers["Mcp-Method"] = "notifications/cancelled"
         notification = {"jsonrpc": "2.0", "method": "notifications/cancelled",
                         "params": {"_meta": META, "requestId": 88}}
