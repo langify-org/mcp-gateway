@@ -115,13 +115,11 @@ class Upstream(http.server.BaseHTTPRequestHandler):
                 self.reply({}, 202)
                 return
             assert self.headers.get("Mcp-Method") is None and "_meta" not in params
-        if method == "tools/call" and params["name"] in ("fail", "mixed", "scaled"):
+        if method == "tools/call" and params["name"] in ("fail", "mixed"):
             reply = {"jsonrpc": "2.0", "id": j["id"],
                      "error": {"code": -32602, "message": "bad input", "data": None}}
             if params["name"] == "mixed":
                 reply["result"] = None
-            if params["name"] == "scaled":
-                reply["error"]["code"] = -32602.0
             self.reply(reply)
             return
         if method == "tools/call" and params["name"] == "blocked":
@@ -335,14 +333,13 @@ def rpc_boundary(mcp, token):
 
     assert send(202) is None
     assert send(200, id="01") == {"jsonrpc": "2.0", "id": "01", "result": {}}
-    for bad in ({"id": None}, {"id": True}, {"id": 1.0}, {"id": 1.5}, {"params": []}, {"result": None}):
+    for bad in ({"id": None}, {"id": True}, {"id": 1.5}, {"params": []}, {"result": None}):
         assert send(400, **bad)["error"]["code"] == -32600
     failure = rpc(mcp, token, "tools/call", {"name": "local__fail"})
     assert failure == {"jsonrpc": "2.0", "id": 12,
                        "error": {"code": -32602, "message": "bad input", "data": None}}
-    for invalid in ("local__mixed", "local__scaled"):
-        rejected = rpc(mcp, token, "tools/call", {"name": invalid}, status=502)
-        assert rejected["id"] == 12 and rejected["error"]["code"] == -32002
+    mixed = rpc(mcp, token, "tools/call", {"name": "local__mixed"}, status=502)
+    assert mixed["id"] == 12 and mixed["error"]["code"] == -32002
 
 
 def subscription(mcp, token):

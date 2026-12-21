@@ -38,12 +38,6 @@ The [Lake lock](../lake-manifest.json) selects Weblib. Its
 apply to `Lean.Json` values. Parsing bytes, printing text and changing IDs between
 clients and upstreams are outside the round-trip proofs.
 
-The gateway keeps its existing numeric checks after JSON parsing. For example,
-Weblib can decode `-32602.0` as an integer error code. The gateway requires a
-zero decimal scale for error codes and numeric request IDs. The
-[HTTP tests](../tests/e2e.py) check that an upstream code of `-32602.0` yields
-HTTP 502 while `-32602` passes through, including an explicit null error payload.
-
 ## Reproduce the checks
 
 ```sh

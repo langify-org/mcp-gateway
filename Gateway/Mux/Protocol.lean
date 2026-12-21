@@ -54,9 +54,6 @@ def decodeMessage (j : Json) : Option (Option JsonRpc.RequestId × String × Jso
 
 def decodeOutcome (j : Json) : Option JsonRpc.Outcome := do
   guard (JsonRpc.member? j "method").isNone
-  -- Keep the gateway's zero-scale rule. Weblib also accepts codes such as -32602.0.
-  if let some e := JsonRpc.member? j "error" then
-    guard (get e "code" matches .num ⟨_, 0⟩)
   let r ← JsonRpc.Response.decode j
   if let .success result := r.outcome then guard result.getObj?.isOk
   return r.outcome
