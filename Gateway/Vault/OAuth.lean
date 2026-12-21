@@ -157,8 +157,12 @@ private def lease (rt : Runtime π) (p : Provider) (rejected : Option String) : 
     set (← commit rt.storage s p.id updated)
     return str (get updated "grant") "access_token"
 
-def send (rt : Runtime π) (u : Upstream) (method : String) (headers : Fields) (body : String) (cancelled : IO Bool) : IO Reply := do
-  let run := fun extra => request u.url method (extra ++ headers ++ u.headers) body u.timeout u.connectTimeout u.headerTimeout cancelled
+def send (rt : Runtime π) (u : Upstream) (method : String) (headers : Fields) (body : String) (cancelled : IO Bool)
+    (observer : IO Observer) : IO Reply := do
+  let run := fun extra => do
+    if ← cancelled then throw (IO.userError "request cancelled")
+    request u.url method (extra ++ headers ++ u.headers) body u.timeout
+      u.connectTimeout u.headerTimeout cancelled (← observer)
   let some id := u.credential | return ← run []
   if let some fixed := rt.fixed.lookup id then return ← run [fixed]
   let some p := rt.providers.find? (·.id == id) | throw (IO.userError "no credential")

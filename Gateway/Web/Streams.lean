@@ -21,7 +21,10 @@ structure App where
   mux : Mux.Driver
   jobs : Std.Mutex (List Job)
 
-private def portFor (rt : Runtime) (cancelled : IO Bool) : Mux.Port := Id.run do
+private abbrev Observe := UpstreamId → String → IO Observer
+
+private def portFor (rt : Runtime) (cancelled : IO Bool)
+    (observe : Observe := fun _ _ => pure (fun _ => pure false)) : Mux.Port := Id.run do
   let upstream := fun id => rt.config.upstreams.find? (·.id == id)
   return {
     idleTimeout := fun id => ((upstream id).map (·.idleTimeout)).getD 300
@@ -31,7 +34,7 @@ private def portFor (rt : Runtime) (cancelled : IO Bool) : Mux.Port := Id.run do
       Vault.subscribe rt.vault u fields body ttl
     send := fun id verb fields body => do
       let some u := upstream id | return .error .denied
-      try return .ok (← Vault.send rt.vault u verb fields body cancelled)
+      try return .ok (← Vault.send rt.vault u verb fields body cancelled (observe id body))
       catch _ => return .error .unavailable }
 
 def App.create (rt : Runtime) : IO App := do
@@ -105,11 +108,61 @@ private def pump (app : App) (job : Job) (ctx : Mux.Context) (call : Mux.Call)
         for msg in events do event app out (Mux.stamp job.id msg)
       channels := next.reverse
       if ms - last ≥ 15000 then
-        emit app out ": keepalive\\n\\n"
+        emit app out ": keepalive\n\n"
         last := ms
       sleep 15
     event app out (Mux.complete job.id)
   finally
+    release app job
+
+private structure Progress where
+  first : IO.Promise Bool
+  pending : Std.Mutex (Array Json)
+
+/-- Stream only progress for the active request. The final response still travels
+through the same ID validation, namespace rewriting and task admission as JSON. -/
+private def Progress.observe (p : Progress) (call : Mux.Call) : Observe := fun _ body => do
+  let .ok j := Json.parse body | throw (IO.userError "invalid RPC")
+  if str j "method" != call.method then return fun _ => pure false
+  let id := get j "id"
+  let token := get (get call.params "_meta") "progressToken"
+  let state ← IO.mkRef ({} : EventStream)
+  return fun bytes => do
+    let (next,events) ← (← state.get).feed bytes
+    state.set next
+    for msg in events do
+      unless str msg "jsonrpc" == "2.0" do throw (IO.userError "invalid RPC frame")
+      if get msg "id" == id then return true
+      if !(get msg "id").isNull then throw (IO.userError "unexpected request on RPC stream")
+      if str msg "method" == "notifications/progress" && !token.isNull &&
+        get (get msg "params") "progressToken" == token then
+        p.pending.atomically do
+          let q ← getThe (Array Json)
+          if q.size ≥ 64 then throw (IO.userError "downstream too slow")
+          set (q.push msg)
+        p.first.resolve true
+    return false
+
+private def Progress.drain (p : Progress) (app : App) (job : Job)
+    (task : Task (Except IO.Error Reply)) (out : Body.Stream) : Async Unit := do
+  try
+    while true do
+      if ← out.isClosed then return ()
+      let done ← IO.hasFinished task
+      let updates ← p.pending.atomically do
+        let q ← getThe (Array Json)
+        set (#[] : Array Json)
+        return q
+      for j in updates do event app out j
+      if done then
+        match task.get with
+        | .ok r => emit app out ("data: " ++ r.body ++ "\n\n")
+        | .error _ => emit app out ("data: " ++ (Mux.err job.id (-32603) "Stream failed").body ++ "\n\n")
+        break
+      sleep 15
+  finally
+    app.jobs.atomically do
+      modify (List.map fun j => if j.sameRequest job then {j with cancelled := true} else j)
     release app job
 
 def runCall (app : App) (ep : Endpoint) {c : Auth.Client String} {time : Nat} {wire : String}
@@ -139,13 +192,22 @@ def runCall (app : App) (ep : Endpoint) {c : Auth.Client String} {time : Nat} {w
       release app job
       throw e
   unless ← reserve app ep job do return busy
+  let stop : IO Bool := do
+    if ← stopped app job then return true
+    return (← now) ≥ ctx.expires
+  let run := fun port => do
+    let reply ← Mux.handle {app.mux with port} ctx call
+    if ← stop then return Mux.err call.id (-32800) "Cancelled" 200
+    return reply
+  if (Mux.dispatch call).isSome then
+    let progress : Progress := ⟨← IO.Promise.new,← Std.Mutex.new #[]⟩
+    let task ← IO.asTask (do
+      try run (portFor app.rt stop (progress.observe call))
+      finally progress.first.resolve false)
+    if progress.first.result!.get then return .stream (progress.drain app job task)
+    release app job
+    return .fixed (← IO.ofExcept task.get)
   try
-    let stop : IO Bool := do
-      if ← stopped app job then return true
-      return (← now) ≥ ctx.expires
-    let driver := {app.mux with port := portFor app.rt stop}
-    let reply ← Mux.handle driver ctx call
-    if ← stopped app job then return .fixed (Mux.err call.id (-32800) "Cancelled" 200)
-    return .fixed reply
+    return .fixed (← run (portFor app.rt stop))
   finally release app job
 end Gateway.Web

@@ -40,8 +40,11 @@ def connect (url method headers body : String) (timeout connectTimeout : UInt32)
   let request ← Std.Mutex.new (← beginRequest url method headers body timeout connectTimeout)
   return fun ms => request.atomically do pollRequest (← getThe Transfer.type) ms
 
+abbrev Observer := ByteArray → IO Bool
+
 def exchange (url method headers body : String) (timeout : UInt32)
-    (connectTimeout := 10) (headerTimeout := 30) (cancelled : IO Bool := pure false) : IO ByteArray := do
+    (connectTimeout := 10) (headerTimeout := 30) (cancelled : IO Bool := pure false)
+    (observe : Observer := fun _ => pure false) : IO ByteArray := do
   let start ← IO.monoMsNow
   let read ← connect url method headers body timeout connectTimeout.toUInt32
   let mut eol := 0
@@ -52,6 +55,7 @@ def exchange (url method headers body : String) (timeout : UInt32)
     let some chunk ← read 100 | break
     if data.size + chunk.size > 8388608 then throw (IO.userError "response too large")
     data := data ++ chunk
+    if !chunk.isEmpty && (← observe chunk) then break
     if eol < 4 then
       for b in chunk do
         eol := if b == 13 then (if eol == 2 then 3 else 1)

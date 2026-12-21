@@ -26,9 +26,10 @@ def stream (url : String) (headers : Fields) (body : String) (timeout connectTim
   connect url "POST" hs body timeout.toUInt32 connectTimeout.toUInt32
 
 def request (url method : String) (headers : Fields := []) (body := "") (timeout := 30)
-    (connectTimeout := 10) (headerTimeout := 30) (cancelled : IO Bool := pure false) : IO Reply := do
+    (connectTimeout := 10) (headerTimeout := 30) (cancelled : IO Bool := pure false)
+    (observe : Observer := fun _ => pure false) : IO Reply := do
   let hs ← prepare url method headers timeout
-  let bytes ← exchange url method hs body timeout.toUInt32 connectTimeout headerTimeout cancelled
+  let bytes ← exchange url method hs body timeout.toUInt32 connectTimeout headerTimeout cancelled observe
   let some reply := String.fromUTF8? bytes >>= response | throw (IO.userError "invalid upstream HTTP response")
   return reply
 

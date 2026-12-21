@@ -59,6 +59,7 @@ def request(base, path, status=200, *, form=None, headers=None, body=None):
 class Upstream(http.server.BaseHTTPRequestHandler):
     seen = []
     auth_requests = []
+    continue_tool = threading.Event()
     entered = threading.Event()
     resume = threading.Event()
 
@@ -115,6 +116,18 @@ class Upstream(http.server.BaseHTTPRequestHandler):
             self.entered.set()
             self.resume.wait(timeout=4)
             return
+        if method == "tools/call" and params["name"] == "stream":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            def emit(msg):
+                self.wfile.write(("data: " + json.dumps({"jsonrpc": "2.0", **msg}) + "\n\n").encode())
+                self.wfile.flush()
+            for progress in ("unexpected", "test-progress"):
+                emit({"method": "notifications/progress", "params": {"progressToken": progress, "progress": 5}})
+            if self.continue_tool.wait(timeout=3):
+                emit({"id": j["id"], "result": {"content": [{"type": "resource_link", "uri": "doc://final"}]}})
+            return
         if method == "subscriptions/listen":
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -161,7 +174,7 @@ def running(work, base, exe=BIN):
     p = subprocess.Popen([exe, "serve", "--config", "config.toml"], cwd=work)
     try:
         for _ in range(100):
-            assert p.poll() is None, "gateway exited"
+            assert p.poll() is None, ("gateway exited", p.returncode)
             try:
                 request(base, "/healthz")
                 break
@@ -329,6 +342,27 @@ def subscription(mcp, token):
         conn.close()
 
 
+def progress_rpc(mcp, token):
+    params = {"_meta": {**META, "progressToken": "test-progress"}, "name": "local__stream"}
+    body = json.dumps({"jsonrpc": "2.0", "id": 98, "method": "tools/call", "params": params})
+    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json",
+               "Mcp-Protocol-Version": V, "Mcp-Method": "tools/call", "Mcp-Name": params["name"],
+               "Accept": "application/json, text/event-stream"}
+    conn = http.client.HTTPConnection(url.urlsplit(mcp).netloc, timeout=5)
+    try:
+        conn.request("POST", "/mcp", body, headers)
+        r = conn.getresponse()
+        assert r.status == 200 and r.headers["Content-Type"] == "text/event-stream", (r.status, r.headers["Content-Type"],r.read()[:120])
+        assert json.loads(r.readline()[6:])["params"]["progressToken"] == "test-progress"
+        assert not r.readline().strip()
+        # No final result is available to the gateway until we received the progress event.
+        Upstream.continue_tool.set()
+        final = json.loads(r.readline()[6:])
+        assert final["id"] == 98 and final["result"]["content"][0]["uri"] == "x-mcpgw:local/doc://final"
+    finally:
+        conn.close()
+
+
 def cancel_rpc(mcp, token):
     with ThreadPoolExecutor(1) as pool:
         pending = pool.submit(rpc, mcp, token, "tools/call", {"name": "local__blocked"})
@@ -434,6 +468,7 @@ def exercise(work, upstream):
         transient = rpc(mcp, token, "tools/call", {"name": "local__ask"})["result"]
         assert "ttlMs" not in transient and "cacheScope" not in transient
         subscription(mcp, token)
+        progress_rpc(mcp, token)
         cancel_rpc(mcp, token)
         observed = generated_calls(mcp, token)
         target, browser, code = begin(mcp)

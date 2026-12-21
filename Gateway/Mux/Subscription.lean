@@ -1,3 +1,4 @@
+import Weblib.EventStream
 import Gateway.Mux.Driver
 
 namespace Gateway.Mux
@@ -47,11 +48,7 @@ structure Feed where
   idleTimeout : Nat
   requested : Topics
   honored : Option Topics := none
-  headers : List String := []
-  ready : Bool := false
-  line : ByteArray := .empty
-  dataLines : List String := []
-  size : Nat := 0
+  decoder : EventStream := {}
   ended : Bool := false
 
 def subscribe (d : Driver) (ctx : Context) (c : Call) (u : UpstreamId) (t : Topics) : IO Feed := do
@@ -94,35 +91,15 @@ def Feed.step (f : Feed) : IO (Feed × Array Json) := do
   let some chunk ← f.read 0 | return ({f with ended := true},#[])
   let time ← IO.monoMsNow
   if time - f.lastActivity ≥ f.idleTimeout * 1000 then throw (IO.userError "idle stream")
-  let mut s := if chunk.isEmpty then f else {f with lastActivity := time}
+  let (decoder,frames) ← f.decoder.feed chunk
+  if decoder.ready == some false then throw (IO.userError "expected SSE")
+  let mut s := {f with decoder,lastActivity := if chunk.isEmpty then f.lastActivity else time}
   let mut out := #[]
-  for b in chunk do
+  for j in frames do
     if s.ended then break
-    if s.size ≥ 1048576 then throw (IO.userError "event too large")
-    s := {s with size := s.size + 1}
-    if b != 10 then
-      s := {s with line := s.line.push b}
-      continue
-    let some text := String.fromUTF8? s.line | throw (IO.userError "invalid event encoding")
-    let line := (text.dropEndWhile (· == '\r')).toString
-    s := {s with line := .empty}
-    if !s.ready then
-      if !line.isEmpty then
-        s := {s with headers := line.toLower :: s.headers}
-      else
-        unless s.headers.getLast?.any (fun h => h.startsWith "http/1.1 200 " || h.startsWith "http/1.0 200 ") &&
-          s.headers.any (·.startsWith "content-type: text/event-stream") do
-          throw (IO.userError "expected SSE")
-        s := {s with ready := true, size := 0}
-    else if line.isEmpty then
-      if !s.dataLines.isEmpty then
-        let .ok j := Json.parse (String.intercalate "\n" s.dataLines.reverse) | throw (IO.userError "bad event")
-        let (next,event) ← onFrame s j
-        s := next
-        if let some msg := event then out := out.push msg
-      s := {s with dataLines := [],size := 0}
-    else if line.startsWith "data:" then
-      s := {s with dataLines := (line.drop 5).toString :: s.dataLines}
+    let (next,event) ← onFrame s j
+    s := next
+    if let some msg := event then out := out.push msg
   return (s,out)
 
 def stamp (id j : Json) : Json :=

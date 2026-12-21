@@ -107,9 +107,10 @@ def serve (rt : Runtime) : IO Unit := do
     let publicServer ← Server.serve cfg.mcpAddr (Listener.mk app false)
       {headerTimeout, generateDate := false, maxConnections := cfg.maxMcp, maxBodySize := cfg.maxBody}
     IO.println s!"MCP {cfg.mcp.url}   Admin {cfg.ui.url}"
-    Selectable.one #[
-      .case term.selector (fun _ => pure ()),
-      .case interrupt.selector (fun _ => pure ())]
+    -- Wait for delivery of a signal, not completion of watcher registration.
+    let onTerm ← term.wait
+    let onInterrupt ← interrupt.wait
+    discard <| Async.race (Async.ofAsyncTask onTerm) (Async.ofAsyncTask onInterrupt)
     term.stop
     interrupt.stop
     app.jobs.atomically do modify (List.map fun j => {j with cancelled := true})
